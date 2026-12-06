@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Installer>
+    <Name>NyaDesk</Name>
+    <Version>@VERSION@</Version>
+    <Title>NyaDesk</Title>
+    <Publisher>NyaDesk</Publisher>
+    <StartMenuDir>NyaDesk</StartMenuDir>
+    <TargetDir>@ApplicationsDirX64@/NyaDesk</TargetDir>
+    <MaintenanceToolName>NyaDeskMaintenance</MaintenanceToolName>
+    <InstallerApplicationIcon>nyadesk</InstallerApplicationIcon>
+    <InstallerWindowIcon>nyadesk</InstallerWindowIcon>
+    <Logo>nyadesk-logo.png</Logo>
+    <RunProgram>@RUNPROGRAM@</RunProgram>
+    <RunProgramDescription>运行 NyaDesk</RunProgramDescription>
+    <AllowNonAsciiCharacters>true</AllowNonAsciiCharacters>
+    <Translations>
+        <Translation>ifw_zh_CN</Translation>
+        <Translation>qt_zh_CN</Translation>
+    </Translations>
+</Installer>
