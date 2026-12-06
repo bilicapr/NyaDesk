@@ -1,0 +1,139 @@
+#include "framelesswindow.h"
+
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QMouseEvent>
+#include <QPushButton>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <windowsx.h>
+#endif
+
+FramelessWindow::FramelessWindow(QWidget *parent) : QMainWindow(parent) {
+    setWindowFlag(Qt::FramelessWindowHint, true);
+}
+
+void FramelessWindow::installTitleBar(QWidget *leftContent) {
+    QWidget *content = centralWidget();
+    auto *root = new QWidget(this);
+    auto *layout = new QVBoxLayout(root);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    m_titleBar = new QWidget(root);
+    m_titleBar->setObjectName(QStringLiteral("titleBar"));
+    m_titleBar->setFixedHeight(40);
+    m_titleLayout = new QHBoxLayout(m_titleBar);
+    m_titleLayout->setContentsMargins(10, 0, 0, 0);
+    m_titleLayout->setSpacing(8);
+    if (leftContent) {
+        leftContent->setParent(m_titleBar);
+        m_titleLayout->addWidget(leftContent);
+    }
+    m_titleLayout->addStretch();
+
+    auto makeButton = [this](const QString &text, const QString &name) {
+        auto *button = new QPushButton(text, m_titleBar);
+        button->setObjectName(name);
+        button->setCursor(Qt::ArrowCursor);
+        button->setFixedSize(46, 32);
+        button->setFocusPolicy(Qt::NoFocus);
+        return button;
+    };
+    auto *minimize = makeButton(QStringLiteral("–"), QStringLiteral("titleButton"));
+    m_maximizeButton = makeButton(QStringLiteral("□"), QStringLiteral("titleButton"));
+    auto *close = makeButton(QStringLiteral("✕"), QStringLiteral("titleButtonClose"));
+    m_titleLayout->addWidget(minimize);
+    m_titleLayout->addWidget(m_maximizeButton);
+    m_titleLayout->addWidget(close);
+    connect(minimize, &QPushButton::clicked, this, &FramelessWindow::showMinimized);
+    connect(m_maximizeButton, &QPushButton::clicked, this, &FramelessWindow::toggleMaximize);
+    connect(close, &QPushButton::clicked, this, &FramelessWindow::close);
+    m_titleBar->installEventFilter(this);
+
+    layout->addWidget(m_titleBar);
+    if (content) {
+        content->setParent(root);
+        layout->addWidget(content, 1);
+    }
+    setCentralWidget(root);
+}
+
+void FramelessWindow::toggleMaximize() {
+    if (isMaximized())
+        showNormal();
+    else
+        showMaximized();
+}
+
+void FramelessWindow::changeEvent(QEvent *event) {
+    if (event->type() == QEvent::WindowStateChange && m_maximizeButton)
+        m_maximizeButton->setText(isMaximized() ? QStringLiteral("❐")
+                                                : QStringLiteral("□"));
+    QMainWindow::changeEvent(event);
+}
+
+bool FramelessWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_titleBar) {
+        switch (event->type()) {
+        case QEvent::MouseButtonPress: {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (mouse->button() == Qt::LeftButton) {
+                m_dragging = true;
+                m_dragOffset = mouse->globalPosition().toPoint() - pos();
+            }
+            return false;
+        }
+        case QEvent::MouseMove: {
+            auto *mouse = static_cast<QMouseEvent *>(event);
+            if (m_dragging && (mouse->buttons() & Qt::LeftButton)) {
+                if (isMaximized())
+                    showNormal();
+                move(mouse->globalPosition().toPoint() - m_dragOffset);
+            }
+            return false;
+        }
+        case QEvent::MouseButtonRelease:
+            m_dragging = false;
+            return false;
+        case QEvent::MouseButtonDblClick:
+            toggleMaximize();
+            return true;
+        default:
+            break;
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
+bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
+                                  qintptr *result) {
+#ifdef Q_OS_WIN
+    if (eventType == "windows_generic_MSG") {
+        auto *msg = static_cast<MSG *>(message);
+        if (msg->message == WM_NCHITTEST && !isMaximized()) {
+            const int border = 6;
+            RECT rect{};
+            GetWindowRect(HWND(winId()), &rect);
+            const int x = GET_X_LPARAM(msg->lParam);
+            const int y = GET_Y_LPARAM(msg->lParam);
+            const bool left = x >= rect.left && x < rect.left + border;
+            const bool right = x <= rect.right && x > rect.right - border;
+            const bool top = y >= rect.top && y < rect.top + border;
+            const bool bottom = y <= rect.bottom && y > rect.bottom - border;
+            if (top && left) { *result = HTTOPLEFT; return true; }
+            if (top && right) { *result = HTTOPRIGHT; return true; }
+            if (bottom && left) { *result = HTBOTTOMLEFT; return true; }
+            if (bottom && right) { *result = HTBOTTOMRIGHT; return true; }
+            if (left) { *result = HTLEFT; return true; }
+            if (right) { *result = HTRIGHT; return true; }
+            if (top) { *result = HTTOP; return true; }
+            if (bottom) { *result = HTBOTTOM; return true; }
+        }
+    }
+#endif
+    return QMainWindow::nativeEvent(eventType, message, result);
+}

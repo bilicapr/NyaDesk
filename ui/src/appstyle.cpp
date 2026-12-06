@@ -48,6 +48,37 @@ QFrame#line {
     min-height: 1px;
     border: none;
 }
+QWidget#titleBar {
+    background: #ffffff;
+    border-bottom: 1px solid #ebeef2;
+}
+QLabel#titleText {
+    font-size: 13px;
+    color: #3c4048;
+}
+QPushButton#titleButton {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    font-size: 15px;
+    color: #3c4048;
+}
+QPushButton#titleButton:hover {
+    background: #f2f4f7;
+}
+QPushButton#titleButtonClose {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 0;
+    font-size: 14px;
+    color: #3c4048;
+}
+QPushButton#titleButtonClose:hover {
+    background: #e81123;
+    color: #ffffff;
+}
 QToolBar {
     background: #ffffff;
     border: none;

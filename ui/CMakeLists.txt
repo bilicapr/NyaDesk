@@ -6,6 +6,8 @@ set(CMAKE_AUTORCC ON)
 add_executable(nyadesk-ui WIN32
     src/main.cpp
     src/appstyle.cpp
+    src/framelesswindow.cpp
+    src/framelesswindow.h
     src/appstyle.h
     src/mainwindow.cpp
     src/mainwindow.h

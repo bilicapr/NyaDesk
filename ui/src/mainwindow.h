@@ -2,8 +2,9 @@
 
 #include <QHash>
 #include <QJsonObject>
-#include <QMainWindow>
 #include <QString>
+
+#include "framelesswindow.h"
 
 class AssistPage;
 class DevicePage;
@@ -14,7 +15,7 @@ class QStackedWidget;
 class RemoteViewWindow;
 class SettingsPage;
 
-class MainWindow : public QMainWindow {
+class MainWindow : public FramelessWindow {
     Q_OBJECT
 
 public:

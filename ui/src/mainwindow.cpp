@@ -2,6 +2,7 @@
 
 #include <QFrame>
 #include <QHBoxLayout>
+#include <QIcon>
 #include <QJsonArray>
 #include <QLabel>
 #include <QListWidget>
@@ -16,7 +17,7 @@
 #include "pages.h"
 #include "remoteviewwindow.h"
 
-MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     setWindowTitle(QStringLiteral("NyaDesk"));
     resize(980, 660);
 
@@ -80,6 +81,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     rootLayout->addWidget(m_pages, 1);
 
     setCentralWidget(central);
+
+    auto *titleLeft = new QWidget(this);
+    auto *titleRow = new QHBoxLayout(titleLeft);
+    titleRow->setContentsMargins(2, 0, 0, 0);
+    titleRow->setSpacing(8);
+    auto *icon = new QLabel(titleLeft);
+    icon->setPixmap(QIcon(QStringLiteral(":/nyadesk.png")).pixmap(20, 20));
+    titleRow->addWidget(icon);
+    auto *titleText = new QLabel(QStringLiteral("NyaDesk"), titleLeft);
+    titleText->setObjectName(QStringLiteral("titleText"));
+    titleRow->addWidget(titleText);
+    installTitleBar(titleLeft);
 
     connect(m_nav, &QListWidget::currentRowChanged, this, [this](int row) {
         if (row < 0)

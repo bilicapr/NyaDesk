@@ -1,0 +1,38 @@
+#pragma once
+
+#include <QMainWindow>
+#include <QPoint>
+
+class QHBoxLayout;
+class QPushButton;
+class QWidget;
+
+// QMainWindow without the native title bar: a custom white title bar carries
+// the app content on the left and minimize / maximize / close on the right.
+// Window dragging is done by the title bar itself; edge resizing uses the
+// native hit test on Windows so the borders behave like a normal window.
+class FramelessWindow : public QMainWindow {
+    Q_OBJECT
+
+public:
+    explicit FramelessWindow(QWidget *parent = nullptr);
+
+protected:
+    // Wraps the current central widget under a new custom title bar. The
+    // left-hand content is placed at the start of the bar.
+    void installTitleBar(QWidget *leftContent);
+    QHBoxLayout *titleLayout() const { return m_titleLayout; }
+
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    void changeEvent(QEvent *event) override;
+
+private:
+    void toggleMaximize();
+
+    QWidget *m_titleBar = nullptr;
+    QHBoxLayout *m_titleLayout = nullptr;
+    QPushButton *m_maximizeButton = nullptr;
+    bool m_dragging = false;
+    QPoint m_dragOffset;
+};

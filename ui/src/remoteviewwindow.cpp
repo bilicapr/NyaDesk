@@ -2,6 +2,7 @@
 
 #include <QAction>
 #include <QCloseEvent>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QStatusBar>
 #include <QToolBar>
@@ -11,10 +12,19 @@
 
 RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                                    const QString &peerTitle, QWidget *parent)
-    : QMainWindow(parent), m_net(net), m_sessionId(sessionId) {
+    : FramelessWindow(parent), m_net(net), m_sessionId(sessionId) {
     setWindowTitle(tr("NyaDesk — %1").arg(peerTitle));
     setAttribute(Qt::WA_DeleteOnClose);
     resize(1280, 800);
+
+    auto *titleLeft = new QWidget(this);
+    auto *titleRow = new QHBoxLayout(titleLeft);
+    titleRow->setContentsMargins(2, 0, 0, 0);
+    titleRow->setSpacing(8);
+    auto *title = new QLabel(peerTitle, titleLeft);
+    title->setObjectName(QStringLiteral("titleText"));
+    titleRow->addWidget(title);
+    installTitleBar(titleLeft);
 
     m_view = new RemoteView(this);
     m_view->setSessionId(sessionId.toLongLong());

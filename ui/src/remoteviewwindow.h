@@ -1,14 +1,15 @@
 #pragma once
 
-#include <QMainWindow>
 #include <QString>
+
+#include "framelesswindow.h"
 
 class NetClient;
 class RemoteView;
 class QLabel;
 class QToolBar;
 
-class RemoteViewWindow : public QMainWindow {
+class RemoteViewWindow : public FramelessWindow {
     Q_OBJECT
 
 public:
