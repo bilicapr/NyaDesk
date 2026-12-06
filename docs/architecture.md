@@ -39,7 +39,10 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 ## 4. 媒体与输入
 
 - 捕获：Windows DXGI；Linux X11 XShm；Wayland portal ScreenCast + PipeWire。
-- 编码：openh264（I420，屏幕内容实时），Annex-B access unit。
+- 编码：Windows 优先 NVENC（D3D11 设备、host 内存 NV12），失败回退 openh264。
+  目标链路 NVENC → oneVPL(QSV) / AMF → openh264；Linux：NVENC / VA-API；macOS：VideoToolbox。
+- 解码：Windows FFmpeg D3D11VA（N/I/A 通吃），失败回退 FFmpeg CPU 软解；
+  Linux：VA-API / CUDA；macOS：VideoToolbox。Annex-B access unit。
 - 视频帧头 30 字节：session_id(u64) / seq(u64) / flags(u8) / screen(u8) / w(u16) / h(u16) / pts(u64)。
 - 输入：HID Usage Code；Windows SendInput、X11 XTest、Wayland EIS/portal。
 - 断线或权限撤销时释放按下的键，停止注入。

@@ -27,6 +27,19 @@
 | `pion/stun/v4` | v4.0.1 | STUN 编码/解码 |
 | `go-stun` | v0.1.6 | NAT 行为诊断（可选） |
 
+## 硬件编解码
+
+| 组件 | 版本 | 用途 |
+|---|---|---|
+| FFmpeg（BtbN LGPL shared） | 9.1 | 控制端 D3D11VA 硬解 + swscale 颜色转换 |
+| ffmpeg-sys-next | 9.1.1 | Rust 绑定（bindgen，构建需 libclang） |
+| kodecs-nvenc | 0.3.0 | NVENC 绑定（动态加载 nvEncodeAPI64.dll） |
+| libclang | PyPI 包 | 仅供 ffmpeg-sys-next 的 bindgen 构建使用 |
+
+开发机约定：FFmpeg 开发包在 `%LOCALAPPDATA%\Programs\NyaDeskTools\ffmpeg`，
+路径写在 `.cargo/config.toml` 的 `[env]`（可用同名环境变量覆盖）；
+LTSC/IoT 镜像需运行 `scripts/patch-ffmpeg-ucrt.py`（`scripts/ffmpeg-deps.sh` 自动处理）。
+
 ## 决策
 
 - Rust 产物为 **cdylib**（Windows DLL / Linux .so），Qt 通过导入库链接；`cbindgen --lang c` 生成头文件。
