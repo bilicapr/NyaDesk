@@ -40,6 +40,7 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 
 - 捕获：Windows DXGI；Linux X11 XShm；Wayland portal ScreenCast + PipeWire。
 - 编码：Windows 优先 NVENC（D3D11 设备、host 内存 NV12），失败回退 openh264。
+  编解码支持 H.264 与 H.265（HEVC，UI 可选）。
   目标链路 NVENC → oneVPL(QSV) / AMF → openh264；Linux：NVENC / VA-API；macOS：VideoToolbox。
 - 解码：Windows FFmpeg D3D11VA（N/I/A 通吃），失败回退 FFmpeg CPU 软解；
   Linux：VA-API / CUDA；macOS：VideoToolbox。Annex-B access unit。
