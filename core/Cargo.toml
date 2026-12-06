@@ -12,6 +12,8 @@ openh264 = "=0.9.10"
 openh264-sys2 = { version = "=0.9.10", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+kodecs-nvenc = "=0.3.0"
+libloading = "0.9"
 windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

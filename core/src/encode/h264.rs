@@ -12,10 +12,19 @@ use crate::frame::{Frame, FrameData};
 pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
 
+enum Backend {
+    Software(Encoder),
+    #[cfg(windows)]
+    Nvenc(crate::encode::nvenc::NvencEncoder),
+}
+
 pub struct H264Encoder {
-    encoder: Encoder,
+    backend: Backend,
     last_dimensions: Option<(u32, u32)>,
     request_idr: bool,
+    hardware: bool,
+    bitrate_bps: u32,
+    fps: u32,
 }
 
 #[derive(Debug)]
@@ -37,6 +46,34 @@ impl H264Encoder {
                 "H.264 requires a positive i32 bitrate and 1–240 fps",
             ));
         }
+        // Hardware first (NVENC); NYADESK_ENCODER=software forces the
+        // OpenH264 path, and any NVENC init failure falls back automatically.
+        #[cfg(windows)]
+        if std::env::var("NYADESK_ENCODER").as_deref() != Ok("software") {
+            if let Ok(encoder) = crate::encode::nvenc::NvencEncoder::new(bitrate_bps, fps) {
+                return Ok(Self {
+                    backend: Backend::Nvenc(encoder),
+                    last_dimensions: None,
+                    request_idr: false,
+                    hardware: true,
+                    bitrate_bps,
+                    fps,
+                });
+            }
+        }
+        let encoder = open_software(bitrate_bps, fps)?;
+        Ok(Self {
+            backend: Backend::Software(encoder),
+            last_dimensions: None,
+            request_idr: false,
+            hardware: false,
+            bitrate_bps,
+            fps,
+        })
+    }
+}
+
+fn open_software(bitrate_bps: u32, fps: u32) -> Result<Encoder> {
         let config = EncoderConfig::new()
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
@@ -50,19 +87,23 @@ impl H264Encoder {
             .background_detection(false)
             .long_term_reference(false)
             .vui(VuiConfig::bt601());
-        let encoder =
-            Encoder::with_api_config(OpenH264API::from_source(), config).map_err(Error::other)?;
-        Ok(Self {
-            encoder,
-            last_dimensions: None,
-            request_idr: false,
-        })
+        Encoder::with_api_config(OpenH264API::from_source(), config).map_err(Error::other)
+}
+
+impl H264Encoder {
+    /// True when the encoder runs on the GPU (NVENC).
+    pub fn is_hardware(&self) -> bool {
+        self.hardware
     }
 
     /// Requests an IDR on the next encoded frame. The initial frame and size
     /// changes already produce an IDR via OpenH264.
     pub fn force_intra_frame(&mut self) {
         self.request_idr = true;
+        #[cfg(windows)]
+        if let Backend::Nvenc(encoder) = &mut self.backend {
+            encoder.force_intra_frame();
+        }
     }
 
     /// Encodes one I420 frame. The caller must scale or pad to an even size
@@ -104,11 +145,51 @@ impl H264Encoder {
                 ));
             }
         }
+        #[cfg(windows)]
+        let mut nvenc_failed = false;
+        #[cfg(windows)]
+        if let Backend::Nvenc(encoder) = &mut self.backend {
+            match encoder.encode(frame) {
+                Ok(unit) => {
+                    if unit.keyframe {
+                        self.request_idr = false;
+                    }
+                    let has_config = nal_units(&unit.annex_b).any(|nal| {
+                        let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+                        nal.get(header)
+                            .is_some_and(|byte| matches!(byte & 0x1f, 7 | 8))
+                    });
+                    return Ok(Some(AccessUnit {
+                        annex_b: unit.annex_b,
+                        keyframe: unit.keyframe,
+                        has_config,
+                        width: frame.width,
+                        height: frame.height,
+                        screen: frame.screen,
+                        pts_us: frame.pts_us,
+                        seq: frame.seq,
+                    }));
+                }
+                Err(_) => nvenc_failed = true,
+            }
+        }
+        // A hardware encode failure at runtime drops to OpenH264 for the
+        // rest of the session instead of tearing the stream down.
+        #[cfg(windows)]
+        if nvenc_failed {
+            self.backend = Backend::Software(open_software(self.bitrate_bps, self.fps)?);
+            self.hardware = false;
+            self.request_idr = true;
+            return self.encode(frame);
+        }
+        let Backend::Software(software) = &mut self.backend else {
+            return Err(Error::other("NVENC backend unavailable on this platform"));
+        };
         if strides[1] != strides[2] {
             return Err(invalid("OpenH264 requires matching U and V strides"));
         }
         if self.request_idr && self.last_dimensions == Some(dimensions) {
-            self.encoder.force_intra_frame();
+            software.force_intra_frame();
         }
         let source = I420 {
             width,
@@ -116,8 +197,7 @@ impl H264Encoder {
             strides: *strides,
             planes,
         };
-        let bitstream = self
-            .encoder
+        let bitstream = software
             .encode_at(&source, Timestamp::from_millis(frame.pts_us / 1_000))
             .map_err(Error::other)?;
         self.last_dimensions = Some(dimensions);
