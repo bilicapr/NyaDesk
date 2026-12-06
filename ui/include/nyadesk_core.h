@@ -25,11 +25,16 @@ typedef struct NyadeskDecodedFrame {
 
 /* Returns NULL on error. Serialize calls that use the same decoder. */
 NyadeskDecoder *nyadesk_decoder_create(void);
-/* Supply a complete Annex-B access unit or parameter-set packet. Returns
- * 0 and fills out on success, 1 for no frame, or a negative error code.
- * Free the previous frame before reusing out. On nonzero return out is zeroed. */
+/* Supply a complete Annex-B access unit or parameter-set packet. width and
+ * height are the coded frame size from the video header (hardware decode uses
+ * them for output negotiation). Returns 0 and fills out on success, 1 for no
+ * frame, or a negative error code. Free the previous frame before reusing out.
+ * On nonzero return out is zeroed. */
 int nyadesk_decoder_decode(NyadeskDecoder *dec, const uint8_t *nal, size_t len,
+                           uint32_t width, uint32_t height,
                            NyadeskDecodedFrame *out);
+/* 1 when the decoder currently runs on the GPU, 0 for software. */
+int nyadesk_decoder_is_hardware(const NyadeskDecoder *dec);
 /* Frees data and zeroes frame. The caller owns the structure itself. Pass NULL,
  * a zeroed frame, or one whose data and layout fields are unmodified. */
 void nyadesk_decoded_frame_free(NyadeskDecodedFrame *frame);

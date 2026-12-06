@@ -4,7 +4,13 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::ptr;
 
-use crate::decode::h264::H264Decoder;
+use crate::decode::h264::{DecodedFrame, H264Decoder};
+
+enum DecoderImpl {
+    #[cfg(windows)]
+    Hardware(crate::decode::mf::MfDecoder),
+    Software(H264Decoder),
+}
 
 thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
@@ -33,7 +39,45 @@ pub extern "C" fn nyadesk_core_last_error() -> *const c_char {
     LAST_ERROR.with(|error| error.borrow().as_ref().map_or(ptr::null(), |s| s.as_ptr()))
 }
 
-pub struct NyadeskDecoder(H264Decoder);
+pub struct NyadeskDecoder {
+    inner: DecoderImpl,
+    hardware: bool,
+}
+
+impl NyadeskDecoder {
+    fn decode(&mut self, annex_b: &[u8], width: u32, height: u32) -> std::io::Result<Option<DecodedFrame>> {
+        let first = match &mut self.inner {
+            #[cfg(windows)]
+            DecoderImpl::Hardware(decoder) => decoder.decode(annex_b, width, height),
+            DecoderImpl::Software(decoder) => return decoder.decode(annex_b),
+        };
+        #[cfg(windows)]
+        {
+            match first {
+                Ok(frame) => Ok(frame),
+                Err(_) => {
+                    // The hardware MFT refused the stream; fall back to the
+                    // software decoder for this and all subsequent packets.
+                    let decoder = H264Decoder::new().map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+                    })?;
+                    self.inner = DecoderImpl::Software(decoder);
+                    self.hardware = false;
+                    match &mut self.inner {
+                        DecoderImpl::Software(decoder) => decoder.decode(annex_b),
+                        #[allow(unreachable_patterns)]
+                        _ => Ok(None),
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = first;
+            Ok(None)
+        }
+    }
+}
 
 #[repr(C)]
 pub struct NyadeskDecodedFrame {
@@ -60,13 +104,37 @@ impl Default for NyadeskDecodedFrame {
 #[unsafe(no_mangle)]
 pub extern "C" fn nyadesk_decoder_create() -> *mut NyadeskDecoder {
     clear_error();
+    #[cfg(windows)]
+    {
+        // Hardware first (Media Foundation + D3D11 DXVA), software fallback.
+        if let Ok(decoder) = crate::decode::mf::MfDecoder::new() {
+            return Box::into_raw(Box::new(NyadeskDecoder {
+                inner: DecoderImpl::Hardware(decoder),
+                hardware: true,
+            }));
+        }
+    }
     match H264Decoder::new() {
-        Ok(decoder) => Box::into_raw(Box::new(NyadeskDecoder(decoder))),
+        Ok(decoder) => Box::into_raw(Box::new(NyadeskDecoder {
+            inner: DecoderImpl::Software(decoder),
+            hardware: false,
+        })),
         Err(error) => {
             set_error(error);
             ptr::null_mut()
         }
     }
+}
+
+/// Returns 1 when the decoder runs on the GPU (Media Foundation DXVA),
+/// 0 for the software decoder.
+#[unsafe(no_mangle)]
+pub extern "C" fn nyadesk_decoder_is_hardware(dec: *const NyadeskDecoder) -> c_int {
+    if dec.is_null() {
+        return 0;
+    }
+    let decoder = unsafe { &*dec };
+    c_int::from(decoder.hardware)
 }
 
 /// Decodes a complete Annex-B access unit or parameter-set packet. Returns 0
@@ -83,6 +151,8 @@ pub unsafe extern "C" fn nyadesk_decoder_decode(
     dec: *mut NyadeskDecoder,
     nal: *const u8,
     len: usize,
+    width: u32,
+    height: u32,
     out: *mut NyadeskDecodedFrame,
 ) -> c_int {
     clear_error();
@@ -95,7 +165,8 @@ pub unsafe extern "C" fn nyadesk_decoder_decode(
     }
     let decoder = unsafe { &mut *dec };
     let annex_b = unsafe { std::slice::from_raw_parts(nal, len) };
-    match decoder.0.decode(annex_b) {
+    let decoded = decoder.decode(annex_b, width, height);
+    match decoded {
         Ok(Some(frame)) => {
             // A boxed slice preserves the exact size needed to free via the ABI.
             let data = Box::into_raw(frame.rgba.into_boxed_slice()).cast::<u8>();
@@ -197,12 +268,12 @@ mod tests {
         unsafe {
             assert!(!config.is_empty());
             assert_eq!(
-                nyadesk_decoder_decode(dec, config.as_ptr(), config.len(), frame.as_mut_ptr()),
+                nyadesk_decoder_decode(dec, config.as_ptr(), config.len(), 32, 32, frame.as_mut_ptr()),
                 1
             );
             assert!((*frame.as_ptr()).data.is_null());
             assert_eq!(
-                nyadesk_decoder_decode(dec, unit.as_ptr(), unit.len(), frame.as_mut_ptr()),
+                nyadesk_decoder_decode(dec, unit.as_ptr(), unit.len(), 32, 32, frame.as_mut_ptr()),
                 0
             );
             let mut frame = frame.assume_init();
@@ -226,7 +297,7 @@ mod tests {
     #[test]
     fn last_error_is_thread_local() {
         let code =
-            unsafe { nyadesk_decoder_decode(ptr::null_mut(), ptr::null(), 0, ptr::null_mut()) };
+            unsafe { nyadesk_decoder_decode(ptr::null_mut(), ptr::null(), 0, 0, 0, ptr::null_mut()) };
         assert_eq!(code, -1);
         let error = unsafe { CStr::from_ptr(nyadesk_core_last_error()) };
         assert!(error.to_str().unwrap().contains("invalid"));

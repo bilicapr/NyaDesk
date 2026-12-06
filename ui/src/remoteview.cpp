@@ -154,7 +154,7 @@ void RemoteView::handleVideoFrame(const QByteArray &payload) {
     NyadeskDecodedFrame frame{};
     const int rc = nyadesk_decoder_decode(
         m_decoder, reinterpret_cast<const uint8_t *>(nal.constData()),
-        static_cast<size_t>(nal.size()), &frame);
+        static_cast<size_t>(nal.size()), width, height, &frame);
     if (rc != 0 || frame.data == nullptr) {
         static int failures = 0;
         if (failures++ < 5)
@@ -210,6 +210,9 @@ void RemoteView::paintStatistics(QPainter &painter) {
                  .arg((secs / 60) % 60, 2, 10, QLatin1Char('0'))
                  .arg(secs % 60, 2, 10, QLatin1Char('0'));
     lines << QStringLiteral("UDP P2P");
+    lines << (m_decoder && nyadesk_decoder_is_hardware(m_decoder) != 0
+                  ? QStringLiteral("解码 硬解")
+                  : QStringLiteral("解码 软解"));
     lines << QStringLiteral("%1 fps").arg(m_fps, 0, 'f', 1);
     lines << QStringLiteral("%1 Kbps").arg(m_kbps, 0, 'f', 1);
     lines << (m_rttMs >= 0.0 ? QStringLiteral("%1 ms").arg(qRound(m_rttMs))
