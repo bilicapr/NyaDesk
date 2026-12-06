@@ -325,6 +325,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     root->setContentsMargins(28, 24, 28, 24);
     root->setSpacing(18);
     root->addWidget(makePageTitle(QStringLiteral("设置"), this));
+    m_service = makeHint(QStringLiteral("本机服务：未知"), this);
+    root->addWidget(m_service);
 
     auto *connCard = makeCard(this);
     auto *connLayout = new QVBoxLayout(connCard);
@@ -399,6 +401,10 @@ void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun
     m_fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 0);
     const int bitrateIndex = m_bitrate->findData(bitrateKbps);
     m_bitrate->setCurrentIndex(bitrateIndex >= 0 ? bitrateIndex : 0);
+}
+
+void SettingsPage::setServiceStatus(const QString &text) {
+    m_service->setText(QStringLiteral("本机服务：") + text);
 }
 
 void SettingsPage::appendLog(const QString &text) {

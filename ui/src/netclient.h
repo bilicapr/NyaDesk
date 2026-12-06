@@ -17,7 +17,8 @@ public:
 
     // Connects control + media sockets and sends the protocol hello.
     // Returns false on control-connection failure.
-    bool connectToDaemon(const QString &profile = QStringLiteral("default"));
+    bool connectToDaemon(const QString &profile = QStringLiteral("default"),
+                          int timeoutMs = 3000);
 
     bool isConnected() const;
     QString profile() const { return m_profile; }

@@ -9,6 +9,7 @@
 class AssistPage;
 class DevicePage;
 class NetClient;
+class ProcessManager;
 class QListWidget;
 class QPushButton;
 class QStackedWidget;
@@ -39,6 +40,7 @@ private:
     void handleIncoming(const QJsonObject &data);
 
     NetClient *m_net = nullptr;
+    ProcessManager *m_procs = nullptr;
     QStackedWidget *m_pages = nullptr;
     QListWidget *m_nav = nullptr;
     QPushButton *m_settingsButton = nullptr;

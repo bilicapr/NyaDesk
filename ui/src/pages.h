@@ -73,6 +73,7 @@ public:
                      int bitrateKbps);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
+    void setServiceStatus(const QString &text);
 
 signals:
     void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
@@ -86,5 +87,6 @@ private:
     QComboBox *m_fps = nullptr;
     QComboBox *m_bitrate = nullptr;
     QLabel *m_status = nullptr;
+    QLabel *m_service = nullptr;
     QPlainTextEdit *m_log = nullptr;
 };

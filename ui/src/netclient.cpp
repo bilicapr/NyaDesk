@@ -48,10 +48,14 @@ QString NetClient::mediaServerName(const QString &profile) {
 #endif
 }
 
-bool NetClient::connectToDaemon(const QString &profile) {
+bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
     m_profile = profile;
+    m_control.abort();
+    m_media.abort();
+    m_controlBuffer.clear();
+    m_mediaBuffer.clear();
     m_control.connectToServer(controlServerName(profile));
-    if (!m_control.waitForConnected(3000)) {
+    if (!m_control.waitForConnected(timeoutMs)) {
         emit errorOccurred(QStringLiteral("cannot reach nyadesk-net: ") +
                            m_control.errorString());
         return false;

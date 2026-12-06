@@ -14,6 +14,8 @@ add_executable(nyadesk-ui WIN32
     src/netclient.cpp
     src/netclient.h
     src/pages.cpp
+    src/processmanager.cpp
+    src/processmanager.h
     src/pages.h
     src/remoteview.cpp
     src/remoteview.h

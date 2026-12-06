@@ -1,5 +1,6 @@
 #include "mainwindow.h"
 
+#include <QCoreApplication>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QIcon>
@@ -9,12 +10,14 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QStackedWidget>
+#include <QThread>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include "netclient.h"
 #include "pages.h"
+#include "processmanager.h"
 #include "remoteviewwindow.h"
 
 MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
@@ -153,10 +156,29 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
 
     m_nav->setCurrentRow(3);
 
-    if (!m_net->connectToDaemon(
-            qEnvironmentVariable("NYADESK_PROFILE", QStringLiteral("default")))) {
-        appendLog(QStringLiteral("无法连接本地 nyadesk-net 守护进程。"));
+    const QString profile = qEnvironmentVariable("NYADESK_PROFILE", QStringLiteral("default"));
+    m_procs = new ProcessManager(this);
+    bool connected = m_net->connectToDaemon(profile, 300);
+    if (!connected && m_procs->start(profile)) {
+        for (int attempt = 0; attempt < 15 && !connected; ++attempt) {
+            QCoreApplication::processEvents();
+            QThread::msleep(200);
+            connected = m_net->connectToDaemon(profile, 500);
+        }
+        if (connected)
+            appendLog(QStringLiteral("已启动本机服务（nyadesk-net / nyadesk-host）。"));
+        else
+            appendLog(QStringLiteral("本机服务启动失败：%1").arg(m_procs->lastError()));
     }
+    if (!connected)
+        appendLog(QStringLiteral("无法连接本地 nyadesk-net 守护进程。"));
+    m_settings->setServiceStatus(
+        m_procs->managed() ? QStringLiteral("由本程序启动（退出 NyaDesk 即停止）")
+                           : QStringLiteral("外部守护进程"));
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+        if (m_procs)
+            m_procs->stop();
+    });
 
     // Test hook: capture the new layout itself (window-only, no desktop grab).
     const QString mainShot = qEnvironmentVariable("NYADESK_MAIN_SCREENSHOT");
