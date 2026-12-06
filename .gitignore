@@ -4,3 +4,6 @@ node_modules/
 # wrangler
 .wrangler/
 dist/
+
+# docker 持久化数据
+data/

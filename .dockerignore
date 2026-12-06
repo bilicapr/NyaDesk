@@ -1,0 +1,15 @@
+# 宿主侧的 node_modules 含 Windows 二进制，绝不能进镜像
+node_modules/
+.git/
+.gitignore
+.wrangler/
+data/
+dist/
+*.log
+npm-debug.log*
+
+# 本地密钥/变量，禁止打进镜像
+.dev.vars
+.dev.vars.*
+.env
+.env.*
