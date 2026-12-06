@@ -173,7 +173,8 @@ void RemoteView::handleVideoFrame(const QByteArray &payload) {
     static quint64 decoded = 0;
     if (decoded++ == 0)
         qInfo() << "first decoded frame" << m_image.size()
-                << "header" << width << height;
+                << "header" << width << height
+                << "hardware" << (nyadesk_decoder_is_hardware(m_decoder) != 0);
 
     Q_UNUSED(pts);
     update();

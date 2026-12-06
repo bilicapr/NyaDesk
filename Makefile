@@ -18,12 +18,16 @@ QT_PREFIX ?= $(QTDIR)
 WINDEPLOYQT ?= $(QT_PREFIX)/bin/windeployqt.exe
 SERVER_DIR ?= ../NyaDesk_SERVER
 
-.PHONY: all core net configure ui deploy dist test clean server-dev e2e e2e-ui e2e-input
+.PHONY: all core ffmpeg-deps net configure ui deploy dist test clean server-dev e2e e2e-ui e2e-input
 
 all: core net ui
 
-core:
+core: ffmpeg-deps
 	$(CARGO) build --workspace
+
+# Stage the FFmpeg runtime DLLs next to the dev executables (Windows).
+ffmpeg-deps:
+	bash scripts/ffmpeg-deps.sh
 
 net:
 	cd net && $(GO) build ./...

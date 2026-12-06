@@ -12,6 +12,7 @@ openh264 = "=0.9.10"
 openh264-sys2 = { version = "=0.9.10", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+ffmpeg-sys-next = "=9.1.1"
 kodecs-nvenc = "=0.3.0"
 libloading = "0.9"
 windows = { version = "=0.101.0", features = [

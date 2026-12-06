@@ -64,6 +64,9 @@ wait_log() {
   return 1
 }
 
+echo "[e2e] staging FFmpeg runtime"
+bash "$ROOT/scripts/ffmpeg-deps.sh" || echo "[e2e] warning: FFmpeg DLLs not staged"
+
 echo "[e2e] building binaries"
 (cd net && go build -o "$ROOT/target/debug/nyadesk-net" ./cmd/nyadesk-net)
 (cd net && go build -o "$ROOT/target/debug/net-cli" ./cmd/net-cli)

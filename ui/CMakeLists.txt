@@ -28,6 +28,18 @@ add_executable(nyadesk-ui WIN32
 
 if (WIN32)
     target_sources(nyadesk-ui PRIVATE app.rc)
+    # FFmpeg runtime (D3D11VA decoder); staged next to the executable.
+    if (DEFINED ENV{FFMPEG_DIR})
+        foreach(_ff_dll avcodec-63.dll avutil-61.dll swresample-7.dll swscale-10.dll)
+            if (EXISTS "$ENV{FFMPEG_DIR}/bin/${_ff_dll}")
+                add_custom_command(TARGET nyadesk-ui POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "$ENV{FFMPEG_DIR}/bin/${_ff_dll}"
+                        "$<TARGET_FILE_DIR:nyadesk-ui>"
+                    VERBATIM)
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # Ship the control UI as nyadesk.exe; the CMake target keeps its old name.

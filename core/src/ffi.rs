@@ -8,7 +8,7 @@ use crate::decode::h264::{DecodedFrame, H264Decoder};
 
 enum DecoderImpl {
     #[cfg(windows)]
-    Hardware(crate::decode::mf::MfDecoder),
+    Hardware(crate::decode::ffmpeg::FfmpegDecoder),
     Software(H264Decoder),
 }
 
@@ -48,7 +48,9 @@ impl NyadeskDecoder {
     fn decode(&mut self, annex_b: &[u8], width: u32, height: u32) -> std::io::Result<Option<DecodedFrame>> {
         let first = match &mut self.inner {
             #[cfg(windows)]
-            DecoderImpl::Hardware(decoder) => decoder.decode(annex_b, width, height),
+            DecoderImpl::Hardware(decoder) => decoder.decode(annex_b).map_err(|error| {
+                std::io::Error::new(std::io::ErrorKind::Other, error)
+            }),
             DecoderImpl::Software(decoder) => return decoder.decode(annex_b),
         };
         #[cfg(windows)]
@@ -107,7 +109,7 @@ pub extern "C" fn nyadesk_decoder_create() -> *mut NyadeskDecoder {
     #[cfg(windows)]
     {
         // Hardware first (Media Foundation + D3D11 DXVA), software fallback.
-        if let Ok(decoder) = crate::decode::mf::MfDecoder::new() {
+        if let Ok(decoder) = crate::decode::ffmpeg::FfmpegDecoder::new() {
             return Box::into_raw(Box::new(NyadeskDecoder {
                 inner: DecoderImpl::Hardware(decoder),
                 hardware: true,

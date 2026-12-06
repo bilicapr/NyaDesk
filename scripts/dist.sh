@@ -30,6 +30,15 @@ for d in platforms styles tls imageformats iconengines networkinformation generi
   [ -d "$SRC_UI/$d" ] && cp -r "$SRC_UI/$d" "$OUT/"
 done
 
+# FFmpeg runtime (hardware decode). The kit is patched for images without
+# the UCRT API-set mapping; see scripts/patch-ffmpeg-ucrt.py.
+FFMPEG_KIT=${FFMPEG_DIR:-$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/Programs/NyaDeskTools/ffmpeg}
+for lib in avcodec avutil swresample swscale; do
+  for dll in "$FFMPEG_KIT"/bin/${lib}-*.dll; do
+    [ -f "$dll" ] && cp "$dll" "$OUT/"
+  done
+done
+
 cp README.md "$OUT/"
 cp docs/*.md "$OUT/docs/"
 
