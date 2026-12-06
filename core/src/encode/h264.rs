@@ -1,0 +1,245 @@
+use std::io::{Error, ErrorKind, Result};
+
+use openh264::encoder::{
+    BitRate, Complexity, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType,
+    VuiConfig,
+};
+use openh264::formats::YUVSource;
+use openh264::{OpenH264API, Timestamp, nal_units};
+
+use crate::frame::{Frame, FrameData};
+
+pub const MAX_WIDTH: u32 = 3840;
+pub const MAX_HEIGHT: u32 = 2160;
+
+pub struct H264Encoder {
+    encoder: Encoder,
+    last_dimensions: Option<(u32, u32)>,
+    request_idr: bool,
+}
+
+#[derive(Debug)]
+pub struct AccessUnit {
+    pub annex_b: Vec<u8>,
+    pub keyframe: bool,
+    pub has_config: bool,
+    pub width: u32,
+    pub height: u32,
+    pub screen: u8,
+    pub pts_us: u64,
+    pub seq: u64,
+}
+
+impl H264Encoder {
+    pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self> {
+        if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=60).contains(&fps) {
+            return Err(invalid(
+                "H.264 requires a positive i32 bitrate and 1–60 fps",
+            ));
+        }
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Bitrate)
+            .bitrate(BitRate::from_bps(bitrate_bps))
+            .max_frame_rate(FrameRate::from_hz(fps as f32))
+            .complexity(Complexity::Low)
+            .num_threads(1)
+            .skip_frames(true)
+            .scene_change_detect(true)
+            .adaptive_quantization(false)
+            .background_detection(false)
+            .long_term_reference(false)
+            .vui(VuiConfig::bt601());
+        let encoder =
+            Encoder::with_api_config(OpenH264API::from_source(), config).map_err(Error::other)?;
+        Ok(Self {
+            encoder,
+            last_dimensions: None,
+            request_idr: false,
+        })
+    }
+
+    /// Requests an IDR on the next encoded frame. The initial frame and size
+    /// changes already produce an IDR via OpenH264.
+    pub fn force_intra_frame(&mut self) {
+        self.request_idr = true;
+    }
+
+    /// Encodes one I420 frame. The caller must scale or pad to an even size
+    /// within 3840×2160. `None` means the encoder produced no access unit.
+    pub fn encode(&mut self, frame: &Frame) -> Result<Option<AccessUnit>> {
+        let dimensions = (frame.width, frame.height);
+        if frame.width > MAX_WIDTH || frame.height > MAX_HEIGHT {
+            return Err(invalid(
+                "H.264 input exceeds 3840×2160; scale it before encoding",
+            ));
+        }
+        if frame.width == 0
+            || frame.height == 0
+            || !frame.width.is_multiple_of(2)
+            || !frame.height.is_multiple_of(2)
+        {
+            return Err(invalid("H.264 input needs positive, even dimensions"));
+        }
+        let FrameData::I420 { strides, planes } = &frame.data else {
+            return Err(invalid("H.264 input must be I420"));
+        };
+        let (width, height) = (frame.width as usize, frame.height as usize);
+        for (i, (row_width, rows)) in [
+            (width, height),
+            (width / 2, height / 2),
+            (width / 2, height / 2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stride = strides[i];
+            let required = stride.checked_mul(rows);
+            if stride < row_width
+                || stride > i32::MAX as usize
+                || required.is_none_or(|n| planes[i].len() < n)
+            {
+                return Err(invalid(
+                    "I420 plane is shorter than its declared layout or has invalid stride",
+                ));
+            }
+        }
+        if strides[1] != strides[2] {
+            return Err(invalid("OpenH264 requires matching U and V strides"));
+        }
+        if self.request_idr && self.last_dimensions == Some(dimensions) {
+            self.encoder.force_intra_frame();
+        }
+        let source = I420 {
+            width,
+            height,
+            strides: *strides,
+            planes,
+        };
+        let bitstream = self
+            .encoder
+            .encode_at(&source, Timestamp::from_millis(frame.pts_us / 1_000))
+            .map_err(Error::other)?;
+        self.last_dimensions = Some(dimensions);
+        let frame_type = bitstream.frame_type();
+        if frame_type == FrameType::Skip {
+            return Ok(None);
+        }
+        if frame_type == FrameType::Invalid {
+            return Err(Error::other("OpenH264 returned an invalid frame"));
+        }
+        let annex_b = bitstream.to_vec();
+        if annex_b.is_empty() {
+            return Ok(None);
+        }
+        let has_config = nal_units(&annex_b).any(|nal| {
+            let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+            nal.get(header)
+                .is_some_and(|byte| matches!(byte & 0x1f, 7 | 8))
+        });
+        if frame_type == FrameType::IDR {
+            self.request_idr = false;
+        }
+        Ok(Some(AccessUnit {
+            annex_b,
+            keyframe: matches!(frame_type, FrameType::IDR | FrameType::I),
+            has_config,
+            width: frame.width,
+            height: frame.height,
+            screen: frame.screen,
+            pts_us: frame.pts_us,
+            seq: frame.seq,
+        }))
+    }
+}
+
+struct I420<'a> {
+    width: usize,
+    height: usize,
+    strides: [usize; 3],
+    planes: &'a [Vec<u8>; 3],
+}
+
+impl YUVSource for I420<'_> {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn strides(&self) -> (usize, usize, usize) {
+        self.strides.into()
+    }
+    fn y(&self) -> &[u8] {
+        &self.planes[0]
+    }
+    fn u(&self) -> &[u8] {
+        &self.planes[1]
+    }
+    fn v(&self) -> &[u8] {
+        &self.planes[2]
+    }
+}
+
+fn invalid(message: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn padded_i420() -> Frame {
+        Frame {
+            width: 64,
+            height: 32,
+            screen: 0,
+            pts_us: 33_000,
+            seq: 7,
+            data: FrameData::I420 {
+                strides: [80, 40, 40],
+                planes: [vec![135; 80 * 32], vec![128; 40 * 16], vec![128; 40 * 16]],
+            },
+        }
+    }
+
+    #[test]
+    fn emits_annex_b_idr_with_parameters_after_request() {
+        let mut encoder = H264Encoder::new(500_000, 30).unwrap();
+        let mut frame = padded_i420();
+        encoder.force_intra_frame();
+        let first = encoder.encode(&frame).unwrap().unwrap();
+        assert!(first.keyframe && first.has_config);
+        assert_eq!((first.seq, first.pts_us), (7, 33_000));
+        frame.seq += 1;
+        frame.pts_us += 33_000;
+        assert!(!encoder.encode(&frame).unwrap().unwrap().keyframe);
+        frame.seq += 1;
+        frame.pts_us += 33_000;
+        encoder.force_intra_frame();
+        let idr = encoder.encode(&frame).unwrap().unwrap();
+        assert!(idr.keyframe && idr.has_config);
+        assert!(nal_units(&idr.annex_b).any(|nal| {
+            nal.iter()
+                .copied()
+                .find(|&b| b > 1)
+                .is_some_and(|b| b & 0x1f == 5)
+        }));
+    }
+
+    #[test]
+    fn rejects_dimensions_outside_contract() {
+        let mut encoder = H264Encoder::new(500_000, 30).unwrap();
+        let mut frame = padded_i420();
+        frame.height = 2162;
+        assert!(
+            encoder
+                .encode(&frame)
+                .unwrap_err()
+                .to_string()
+                .contains("3840×2160")
+        );
+        frame.height = 31;
+        assert_eq!(
+            encoder.encode(&frame).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+}
