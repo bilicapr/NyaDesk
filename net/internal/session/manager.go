@@ -176,6 +176,7 @@ type Policy struct {
 	AllowControl bool
 	FPS          int
 	BitrateKbps  int
+	Resolution   string
 }
 
 func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
@@ -210,6 +211,7 @@ func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin str
 			"allow_control":  policy.AllowControl,
 			"fps":            policy.FPS,
 			"bitrate_kbps":   policy.BitrateKbps,
+			"resolution":     policy.Resolution,
 		})
 		m.workers.Go(func() { m.awaitApproval(e) })
 	case "answer":

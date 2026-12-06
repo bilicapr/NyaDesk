@@ -155,7 +155,7 @@ impl Pipeline {
             self.encoder = None;
             self.dimensions = Some(dimensions);
         }
-        let frame = fit_encoder(frame)?;
+        let frame = fit_encoder(frame, self.options.max_width, self.options.max_height)?;
         self.frame = Some(bgra_to_i420(&frame).context("convert BGRA to I420")?);
         Ok(true)
     }
@@ -186,10 +186,11 @@ impl Pipeline {
     }
 }
 
-fn encoder_size(w: u32, h: u32) -> Result<(usize, usize)> {
+fn encoder_size(w: u32, h: u32, cap_width: u32, cap_height: u32) -> Result<(usize, usize)> {
     ensure!(w > 0 && h > 0, "empty capture dimensions");
     let (w, h) = (u64::from(w), u64::from(h));
-    let (max_w, max_h) = (u64::from(MAX_WIDTH), u64::from(MAX_HEIGHT));
+    let max_w = u64::from(cap_width.min(MAX_WIDTH).max(2));
+    let max_h = u64::from(cap_height.min(MAX_HEIGHT).max(2));
     let (w, h) = if w <= max_w && h <= max_h {
         (w, h)
     } else if w * max_h > h * max_w {
@@ -224,8 +225,8 @@ fn frame_is_visible(frame: &Frame) -> bool {
     false
 }
 
-fn fit_encoder(mut frame: Frame) -> Result<Frame> {
-    let (width, height) = encoder_size(frame.width, frame.height)?;
+fn fit_encoder(mut frame: Frame, max_width: u32, max_height: u32) -> Result<Frame> {
+    let (width, height) = encoder_size(frame.width, frame.height, max_width, max_height)?;
     let (src_w, src_h) = (frame.width as usize, frame.height as usize);
     if (src_w, src_h) == (width, height) {
         return Ok(frame);
@@ -305,11 +306,13 @@ mod tests {
 
     #[test]
     fn fits_encoder_without_upscaling_normal_displays() {
-        assert_eq!(encoder_size(1920, 1080).unwrap(), (1920, 1080));
-        assert_eq!(encoder_size(2560, 1440).unwrap(), (2560, 1440));
-        assert_eq!(encoder_size(7680, 4320).unwrap(), (3840, 2160));
-        assert_eq!(encoder_size(2560, 3840).unwrap(), (1440, 2160));
-        assert_eq!(encoder_size(1919, 1079).unwrap(), (1918, 1078));
-        assert!(encoder_size(0, 1080).is_err());
+        assert_eq!(encoder_size(1920, 1080, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1920, 1080));
+        assert_eq!(encoder_size(2560, 1440, MAX_WIDTH, MAX_HEIGHT).unwrap(), (2560, 1440));
+        assert_eq!(encoder_size(7680, 4320, MAX_WIDTH, MAX_HEIGHT).unwrap(), (3840, 2160));
+        assert_eq!(encoder_size(2560, 1600, 1280, 720).unwrap(), (1152, 720));
+        assert_eq!(encoder_size(1280, 720, 1280, 720).unwrap(), (1280, 720));
+        assert_eq!(encoder_size(2560, 3840, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1440, 2160));
+        assert_eq!(encoder_size(1919, 1079, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1918, 1078));
+        assert!(encoder_size(0, 1080, MAX_WIDTH, MAX_HEIGHT).is_err());
     }
 }

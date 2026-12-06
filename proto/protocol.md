@@ -68,14 +68,14 @@ role（ui/host）关联。
 | method | params | result |
 |---|---|---|
 | `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
-| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, server_connected, udp_addr?}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, server_connected, udp_addr?}` |
 | `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
 | `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
 | `session.connect` | `{device_id, password?, mode:"view"\|"control"}` | `{session_id}` |
 | `session.accept` | `{session_id, allow:{view:bool, control:bool}}` | `{}` |
 | `session.reject` | `{session_id, reason}` | `{}` |
 | `session.close` | `{session_id}` | `{}` |
-| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000}` | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"1080p"\|"720p"\|"540p"}` | `{}` |
 
 事件：
 
@@ -83,7 +83,7 @@ role（ui/host）关联。
 |---|---|
 | `session.state` | `{session_id, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic", addr?, error?}` |
 | `session.permission` | `{session_id, view:bool, control:bool}` |
-| `session.incoming` | `{session_id, from_device_id, fingerprint, auto_accept, allow_control, fps, bitrate_kbps}`（host 侧收到连接请求；策略与画质是本机 net 设置，host 未用命令行显式指定时采用） |
+| `session.incoming` | `{session_id, from_device_id, fingerprint, auto_accept, allow_control, fps, bitrate_kbps, resolution}`（host 侧收到连接请求；策略与画质是本机 net 设置，host 未用命令行显式指定时采用） |
 | `device.online` | `{device_id, online:bool}` |
 | `error` | `{code, message}` |
 

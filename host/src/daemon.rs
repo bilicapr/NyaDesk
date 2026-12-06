@@ -172,6 +172,9 @@ struct Incoming {
     fps: Option<u32>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
+    /// "auto" | "1080p" | "720p" | "540p".
+    #[serde(default)]
+    resolution: Option<String>,
 }
 
 fn allow_control_by_default() -> bool {
@@ -370,6 +373,13 @@ impl Host<'_> {
             None => offer.allow_control,
         };
         #[cfg(windows)]
+        let (cap_w, cap_h) = match offer.resolution.as_deref() {
+            Some("1080p") => (1920, 1080),
+            Some("720p") => (1280, 720),
+            Some("540p") => (960, 540),
+            _ => (self.options.max_width, self.options.max_height),
+        };
+        #[cfg(windows)]
         let options = CaptureOptions {
             fps: self.cli.fps.or(offer.fps).unwrap_or(self.options.fps).clamp(1, 240),
             bitrate_bps: self
@@ -379,6 +389,8 @@ impl Host<'_> {
                 .unwrap_or(self.options.bitrate_bps / 1000)
                 .clamp(1, 500_000)
                 * 1000,
+            max_width: cap_w,
+            max_height: cap_h,
         };
         tracing::info!(session_id = id, from_device_id = ?offer.from_device_id, control, "authorizing incoming session");
         #[cfg(windows)]

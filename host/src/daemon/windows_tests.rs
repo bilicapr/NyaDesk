@@ -42,6 +42,8 @@ async fn windows_pipe_view_session() {
             CaptureOptions {
                 fps: 30,
                 bitrate_bps: 4_000_000,
+                max_width: nyadesk_core::encode::h264::MAX_WIDTH,
+                max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
             },
         )
         .await

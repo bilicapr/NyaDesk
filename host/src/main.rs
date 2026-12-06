@@ -47,6 +47,9 @@ enum Mode {
 struct CaptureOptions {
     fps: u32,
     bitrate_bps: u32,
+    /// Upper bound for the encoded frame (policy "resolution" setting).
+    max_width: u32,
+    max_height: u32,
 }
 
 fn parse_profile(profile: &str) -> std::result::Result<String, String> {
@@ -77,6 +80,8 @@ async fn main() -> Result<()> {
     let options = CaptureOptions {
         fps: cli.fps.unwrap_or(30),
         bitrate_bps: cli.bitrate_kbps.unwrap_or(4000) * 1000,
+        max_width: nyadesk_core::encode::h264::MAX_WIDTH,
+        max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
     };
     #[cfg(windows)]
     input::init_platform();

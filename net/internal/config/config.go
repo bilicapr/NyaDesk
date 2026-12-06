@@ -35,6 +35,8 @@ type Settings struct {
 	// daemon for incoming sessions (the host's CLI flags still win).
 	FPS         int `json:"fps"`
 	BitrateKbps int `json:"bitrate_kbps"`
+	// Resolution caps the encoded frame: auto, 1080p, 720p or 540p.
+	Resolution string `json:"resolution"`
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -54,7 +56,7 @@ func DefaultDataDir(profile string) (string, error) {
 }
 
 func Load(dir string) (Settings, error) {
-	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 30, BitrateKbps: 4000}
+	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 30, BitrateKbps: 4000, Resolution: "auto"}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err == nil {
 		// Unmarshal keeps defaults (AllowControl, FPS, BitrateKbps) for fields
@@ -88,6 +90,11 @@ func (s Settings) Validate() error {
 	}
 	if s.BitrateKbps < 1 || s.BitrateKbps > 500_000 {
 		return errors.New("bitrate_kbps must be between 1 and 500000 (500 Mbps)")
+	}
+	switch s.Resolution {
+	case "auto", "1080p", "720p", "540p":
+	default:
+		return errors.New("resolution must be auto, 1080p, 720p or 540p")
 	}
 	for _, addr := range s.STUN {
 		host, port, err := net.SplitHostPort(addr)

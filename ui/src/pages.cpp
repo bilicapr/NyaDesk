@@ -358,8 +358,12 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     auto *qualityRow = new QHBoxLayout();
     qualityRow->setSpacing(10);
     qualityRow->addWidget(new QLabel(QStringLiteral("分辨率"), connCard));
-    auto *resolution = makeHint(QStringLiteral("自动（跟随对方屏幕，最大 4K）"), connCard);
-    qualityRow->addWidget(resolution);
+    m_resolution = new QComboBox(connCard);
+    m_resolution->addItem(QStringLiteral("自动"), QStringLiteral("auto"));
+    m_resolution->addItem(QStringLiteral("1080p"), QStringLiteral("1080p"));
+    m_resolution->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
+    m_resolution->addItem(QStringLiteral("540p"), QStringLiteral("540p"));
+    qualityRow->addWidget(m_resolution);
     qualityRow->addSpacing(14);
     qualityRow->addWidget(new QLabel(QStringLiteral("帧率"), connCard));
     m_fps = new QComboBox(connCard);
@@ -375,8 +379,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     qualityRow->addStretch();
     connLayout->addLayout(qualityRow);
     connLayout->addWidget(makeHint(
-        QStringLiteral("画质在对方接受连接时生效（本机作为被控端）。高帧率与 4K 的实际表现受"
-                       "软件编码器和 CPU 限制；240 fps 需要硬件编码器支持。"),
+        QStringLiteral("画质在对方接受连接时生效（本机作为被控端）。实测：NVIDIA 硬编 720p 约 349 fps、"
+                       "1080p 约 183 fps；要 240 fps 建议 720p/540p 且接收端使用硬解。"),
         connCard));
 
     auto *saveRow = new QHBoxLayout();
@@ -405,13 +409,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
 }
 
 void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
-                               int bitrateKbps) {
+                               int bitrateKbps, const QString &resolution) {
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
     const int fpsIndex = m_fps->findData(fps);
     m_fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 0);
     const int bitrateIndex = m_bitrate->findData(bitrateKbps);
     m_bitrate->setCurrentIndex(bitrateIndex >= 0 ? bitrateIndex : 0);
+    const int resolutionIndex = m_resolution->findData(resolution);
+    m_resolution->setCurrentIndex(resolutionIndex >= 0 ? resolutionIndex : 0);
 }
 
 void SettingsPage::setServiceStatus(const QString &text) {
@@ -436,5 +442,6 @@ void SettingsPage::save() {
             stun.append(entry);
     }
     emit saveRequested(m_server->text().trimmed(), stun,
-                       m_fps->currentData().toInt(), m_bitrate->currentData().toInt());
+                       m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
+                       m_resolution->currentData().toString());
 }
