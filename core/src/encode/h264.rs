@@ -50,15 +50,16 @@ impl H264Encoder {
         // OpenH264 path, and any NVENC init failure falls back automatically.
         #[cfg(windows)]
         if std::env::var("NYADESK_ENCODER").as_deref() != Ok("software") {
-            if let Ok(encoder) = crate::encode::nvenc::NvencEncoder::new(bitrate_bps, fps) {
-                return Ok(Self {
+            match crate::encode::nvenc::NvencEncoder::new(bitrate_bps, fps) {
+                Ok(encoder) => return Ok(Self {
                     backend: Backend::Nvenc(encoder),
                     last_dimensions: None,
                     request_idr: false,
                     hardware: true,
                     bitrate_bps,
                     fps,
-                });
+                }),
+                Err(error) => eprintln!("[nvenc] unavailable: {error}"),
             }
         }
         let encoder = open_software(bitrate_bps, fps)?;

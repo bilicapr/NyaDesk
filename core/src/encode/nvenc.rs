@@ -9,10 +9,13 @@ use std::ptr;
 use kodecs_nvenc::sys::nvEncodeAPI::*;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIFactory1,
 };
 use windows::core::Interface;
 
@@ -66,40 +69,67 @@ impl NvencEncoder {
             D3D_FEATURE_LEVEL_11_0,
             D3D_FEATURE_LEVEL_10_1,
         ];
-        let mut device: Option<ID3D11Device> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&feature_levels),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )
+        // Hybrid laptops may default to the iGPU, which NVENC rejects with
+        // NV_ENC_ERR_NO_ENCODE_DEVICE; pick the NVIDIA adapter explicitly.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
+            .map_err(|error| other(format!("CreateDXGIFactory1: {error}")))?;
+        let mut adapters: Vec<(u32, IDXGIAdapter1)> = Vec::new();
+        let mut index = 0u32;
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+            if let Ok(desc) = unsafe { adapter.GetDesc1() } {
+                adapters.push((desc.VendorId, adapter));
+            }
+            index += 1;
         }
-        .map_err(|error| other(format!("D3D11CreateDevice for NVENC: {error}")))?;
-        let device = device.ok_or_else(|| other("no D3D11 device for NVENC"))?;
+        adapters.sort_by_key(|(vendor, _)| u32::from(*vendor != 0x10DE));
 
-        let mut session = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
-            version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
-            deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX,
-            device: device.as_raw().cast::<c_void>(),
-            apiVersion: NVENCAPI_VERSION,
-            ..Default::default()
+        let mut opened: Option<(ID3D11Device, *mut c_void)> = None;
+        let mut last_error = String::from("no D3D11 adapter found");
+        for (vendor, adapter) in &adapters {
+            let mut device: Option<ID3D11Device> = None;
+            let Ok(base_adapter) = adapter.cast::<IDXGIAdapter>() else {
+                continue;
+            };
+            let created = unsafe {
+                D3D11CreateDevice(
+                    Some(&base_adapter),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    None,
+                )
+            };
+            if created.is_err() {
+                continue;
+            }
+            let Some(device) = device else { continue };
+            let mut session = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
+                version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
+                deviceType: NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX,
+                device: device.as_raw().cast::<c_void>(),
+                apiVersion: NVENCAPI_VERSION,
+                ..Default::default()
+            };
+            let mut encoder: *mut c_void = ptr::null_mut();
+            let open = api
+                .nvEncOpenEncodeSessionEx
+                .ok_or_else(|| other("nvEncOpenEncodeSessionEx missing"))?;
+            let status = unsafe { open(&mut session, &mut encoder) };
+            if status == NVENCSTATUS::NV_ENC_SUCCESS && !encoder.is_null() {
+                opened = Some((device, encoder));
+                break;
+            }
+            last_error = format!("vendor {vendor:#x}: open NVENC session failed: {status:?}");
+        }
+        let Some((device, encoder)) = opened else {
+            return Err(other(last_error));
         };
-        let mut encoder: *mut c_void = ptr::null_mut();
-        let open = api
-            .nvEncOpenEncodeSessionEx
-            .ok_or_else(|| other("nvEncOpenEncodeSessionEx missing"))?;
-        let status = unsafe { open(&mut session, &mut encoder) };
-        if status != NVENCSTATUS::NV_ENC_SUCCESS || encoder.is_null() {
-            return Err(other(format!("open NVENC session failed: {status:?}")));
-        }
 
-        let mut this = Self {
+        Ok(Self {
             _library: library,
             api,
             device,
@@ -112,8 +142,7 @@ impl NvencEncoder {
             bitrate_bps,
             frame_index: 0,
             force_idr: false,
-        };
-        Ok(this)
+        })
     }
 
     pub fn force_intra_frame(&mut self) {
