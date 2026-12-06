@@ -14,6 +14,17 @@ namespace {
 
 constexpr int kFrameHeader = 30;
 
+struct FrameCleanup {
+    uint8_t *data;
+    size_t len;
+};
+
+void cleanupFrame(void *info) {
+    auto *cleanup = static_cast<FrameCleanup *>(info);
+    nyadesk_free_rgba(cleanup->data, cleanup->len);
+    delete cleanup;
+}
+
 quint16 readU16(const QByteArray &b, int off) {
     return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(b.constData() + off));
 }
@@ -162,13 +173,16 @@ void RemoteView::handleVideoFrame(const QByteArray &payload) {
         return;
     }
 
-    // QImage does not own the buffer: deep-copy before returning it to Rust.
+    // Hand the Rust buffer to QImage with a cleanup hook: no per-frame copy.
+    auto *cleanup = new FrameCleanup{
+        frame.data,
+        static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height),
+    };
     QImage img(frame.data, static_cast<int>(frame.width),
                static_cast<int>(frame.height), static_cast<int>(frame.stride),
-               QImage::Format_RGBA8888);
-    m_image = img.copy();
+               QImage::Format_RGBA8888, &cleanupFrame, cleanup);
+    m_image = img;
     m_sourceSize = m_image.size();
-    nyadesk_decoded_frame_free(&frame);
 
     static quint64 decoded = 0;
     if (decoded++ == 0)

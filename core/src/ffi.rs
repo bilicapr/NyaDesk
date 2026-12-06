@@ -211,6 +211,19 @@ pub unsafe extern "C" fn nyadesk_decoded_frame_free(frame: *mut NyadeskDecodedFr
     }
 }
 
+/// Frees an RGBA buffer that [`nyadesk_decoder_decode`] returned without the
+/// caller having copied it (e.g. handed to QImage with a cleanup hook).
+///
+/// # Safety
+/// `data`/`len` must come unmodified from a successful decode and be released
+/// exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nyadesk_free_rgba(data: *mut u8, len: usize) {
+    if !data.is_null() && len > 0 {
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(data, len)) });
+    }
+}
+
 /// Destroys the decoder. NULL is accepted. Existing decoded frames keep their
 /// own allocations and can be freed independently.
 ///

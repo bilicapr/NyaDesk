@@ -35,6 +35,9 @@ int nyadesk_decoder_decode(NyadeskDecoder *dec, const uint8_t *nal, size_t len,
                            NyadeskDecodedFrame *out);
 /* 1 when the decoder currently runs on the GPU, 0 for software. */
 int nyadesk_decoder_is_hardware(const NyadeskDecoder *dec);
+/* Frees an RGBA buffer from nyadesk_decoder_decode when the caller keeps it
+ * (e.g. wraps it in QImage with a cleanup function) instead of copying. */
+void nyadesk_free_rgba(uint8_t *data, size_t len);
 /* Frees data and zeroes frame. The caller owns the structure itself. Pass NULL,
  * a zeroed frame, or one whose data and layout fields are unmodified. */
 void nyadesk_decoded_frame_free(NyadeskDecodedFrame *frame);

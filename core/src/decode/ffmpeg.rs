@@ -214,59 +214,172 @@ impl FfmpegDecoder {
         }
     }
 
-    /// NV12/YUV420P -> RGBA through libswscale (SIMD-optimized).
+    /// NV12/YUV420P -> RGBA in row bands, one thread per band. The scalar
+    /// YUV math is simple enough that this beats a single-threaded swscale on
+    /// multicore machines and has no slice restrictions.
     unsafe fn convert_swscale(&mut self, frame: &ffi::AVFrame) -> Result<DecodedFrame, String> {
-        let width = frame.width.max(0);
-        let height = frame.height.max(0);
+        struct SendPtr<T>(*const T);
+        unsafe impl<T> Send for SendPtr<T> {}
+        impl<T> SendPtr<T> {
+            fn get(&self) -> *const T {
+                self.0
+            }
+        }
+
+        let width = frame.width.max(0) as usize;
+        let height = frame.height.max(0) as usize;
         if width == 0 || height == 0 {
             return Err("decoded frame has no size".into());
         }
-        let key = (width, height, frame.format);
-        if self.sws_key != Some(key) {
-            if !self.sws.is_null() {
-                ffi::sws_freeContext(self.sws);
-            }
-            self.sws = ffi::sws_getContext(
-                width,
-                height,
-                unsafe { std::mem::transmute::<i32, ffi::AVPixelFormat>(frame.format) },
-                width,
-                height,
-                ffi::AVPixelFormat::AV_PIX_FMT_RGBA,
-                16, // SWS_POINT (nearest, fastest)
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null(),
-            );
-            self.sws_key = Some(key);
-            if self.sws.is_null() {
-                return Err("sws_getContext failed".into());
+        if width * height <= 1_200_000 {
+            if let Some(frame) = self.convert_small_sws(frame)? {
+                return Ok(frame);
             }
         }
-        let stride = width as usize * 4;
-        let mut rgba = vec![0u8; stride * height as usize];
-        let src_data = frame.data.as_ptr() as *const *const u8;
-        let src_stride = frame.linesize.as_ptr();
-        let mut dst_data: [*mut u8; 4] = [rgba.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
-        let mut dst_stride: [c_int; 4] = [stride as c_int, 0, 0, 0];
-        let scaled = ffi::sws_scale(
-            self.sws,
-            src_data,
-            src_stride,
-            0,
-            height,
-            dst_data.as_mut_ptr(),
-            dst_stride.as_mut_ptr(),
-        );
-        if scaled <= 0 {
-            return Err("sws_scale failed".into());
+        let format = frame.format;
+        let nv12 = format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
+        let planar = format == ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as i32;
+        if !nv12 && !planar {
+            return Err(format!("unsupported decoded pixel format {format}"));
         }
+        let stride = width * 4;
+        let mut rgba = vec![255u8; stride * height];
+
+        let y_plane = SendPtr(frame.data[0]);
+        let u_plane = SendPtr(frame.data[1]);
+        let v_plane = SendPtr(frame.data[2]);
+        let y_stride = frame.linesize[0] as usize;
+        let u_stride = frame.linesize[1] as usize;
+        let v_stride = frame.linesize[2] as usize;
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(height);
+        let rows_per_band = height.div_ceil(threads);
+        let bands: Vec<(usize, &mut [u8])> = rgba
+            .chunks_mut(rows_per_band * stride)
+            .enumerate()
+            .collect();
+
+        std::thread::scope(|scope| {
+            for (band, chunk) in bands {
+                let y0 = band * rows_per_band;
+                let rows = chunk.len() / stride;
+                let y_plane = SendPtr(y_plane.get());
+                let u_plane = SendPtr(u_plane.get());
+                let v_plane = SendPtr(v_plane.get());
+                scope.spawn(move || {
+                    unsafe fn plane<'a>(pointer: *const u8, len: usize) -> &'a [u8] {
+                        if pointer.is_null() || len == 0 {
+                            &[]
+                        } else {
+                            std::slice::from_raw_parts(pointer, len)
+                        }
+                    }
+                    let chroma_rows = (y0 + rows).div_ceil(2);
+                    let y_slice = unsafe { plane(y_plane.get(), y_stride * (y0 + rows)) };
+                    let u_slice = unsafe { plane(u_plane.get(), u_stride * chroma_rows) };
+                    let v_slice = unsafe { plane(v_plane.get(), v_stride * chroma_rows) };
+                    for local_row in 0..rows {
+                        let row = y0 + local_row;
+                        let out_row = &mut chunk[local_row * stride..(local_row + 1) * stride];
+                        let y_row = &y_slice[row * y_stride..];
+                        let (u_row, v_row) = if nv12 {
+                            let uv_row = &u_slice[(row / 2) * u_stride..];
+                            (uv_row, uv_row)
+                        } else {
+                            (&u_slice[(row / 2) * u_stride..], &v_slice[(row / 2) * v_stride..])
+                        };
+                        for col in 0..width {
+                            let yy = i32::from(y_row[col]) - 16;
+                            let (u, v) = if nv12 {
+                                (
+                                    i32::from(u_row[(col / 2) * 2]) - 128,
+                                    i32::from(u_row[(col / 2) * 2 + 1]) - 128,
+                                )
+                            } else {
+                                (
+                                    i32::from(u_row[col / 2]) - 128,
+                                    i32::from(v_row[col / 2]) - 128,
+                                )
+                            };
+                            let c = (yy.max(0) * 298 + 128) >> 8;
+                            let r = (c + ((409 * v) >> 8)).clamp(0, 255) as u8;
+                            let g = (c - ((100 * u + 208 * v) >> 8)).clamp(0, 255) as u8;
+                            let b = (c + ((516 * u) >> 8)).clamp(0, 255) as u8;
+                            let i = col * 4;
+                            out_row[i] = r;
+                            out_row[i + 1] = g;
+                            out_row[i + 2] = b;
+                        }
+                    }
+                });
+            }
+        });
         Ok(DecodedFrame {
             rgba,
             width: width as u32,
             height: height as u32,
             stride: stride as u32,
         })
+    }
+
+    /// Small frames: single-threaded swscale beats per-band thread spawns.
+    unsafe fn convert_small_sws(&mut self, frame: &ffi::AVFrame) -> Result<Option<DecodedFrame>, String> {
+        unsafe {
+            let (width, height) = (frame.width.max(0), frame.height.max(0));
+            if width == 0 || height == 0 {
+                return Err("decoded frame has no size".into());
+            }
+            let key = (width, height, frame.format);
+            if self.sws_key != Some(key) {
+                if !self.sws.is_null() {
+                    ffi::sws_freeContext(self.sws);
+                    self.sws = ptr::null_mut();
+                }
+                self.sws = ffi::sws_getContext(
+                    width,
+                    height,
+                    std::mem::transmute::<i32, ffi::AVPixelFormat>(frame.format),
+                    width,
+                    height,
+                    ffi::AVPixelFormat::AV_PIX_FMT_RGBA,
+                    16,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                self.sws_key = Some(key);
+                if self.sws.is_null() {
+                    return Ok(None);
+                }
+            }
+            let stride = width as usize * 4;
+            let mut rgba = vec![0u8; stride * height as usize];
+            let mut dst_data: [*mut u8; 4] =
+                [rgba.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
+            let mut dst_stride: [c_int; 4] = [stride as c_int, 0, 0, 0];
+            let scaled = ffi::sws_scale(
+                self.sws,
+                frame.data.as_ptr() as *const *const u8,
+                frame.linesize.as_ptr(),
+                0,
+                height,
+                dst_data.as_mut_ptr(),
+                dst_stride.as_mut_ptr(),
+            );
+            if scaled <= 0 {
+                return Ok(None);
+            }
+            Ok(Some(DecodedFrame {
+                rgba,
+                width: width as u32,
+                height: height as u32,
+                stride: stride as u32,
+            }))
+        }
     }
 
     fn convert_software(frame: &ffi::AVFrame) -> Result<DecodedFrame, String> {
