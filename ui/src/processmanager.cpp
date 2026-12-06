@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
+#include <QProcessEnvironment>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -45,7 +46,16 @@ bool ProcessManager::start(const QString &profile) {
         return false;
     }
 
+    // The helper executables live in bin/ while the Qt runtime and FFmpeg
+    // DLLs sit at the install root: expose that root on PATH for the loader.
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("PATH"),
+                       appDir + QLatin1Char(';') +
+                           environment.value(QStringLiteral("PATH")));
+
     m_net = new QProcess(this);
+    m_net->setProcessEnvironment(environment);
     m_net->setProgram(net);
     m_net->setArguments({QStringLiteral("--profile"), profile});
     m_net->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
@@ -60,6 +70,7 @@ bool ProcessManager::start(const QString &profile) {
     const QString host = findExecutable(QStringLiteral("nyadesk-host.exe"));
     if (!host.isEmpty()) {
         m_host = new QProcess(this);
+        m_host->setProcessEnvironment(environment);
         m_host->setProgram(host);
         // No --auto-accept / --mode here: the host follows the UI policy
         // forwarded by the daemon (allow remote assistance / keyboard).
