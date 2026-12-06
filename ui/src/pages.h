@@ -55,6 +55,7 @@ public:
     explicit DevicePage(QWidget *parent = nullptr);
     void setInfo(const QString &name, const QString &deviceId, const QString &platform,
                  bool serverConnected, bool autoAccept, bool allowControl);
+    void setSignaling(bool online, const QString &error);
 
 private:
     QLabel *m_name = nullptr;

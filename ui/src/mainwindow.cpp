@@ -339,6 +339,10 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
 
     if (kind == QLatin1String("settings.update")) {
         m_settings->setSaveResult(true, QString());
+        // Pull the new server URL/STUN/policy so the pages reflect the save and
+        // the signaling status refreshes once the daemon reconnects.
+        const QString info = m_net->sendRequest(QStringLiteral("device.info"), {});
+        m_pending.insert(info, QStringLiteral("device.info"));
         return;
     }
 }
@@ -372,6 +376,16 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
 
     if (event == QLatin1String("session.incoming")) {
         handleIncoming(data);
+        return;
+    }
+
+    if (event == QLatin1String("device.status")) {
+        const bool online = data.value(QStringLiteral("online")).toBool();
+        const QString error = data.value(QStringLiteral("error")).toString();
+        m_device->setSignaling(online, error);
+        appendLog(online ? QStringLiteral("信令服务器已连接")
+                         : QStringLiteral("信令服务器断开：%1").arg(
+                               error.isEmpty() ? QStringLiteral("连接失败") : error));
         return;
     }
 

@@ -332,6 +332,18 @@ void DevicePage::setInfo(const QString &name, const QString &deviceId, const QSt
                                  : QStringLiteral("需确认"));
 }
 
+void DevicePage::setSignaling(bool online, const QString &error) {
+    if (online) {
+        m_status->setText(QStringLiteral("已连接"));
+        m_status->setStyleSheet(QStringLiteral("color:#1a9c5b;"));
+    } else {
+        m_status->setText(error.isEmpty() ? QStringLiteral("离线")
+                                          : QStringLiteral("离线：%1").arg(error));
+        m_status->setStyleSheet(QStringLiteral("color:#d64545;"));
+        m_status->setWordWrap(true);
+    }
+}
+
 SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(28, 24, 28, 24);
