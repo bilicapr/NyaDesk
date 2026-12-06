@@ -130,8 +130,15 @@ if [ "${E2E_UI:-0}" = "1" ]; then
   echo "[e2e] UI session running"
 else
   echo "[e2e] connecting UI -> host"
-  "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
-    --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"
+  # wrangler's local runtime occasionally restarts mid-run and kills in-flight
+  # sessions; retry the connect once before failing the whole run.
+  if ! "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
+      --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"; then
+    echo "[e2e] connect attempt failed; retrying once"
+    sleep 3
+    "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
+      --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"
+  fi
   if [ "${E2E_INPUT:-0}" = "1" ]; then
     if grep -q "input event (dry run)" "$LOG/host.log"; then
       echo "[e2e] PASS input link: host received the dry-run key probe"
