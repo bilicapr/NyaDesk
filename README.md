@@ -61,13 +61,12 @@ CMake 使用 Visual Studio 生成器，无需手工进 vcvars 环境。
 ## 快速开始（本机双实例）
 
 ```bash
-# 被控端
-nyadesk-net.exe --profile default
-nyadesk-host.exe --auto-accept --mode control
+# 直接双击 nyadesk.exe 即可：它会自动启动 bin 下的守护进程；
+# 在被控端打开“允许他人远程协助”，控制端填入对方的设备 ID 或配对码后连接。
 
-# 主控端
-nyadesk-net.exe --profile default
-nyadesk.exe            # 填入设备 ID 或配对码后连接
+# 开发时也可以手动启动服务（例如需要看日志）：
+bin/nyadesk-net.exe --profile default
+bin/nyadesk-host.exe --profile default
 ```
 
 `nyadesk` 的“设置 → 连接设置”可修改信令服务器与 STUN 列表，保存后守护进程自动重连。

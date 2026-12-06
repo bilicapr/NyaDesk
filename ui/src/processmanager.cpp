@@ -17,6 +17,8 @@ QString ProcessManager::findExecutable(const QString &name) {
     if (!override.isEmpty())
         candidates << QDir(override).filePath(name);
     const QString appDir = QCoreApplication::applicationDirPath();
+    // Installed layout keeps helper executables under bin\ next to the UI.
+    candidates << QDir(appDir).filePath(QStringLiteral("bin/") + name);
     candidates << QDir(appDir).filePath(name);
     // Development layout: <repo>/build/ui/Debug -> <repo>/target/debug.
     candidates << QDir(appDir).filePath(QStringLiteral("../../../target/debug/") + name);

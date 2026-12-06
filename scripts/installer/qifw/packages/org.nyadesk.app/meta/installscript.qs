@@ -18,8 +18,8 @@ Component.prototype.createOperations = function()
     } else if (systemInfo.productType === "linux") {
         component.addOperation("Execute", "chmod", "+x",
             "@TargetDir@/nyadesk",
-            "@TargetDir@/nyadesk-net",
-            "@TargetDir@/nyadesk-host");
+            "@TargetDir@/bin/nyadesk-net",
+            "@TargetDir@/bin/nyadesk-host");
         component.addOperation("CreateShortcut",
             "@TargetDir@/nyadesk", "@DesktopDir@/NyaDesk.desktop");
         component.addOperation("CreateShortcut",

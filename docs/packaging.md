@@ -17,6 +17,8 @@ make dist
 双击 `NyaDesk-Setup-0.1.0.exe` 进入标准向导：欢迎页 → 安装文件夹（默认
 `C:\Program Files\NyaDesk`，可改）→ 安装进度 → 完成（可勾选运行 NyaDesk）。
 需要管理员权限（UAC），与常见桌面软件一致。
+目录结构与常见安装包一致：主程序 `nyadesk.exe`、Qt 运行库与维护工具在根目录，
+`bin\` 下放 `nyadesk-net.exe` / `nyadesk-host.exe`；程序启动时自动拉起 bin 下的服务。
 
 安装后提供：
 
@@ -62,9 +64,9 @@ make ui dist
 
 | 文件 | 说明 |
 |---|---|
-| `nyadesk-net.exe` | 网络守护进程（Go） |
-| `nyadesk-host.exe` | 被控端（Rust） |
-| `nyadesk.exe` | 主控端（Qt6） |
+| `nyadesk.exe` | 主控端（Qt6，根目录） |
+| `bin/nyadesk-net.exe` | 网络守护进程（Go） |
+| `bin/nyadesk-host.exe` | 被控端（Rust） |
 | `nyadesk_core.dll` | Rust 核心（捕获/编解码/注入） |
 | `platforms/`、`styles/`、`tls/`、`imageformats/` 等 | windeployqt 部署的 Qt 插件 |
 | `Qt6*.dll`、`vc_redist` 相关 DLL | Qt 运行库 |
