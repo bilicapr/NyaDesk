@@ -1,0 +1,85 @@
+#pragma once
+
+#include <QString>
+#include <QStringList>
+#include <QWidget>
+
+class QHBoxLayout;
+class QLabel;
+class QLineEdit;
+class QPushButton;
+class QPlainTextEdit;
+class SwitchButton;
+
+// 「远程协助」页：本设备卡片（策略开关、设备 ID、配对码）+ 伙伴连接卡片。
+class AssistPage : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit AssistPage(QWidget *parent = nullptr);
+    void setDeviceId(const QString &deviceId, const QString &name);
+    void setPolicy(bool autoAccept, bool allowControl);
+    void setPairingCode(const QString &code);
+    void setBusy(bool busy);
+
+signals:
+    void connectRequested(const QString &input, const QString &password);
+    void pairingRequested();
+    void policyChanged(bool autoAccept, bool allowControl);
+
+private:
+    void submit();
+    void addRecent(const QString &id);
+    void rebuildRecents();
+
+    QLabel *m_deviceId = nullptr;
+    QLabel *m_pairCode = nullptr;
+    QLabel *m_pairHint = nullptr;
+    QLineEdit *m_input = nullptr;
+    QLineEdit *m_password = nullptr;
+    QPushButton *m_connectButton = nullptr;
+    QPushButton *m_pairButton = nullptr;
+    SwitchButton *m_autoAccept = nullptr;
+    SwitchButton *m_allowControl = nullptr;
+    QHBoxLayout *m_recentLayout = nullptr;
+    QString m_deviceIdRaw;
+};
+
+// 「本机」页：设备信息概览。
+class DevicePage : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit DevicePage(QWidget *parent = nullptr);
+    void setInfo(const QString &name, const QString &deviceId, const QString &platform,
+                 bool serverConnected, bool autoAccept, bool allowControl);
+
+private:
+    QLabel *m_name = nullptr;
+    QLabel *m_id = nullptr;
+    QLabel *m_platform = nullptr;
+    QLabel *m_status = nullptr;
+    QLabel *m_policy = nullptr;
+};
+
+// 「设置」页：信令/STUN + 诊断日志。
+class SettingsPage : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit SettingsPage(QWidget *parent = nullptr);
+    void setSettings(const QString &serverUrl, const QStringList &stun);
+    void appendLog(const QString &text);
+    void setSaveResult(bool ok, const QString &message);
+
+signals:
+    void saveRequested(const QString &serverUrl, const QStringList &stun);
+
+private:
+    void save();
+
+    QLineEdit *m_server = nullptr;
+    QPlainTextEdit *m_stun = nullptr;
+    QLabel *m_status = nullptr;
+    QPlainTextEdit *m_log = nullptr;
+};

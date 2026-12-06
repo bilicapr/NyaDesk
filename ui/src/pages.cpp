@@ -1,0 +1,391 @@
+#include "pages.h"
+
+#include <QClipboard>
+#include <QFont>
+#include <QFrame>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QObject>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QSettings>
+#include <QSignalBlocker>
+#include <QVBoxLayout>
+
+#include "switchbutton.h"
+
+namespace {
+
+QFrame *makeCard(QWidget *parent) {
+    auto *card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("card"));
+    return card;
+}
+
+QLabel *makePageTitle(const QString &text, QWidget *parent) {
+    auto *label = new QLabel(text, parent);
+    label->setObjectName(QStringLiteral("pageTitle"));
+    return label;
+}
+
+QLabel *makeHint(const QString &text, QWidget *parent) {
+    auto *label = new QLabel(text, parent);
+    label->setObjectName(QStringLiteral("hint"));
+    label->setWordWrap(true);
+    return label;
+}
+
+QLabel *makeCardTitle(const QString &text, QWidget *parent) {
+    auto *label = new QLabel(text, parent);
+    label->setObjectName(QStringLiteral("cardTitle"));
+    return label;
+}
+
+QFrame *makeSeparator(QWidget *parent) {
+    auto *line = new QFrame(parent);
+    line->setObjectName(QStringLiteral("line"));
+    line->setFrameShape(QFrame::NoFrame);
+    return line;
+}
+
+QString formatDeviceId(const QString &id) {
+    if (id.size() != 9)
+        return id;
+    return id.left(3) + QLatin1Char(' ') + id.mid(3, 3) + QLatin1Char(' ') + id.right(3);
+}
+
+} // namespace
+
+AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(28, 24, 28, 24);
+    root->setSpacing(18);
+
+    root->addWidget(makePageTitle(QStringLiteral("远程协助"), this));
+
+    // --- 本设备卡片 ---
+    auto *selfCard = makeCard(this);
+    auto *selfLayout = new QVBoxLayout(selfCard);
+    selfLayout->setContentsMargins(24, 20, 24, 20);
+    selfLayout->setSpacing(12);
+
+    auto *selfHead = new QHBoxLayout();
+    selfHead->addWidget(makeCardTitle(QStringLiteral("本设备"), selfCard));
+    selfHead->addStretch();
+    selfHead->addWidget(new QLabel(QStringLiteral("允许他人远程协助"), selfCard));
+    m_autoAccept = new SwitchButton(selfCard);
+    selfHead->addWidget(m_autoAccept);
+    selfLayout->addLayout(selfHead);
+    selfLayout->addWidget(makeHint(
+        QStringLiteral("开启后，持有本设备 ID 或配对码的人无需确认即可连接；关闭时由被控端弹窗确认。"),
+        selfCard));
+
+    auto *controlRow = new QHBoxLayout();
+    controlRow->addWidget(new QLabel(QStringLiteral("允许远程键鼠控制"), selfCard));
+    controlRow->addSpacing(8);
+    controlRow->addWidget(makeHint(QStringLiteral("关闭时只共享画面"), selfCard));
+    controlRow->addStretch();
+    m_allowControl = new SwitchButton(selfCard);
+    controlRow->addWidget(m_allowControl);
+    selfLayout->addLayout(controlRow);
+
+    selfLayout->addWidget(makeSeparator(selfCard));
+
+    auto *idRow = new QHBoxLayout();
+    auto *idCol = new QVBoxLayout();
+    idCol->setSpacing(4);
+    idCol->addWidget(makeHint(QStringLiteral("本设备 ID"), selfCard));
+    m_deviceId = new QLabel(QStringLiteral("— — —"), selfCard);
+    QFont idFont = m_deviceId->font();
+    idFont.setPointSize(20);
+    idFont.setBold(true);
+    idFont.setLetterSpacing(QFont::AbsoluteSpacing, 3);
+    m_deviceId->setFont(idFont);
+    m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    idCol->addWidget(m_deviceId);
+    idRow->addLayout(idCol);
+    idRow->addStretch();
+    auto *copyButton = new QPushButton(QStringLiteral("复制并分享"), selfCard);
+    copyButton->setObjectName(QStringLiteral("ghost"));
+    copyButton->setCursor(Qt::PointingHandCursor);
+    connect(copyButton, &QPushButton::clicked, this, [this] {
+        if (!m_deviceIdRaw.isEmpty())
+            QGuiApplication::clipboard()->setText(m_deviceIdRaw);
+    });
+    idRow->addWidget(copyButton);
+    selfLayout->addLayout(idRow);
+
+    auto *pairRow = new QHBoxLayout();
+    auto *pairCol = new QVBoxLayout();
+    pairCol->setSpacing(4);
+    m_pairCode = new QLabel(QString(), selfCard);
+    QFont codeFont = m_pairCode->font();
+    codeFont.setPointSize(18);
+    codeFont.setBold(true);
+    m_pairCode->setFont(codeFont);
+    m_pairCode->setStyleSheet(QStringLiteral("color:#2b6cf7;"));
+    m_pairCode->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    pairCol->addWidget(m_pairCode);
+    m_pairHint = makeHint(QStringLiteral("生成一次性配对码，有效期 5 分钟"), selfCard);
+    pairCol->addWidget(m_pairHint);
+    pairRow->addLayout(pairCol);
+    pairRow->addStretch();
+    m_pairButton = new QPushButton(QStringLiteral("生成配对码"), selfCard);
+    m_pairButton->setCursor(Qt::PointingHandCursor);
+    connect(m_pairButton, &QPushButton::clicked, this, &AssistPage::pairingRequested);
+    pairRow->addWidget(m_pairButton);
+    selfLayout->addLayout(pairRow);
+
+    root->addWidget(selfCard);
+
+    // --- 远控伙伴设备卡片 ---
+    auto *peerCard = makeCard(this);
+    auto *peerLayout = new QVBoxLayout(peerCard);
+    peerLayout->setContentsMargins(24, 20, 24, 20);
+    peerLayout->setSpacing(10);
+    peerLayout->addWidget(makeCardTitle(QStringLiteral("远控伙伴设备"), peerCard));
+    peerLayout->addWidget(makeHint(
+        QStringLiteral("通过其他设备的【设备 ID】或【配对码】建立远程连接"), peerCard));
+
+    auto *inputRow = new QHBoxLayout();
+    inputRow->setSpacing(10);
+    m_input = new QLineEdit(peerCard);
+    m_input->setPlaceholderText(QStringLiteral("设备 ID（9 位）或配对码（6 位）"));
+    m_password = new QLineEdit(peerCard);
+    m_password->setEchoMode(QLineEdit::Password);
+    m_password->setPlaceholderText(QStringLiteral("密码（可选）"));
+    m_password->setMaximumWidth(150);
+    m_connectButton = new QPushButton(QStringLiteral("连接"), peerCard);
+    m_connectButton->setObjectName(QStringLiteral("primary"));
+    m_connectButton->setCursor(Qt::PointingHandCursor);
+    m_connectButton->setMinimumWidth(88);
+    inputRow->addWidget(m_input, 1);
+    inputRow->addWidget(m_password);
+    inputRow->addWidget(m_connectButton);
+    peerLayout->addSpacing(4);
+    peerLayout->addLayout(inputRow);
+
+    auto *recentRow = new QHBoxLayout();
+    recentRow->addWidget(makeHint(QStringLiteral("最近连接"), peerCard));
+    recentRow->addStretch();
+    peerLayout->addLayout(recentRow);
+
+    auto *recentHost = new QWidget(peerCard);
+    m_recentLayout = new QHBoxLayout(recentHost);
+    m_recentLayout->setContentsMargins(0, 0, 0, 0);
+    m_recentLayout->setSpacing(8);
+    peerLayout->addWidget(recentHost);
+
+    root->addWidget(peerCard);
+    root->addStretch();
+
+    connect(m_connectButton, &QPushButton::clicked, this, &AssistPage::submit);
+    connect(m_input, &QLineEdit::returnPressed, this, &AssistPage::submit);
+    connect(m_autoAccept, &QAbstractButton::toggled, this, [this] {
+        emit policyChanged(m_autoAccept->isChecked(), m_allowControl->isChecked());
+    });
+    connect(m_allowControl, &QAbstractButton::toggled, this, [this] {
+        emit policyChanged(m_autoAccept->isChecked(), m_allowControl->isChecked());
+    });
+
+    rebuildRecents();
+}
+
+void AssistPage::setDeviceId(const QString &deviceId, const QString &name) {
+    Q_UNUSED(name);
+    m_deviceIdRaw = deviceId;
+    m_deviceId->setText(formatDeviceId(deviceId));
+}
+
+void AssistPage::setPolicy(bool autoAccept, bool allowControl) {
+    const QSignalBlocker blockAuto(m_autoAccept);
+    const QSignalBlocker blockControl(m_allowControl);
+    m_autoAccept->setChecked(autoAccept);
+    m_allowControl->setChecked(allowControl);
+}
+
+void AssistPage::setPairingCode(const QString &code) {
+    m_pairCode->setText(code);
+    m_pairHint->setText(QStringLiteral("配对码 5 分钟内有效，使用一次后失效"));
+}
+
+void AssistPage::setBusy(bool busy) {
+    m_connectButton->setEnabled(!busy);
+    m_connectButton->setText(busy ? QStringLiteral("连接中…") : QStringLiteral("连接"));
+}
+
+void AssistPage::submit() {
+    const QString text = m_input->text().trimmed();
+    if (text.isEmpty())
+        return;
+    addRecent(text);
+    emit connectRequested(text, m_password->text());
+}
+
+void AssistPage::addRecent(const QString &id) {
+    QSettings settings;
+    QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+    list.removeAll(id);
+    list.prepend(id);
+    while (list.size() > 8)
+        list.removeLast();
+    settings.setValue(QStringLiteral("recent/devices"), list);
+    rebuildRecents();
+}
+
+void AssistPage::rebuildRecents() {
+    while (QLayoutItem *item = m_recentLayout->takeAt(0)) {
+        if (QWidget *widget = item->widget())
+            widget->deleteLater();
+        delete item;
+    }
+    QWidget *host = m_recentLayout->parentWidget();
+    QSettings settings;
+    const QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+    if (list.isEmpty()) {
+        m_recentLayout->addWidget(makeHint(QStringLiteral("暂无记录"), host));
+        m_recentLayout->addStretch();
+        return;
+    }
+    for (const QString &id : list) {
+        auto *chip = new QPushButton(id, host);
+        chip->setObjectName(QStringLiteral("chip"));
+        chip->setCursor(Qt::PointingHandCursor);
+        connect(chip, &QPushButton::clicked, this, [this, id] { m_input->setText(id); });
+        m_recentLayout->addWidget(chip);
+        auto *remove = new QPushButton(QStringLiteral("✕"), host);
+        remove->setObjectName(QStringLiteral("chip"));
+        remove->setCursor(Qt::PointingHandCursor);
+        remove->setFixedWidth(30);
+        connect(remove, &QPushButton::clicked, this, [this, id] {
+            QSettings settings;
+            QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+            list.removeAll(id);
+            settings.setValue(QStringLiteral("recent/devices"), list);
+            rebuildRecents();
+        });
+        m_recentLayout->addWidget(remove);
+    }
+    m_recentLayout->addStretch();
+}
+
+DevicePage::DevicePage(QWidget *parent) : QWidget(parent) {
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(28, 24, 28, 24);
+    root->setSpacing(18);
+    root->addWidget(makePageTitle(QStringLiteral("我的设备"), this));
+
+    auto *card = makeCard(this);
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(makeCardTitle(QStringLiteral("本机"), card));
+    layout->addWidget(makeSeparator(card));
+
+    auto addRow = [&layout, card](const QString &caption) {
+        auto *row = new QHBoxLayout();
+        auto *label = makeHint(caption, card);
+        label->setMinimumWidth(90);
+        row->addWidget(label);
+        auto *value = new QLabel(QStringLiteral("—"), card);
+        value->setObjectName(QStringLiteral("value"));
+        value->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        row->addWidget(value, 1);
+        layout->addLayout(row);
+        return value;
+    };
+    m_name = addRow(QStringLiteral("名称"));
+    m_id = addRow(QStringLiteral("设备 ID"));
+    m_platform = addRow(QStringLiteral("平台"));
+    m_status = addRow(QStringLiteral("信令服务器"));
+    m_policy = addRow(QStringLiteral("被控策略"));
+
+    root->addWidget(card);
+    root->addStretch();
+}
+
+void DevicePage::setInfo(const QString &name, const QString &deviceId, const QString &platform,
+                         bool serverConnected, bool autoAccept, bool allowControl) {
+    m_name->setText(name);
+    m_id->setText(deviceId);
+    m_platform->setText(platform);
+    m_status->setText(serverConnected ? QStringLiteral("已连接") : QStringLiteral("离线"));
+    m_status->setStyleSheet(serverConnected ? QStringLiteral("color:#1a9c5b;")
+                                            : QStringLiteral("color:#d64545;"));
+    m_policy->setText(autoAccept ? (allowControl ? QStringLiteral("自动接受 · 允许键鼠")
+                                                 : QStringLiteral("自动接受 · 仅观看"))
+                                 : QStringLiteral("需确认"));
+}
+
+SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(28, 24, 28, 24);
+    root->setSpacing(18);
+    root->addWidget(makePageTitle(QStringLiteral("设置"), this));
+
+    auto *connCard = makeCard(this);
+    auto *connLayout = new QVBoxLayout(connCard);
+    connLayout->setContentsMargins(24, 20, 24, 20);
+    connLayout->setSpacing(8);
+    connLayout->addWidget(makeCardTitle(QStringLiteral("连接设置"), connCard));
+    connLayout->addWidget(makeHint(QStringLiteral("信令服务器"), connCard));
+    m_server = new QLineEdit(connCard);
+    m_server->setPlaceholderText(QStringLiteral("https://signaling.example.com"));
+    connLayout->addWidget(m_server);
+    connLayout->addWidget(makeHint(QStringLiteral("STUN 服务器（每行一个）"), connCard));
+    m_stun = new QPlainTextEdit(connCard);
+    m_stun->setFixedHeight(86);
+    m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
+    connLayout->addWidget(m_stun);
+
+    auto *saveRow = new QHBoxLayout();
+    m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
+    saveRow->addWidget(m_status, 1);
+    auto *saveButton = new QPushButton(QStringLiteral("保存"), connCard);
+    saveButton->setObjectName(QStringLiteral("primary"));
+    saveButton->setCursor(Qt::PointingHandCursor);
+    saveRow->addWidget(saveButton);
+    connLayout->addSpacing(4);
+    connLayout->addLayout(saveRow);
+    root->addWidget(connCard);
+
+    auto *logCard = makeCard(this);
+    auto *logLayout = new QVBoxLayout(logCard);
+    logLayout->setContentsMargins(24, 20, 24, 20);
+    logLayout->setSpacing(8);
+    logLayout->addWidget(makeCardTitle(QStringLiteral("诊断日志"), logCard));
+    m_log = new QPlainTextEdit(logCard);
+    m_log->setReadOnly(true);
+    m_log->setPlaceholderText(QStringLiteral("事件日志"));
+    logLayout->addWidget(m_log, 1);
+    root->addWidget(logCard, 1);
+
+    connect(saveButton, &QPushButton::clicked, this, &SettingsPage::save);
+}
+
+void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun) {
+    m_server->setText(serverUrl);
+    m_stun->setPlainText(stun.join(QLatin1Char('\n')));
+}
+
+void SettingsPage::appendLog(const QString &text) {
+    m_log->appendPlainText(text);
+}
+
+void SettingsPage::setSaveResult(bool ok, const QString &message) {
+    m_status->setText(ok ? QStringLiteral("已保存") : message);
+    m_status->setStyleSheet(ok ? QStringLiteral("color:#1a9c5b;")
+                               : QStringLiteral("color:#d64545;"));
+}
+
+void SettingsPage::save() {
+    QStringList stun;
+    for (const QString &line : m_stun->toPlainText().split(QLatin1Char('\n'))) {
+        const QString entry = line.trimmed();
+        if (!entry.isEmpty())
+            stun.append(entry);
+    }
+    emit saveRequested(m_server->text().trimmed(), stun);
+}
