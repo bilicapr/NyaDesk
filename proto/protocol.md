@@ -68,14 +68,14 @@ role（ui/host）关联。
 | method | params | result |
 |---|---|---|
 | `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
-| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, server_connected, udp_addr?}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, server_connected, udp_addr?}` |
 | `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
 | `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
 | `session.connect` | `{device_id, password?, mode:"view"\|"control"}` | `{session_id}` |
 | `session.accept` | `{session_id, allow:{view:bool, control:bool}}` | `{}` |
 | `session.reject` | `{session_id, reason}` | `{}` |
 | `session.close` | `{session_id}` | `{}` |
-| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc"}` | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool}` | `{}` |
 
 事件：
 

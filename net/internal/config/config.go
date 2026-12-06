@@ -39,6 +39,9 @@ type Settings struct {
 	Resolution string `json:"resolution"`
 	// Codec is h264 or hevc for the capture stream.
 	Codec string `json:"codec"`
+	// AllowInsecureHTTP permits plain http to non-loopback signaling servers.
+	// Testing only: device tokens would travel unencrypted.
+	AllowInsecureHTTP bool `json:"allow_insecure_http"`
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -81,7 +84,9 @@ func (s Settings) Validate() error {
 	if u.Scheme == "http" {
 		host := u.Hostname()
 		if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
-			return errors.New("server_url requires HTTPS outside loopback")
+			if !s.AllowInsecureHTTP {
+				return errors.New("server_url requires HTTPS outside loopback (or enable allow_insecure_http for testing)")
+			}
 		}
 	}
 	if len(s.STUN) > 16 {

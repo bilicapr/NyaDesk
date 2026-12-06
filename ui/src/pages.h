@@ -4,6 +4,7 @@
 #include <QStringList>
 #include <QWidget>
 
+class QCheckBox;
 class QComboBox;
 class QHBoxLayout;
 class QLabel;
@@ -70,14 +71,16 @@ class SettingsPage : public QWidget {
 public:
     explicit SettingsPage(QWidget *parent = nullptr);
     void setSettings(const QString &serverUrl, const QStringList &stun, int fps,
-                     int bitrateKbps, const QString &resolution, const QString &codec);
+                     int bitrateKbps, const QString &resolution, const QString &codec,
+                     bool allowInsecureHttp);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
     void setServiceStatus(const QString &text);
 
 signals:
     void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
-                       int bitrateKbps, const QString &resolution, const QString &codec);
+                       int bitrateKbps, const QString &resolution, const QString &codec,
+                       bool allowInsecureHttp);
 
 private:
     void save();
@@ -86,6 +89,7 @@ private:
     QPlainTextEdit *m_stun = nullptr;
     QComboBox *m_resolution = nullptr;
     QComboBox *m_codec = nullptr;
+    QCheckBox *m_allowInsecureHttp = nullptr;
     QComboBox *m_fps = nullptr;
     QComboBox *m_bitrate = nullptr;
     QLabel *m_status = nullptr;

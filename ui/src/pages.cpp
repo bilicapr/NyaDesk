@@ -1,5 +1,6 @@
 #include "pages.h"
 
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QFont>
@@ -348,6 +349,9 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_server = new QLineEdit(connCard);
     m_server->setPlaceholderText(QStringLiteral("https://signaling.example.com"));
     connLayout->addWidget(m_server);
+    m_allowInsecureHttp = new QCheckBox(
+        QStringLiteral("允许不安全 HTTP（仅测试：明文传输设备令牌）"), connCard);
+    connLayout->addWidget(m_allowInsecureHttp);
     connLayout->addWidget(makeHint(QStringLiteral("STUN 服务器（每行一个）"), connCard));
     m_stun = new QPlainTextEdit(connCard);
     m_stun->setFixedHeight(86);
@@ -416,7 +420,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
 
 void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
                                int bitrateKbps, const QString &resolution,
-                               const QString &codec) {
+                               const QString &codec, bool allowInsecureHttp) {
+    m_allowInsecureHttp->setChecked(allowInsecureHttp);
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
     const int fpsIndex = m_fps->findData(fps);
@@ -453,5 +458,6 @@ void SettingsPage::save() {
     emit saveRequested(m_server->text().trimmed(), stun,
                        m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
                        m_resolution->currentData().toString(),
-                       m_codec->currentData().toString());
+                       m_codec->currentData().toString(),
+                       m_allowInsecureHttp->isChecked());
 }

@@ -173,6 +173,7 @@ func (a *daemon) update(params json.RawMessage) error {
 		BitrateKbps  *int      `json:"bitrate_kbps"`
 		Resolution   *string   `json:"resolution"`
 		Codec        *string   `json:"codec"`
+		AllowInsecureHTTP *bool `json:"allow_insecure_http"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
@@ -203,6 +204,9 @@ func (a *daemon) update(params json.RawMessage) error {
 	}
 	if p.Codec != nil {
 		next.Codec = *p.Codec
+	}
+	if p.AllowInsecureHTTP != nil {
+		next.AllowInsecureHTTP = *p.AllowInsecureHTTP
 	}
 	if err := next.Save(a.dir); err != nil {
 		return err
@@ -242,6 +246,7 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["bitrate_kbps"] = cfg.BitrateKbps
 			result["resolution"] = cfg.Resolution
 			result["codec"] = cfg.Codec
+			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
 		}
 		return result, nil
 	case "settings.update":
