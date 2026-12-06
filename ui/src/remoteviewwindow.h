@@ -1,13 +1,15 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QString>
+#include <QTimer>
 
 #include "framelesswindow.h"
 
 class NetClient;
 class RemoteView;
 class QLabel;
-class QToolBar;
+class QPushButton;
 
 class RemoteViewWindow : public FramelessWindow {
     Q_OBJECT
@@ -21,6 +23,7 @@ public:
     QString sessionId() const { return m_sessionId; }
     void setPermission(bool view, bool control);
     void handleVideoFrame(const QByteArray &payload);
+    void setStatus(double rttMs);
 
 signals:
     void closed(const QString &sessionId);
@@ -34,8 +37,11 @@ private:
 
     NetClient *m_net = nullptr;
     RemoteView *m_view = nullptr;
-    QToolBar *m_toolbar = nullptr;
-    QLabel *m_status = nullptr;
+    QLabel *m_duration = nullptr;
+    QPushButton *m_statsButton = nullptr;
+    QTimer m_clock;
+    QElapsedTimer m_start;
+    double m_rttMs = -1.0;
     QString m_sessionId;
     bool m_fullscreen = false;
     bool m_viewAllowed = true;

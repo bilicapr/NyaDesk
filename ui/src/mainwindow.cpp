@@ -335,6 +335,13 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
         return;
     }
 
+    if (event == QLatin1String("session.stats")) {
+        if (m_remoteWindow &&
+            m_remoteWindow->sessionId() == data.value(QStringLiteral("session_id")).toString())
+            m_remoteWindow->setStatus(data.value(QStringLiteral("rtt_ms")).toDouble());
+        return;
+    }
+
     if (event == QLatin1String("session.permission")) {
         if (m_remoteWindow &&
             m_remoteWindow->sessionId() == data.value(QStringLiteral("session_id")).toString()) {

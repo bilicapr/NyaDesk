@@ -1,11 +1,9 @@
 #include "remoteviewwindow.h"
 
-#include <QAction>
 #include <QCloseEvent>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QStatusBar>
-#include <QToolBar>
+#include <QPushButton>
 
 #include "netclient.h"
 #include "remoteview.h"
@@ -17,38 +15,76 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     setAttribute(Qt::WA_DeleteOnClose);
     resize(1280, 800);
 
-    auto *titleLeft = new QWidget(this);
-    auto *titleRow = new QHBoxLayout(titleLeft);
-    titleRow->setContentsMargins(2, 0, 0, 0);
-    titleRow->setSpacing(8);
-    auto *title = new QLabel(peerTitle, titleLeft);
-    title->setObjectName(QStringLiteral("titleText"));
-    titleRow->addWidget(title);
-    installTitleBar(titleLeft);
-
     m_view = new RemoteView(this);
     m_view->setSessionId(sessionId.toLongLong());
     setCentralWidget(m_view);
 
-    m_toolbar = addToolBar(tr("Session"));
-    m_toolbar->setMovable(false);
+    // Tab-like title: screen glyph, session name, close-session button.
+    auto *tab = new QWidget(this);
+    auto *tabRow = new QHBoxLayout(tab);
+    tabRow->setContentsMargins(2, 0, 0, 0);
+    tabRow->setSpacing(8);
+    auto *screenGlyph = new QLabel(QStringLiteral("▣"), tab);
+    screenGlyph->setStyleSheet(QStringLiteral("color:#2b6cf7;font-size:15px;"));
+    tabRow->addWidget(screenGlyph);
+    auto *tabTitle = new QLabel(peerTitle, tab);
+    tabRow->addWidget(tabTitle);
+    auto *closeSession = new QPushButton(QStringLiteral("✕"), tab);
+    closeSession->setObjectName(QStringLiteral("titleButton"));
+    closeSession->setFixedSize(22, 22);
+    closeSession->setCursor(Qt::PointingHandCursor);
+    closeSession->setToolTip(tr("断开连接"));
+    connect(closeSession, &QPushButton::clicked, this, &RemoteViewWindow::requestDisconnect);
+    tabRow->addWidget(closeSession);
+    installTitleBar(tab);
 
-    auto *fullscreen = m_toolbar->addAction(tr("全屏"));
-    connect(fullscreen, &QAction::triggered, this, &RemoteViewWindow::toggleFullscreen);
+    auto makeAction = [this](const QString &text, bool checkable) {
+        auto *button = new QPushButton(text, this);
+        button->setObjectName(QStringLiteral("titleGhost"));
+        button->setCheckable(checkable);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setFixedHeight(28);
+        button->setFocusPolicy(Qt::NoFocus);
+        return button;
+    };
+    m_duration = new QLabel(QStringLiteral("00:00:00"), this);
+    m_duration->setObjectName(QStringLiteral("titleText"));
+    addTitleAction(m_duration);
 
-    auto *disconnectAction = m_toolbar->addAction(tr("断开"));
-    connect(disconnectAction, &QAction::triggered, this,
-            &RemoteViewWindow::requestDisconnect);
+    m_statsButton = makeAction(tr("状态"), true);
+    m_statsButton->setChecked(true);
+    m_statsButton->setToolTip(tr("显示/隐藏实时状态"));
+    addTitleAction(m_statsButton);
 
-    m_status = new QLabel(tr("已连接"), this);
-    statusBar()->addWidget(m_status);
+    auto *fullscreen = makeAction(tr("全屏"), false);
+    addTitleAction(fullscreen);
+    auto *disconnect = makeAction(tr("断开"), false);
+    addTitleAction(disconnect);
 
+    connect(fullscreen, &QPushButton::clicked, this, &RemoteViewWindow::toggleFullscreen);
+    connect(disconnect, &QPushButton::clicked, this, &RemoteViewWindow::requestDisconnect);
+    connect(m_statsButton, &QPushButton::toggled, this, [this](bool checked) {
+        m_view->setOverlayVisible(checked);
+    });
     connect(m_view, &RemoteView::inputEvent, this, [this](const QJsonObject &ev) {
         if (m_controlAllowed && m_net)
             m_net->sendInput(m_sessionId, ev);
     });
-    connect(m_view, &RemoteView::escapePressed, this,
-            &RemoteViewWindow::toggleFullscreen);
+    connect(m_view, &RemoteView::escapePressed, this, &RemoteViewWindow::toggleFullscreen);
+
+    m_start.start();
+    m_clock.setInterval(1000);
+    connect(&m_clock, &QTimer::timeout, this, [this] {
+        const qint64 secs = m_start.elapsed() / 1000;
+        m_duration->setText(QStringLiteral("%1:%2:%3")
+                                .arg(secs / 3600, 2, 10, QLatin1Char('0'))
+                                .arg((secs / 60) % 60, 2, 10, QLatin1Char('0'))
+                                .arg(secs % 60, 2, 10, QLatin1Char('0')));
+        m_view->setStatistics(m_rttMs, m_statsButton->isChecked());
+    });
+    m_clock.start();
+
+    setPermission(true, true);
 }
 
 RemoteViewWindow::~RemoteViewWindow() = default;
@@ -62,21 +98,23 @@ void RemoteViewWindow::setPermission(bool view, bool control) {
     m_viewAllowed = view;
     m_controlAllowed = control;
     m_view->setControlEnabled(control);
-    m_status->setText(control ? tr("已连接 · 可控制")
-                              : (view ? tr("已连接 · 仅观看")
-                                      : tr("未授权")));
+    if (!view)
+        m_view->clear();
+}
+
+void RemoteViewWindow::setStatus(double rttMs) {
+    m_rttMs = rttMs;
+    m_view->setStatistics(m_rttMs, m_statsButton->isChecked());
 }
 
 void RemoteViewWindow::toggleFullscreen() {
     m_fullscreen = !m_fullscreen;
     if (m_fullscreen) {
-        m_toolbar->hide();
-        statusBar()->hide();
+        setTitleBarVisible(false);
         showFullScreen();
     } else {
         showNormal();
-        m_toolbar->show();
-        statusBar()->show();
+        setTitleBarVisible(true);
     }
 }
 
@@ -90,5 +128,5 @@ void RemoteViewWindow::closeEvent(QCloseEvent *event) {
     if (m_net)
         m_net->closeSession(m_sessionId);
     emit closed(m_sessionId);
-    QMainWindow::closeEvent(event);
+    FramelessWindow::closeEvent(event);
 }

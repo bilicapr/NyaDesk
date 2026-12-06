@@ -1,6 +1,7 @@
 #include "remoteview.h"
 
 #include <QDebug>
+#include <QFontMetrics>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
@@ -90,6 +91,17 @@ RemoteView::RemoteView(QWidget *parent) : QWidget(parent) {
     setAttribute(Qt::WA_OpaquePaintEvent);
     setMinimumSize(320, 200);
     m_decoder = nyadesk_decoder_create();
+
+    m_statsTimer.setInterval(1000);
+    connect(&m_statsTimer, &QTimer::timeout, this, [this] {
+        m_fps = double(m_frames);
+        m_kbps = double(m_bytes) * 8.0 / 1000.0;
+        m_frames = 0;
+        m_bytes = 0;
+        if (m_overlayVisible)
+            update();
+    });
+    m_statsTimer.start();
 }
 
 RemoteView::~RemoteView() {
@@ -106,9 +118,25 @@ void RemoteView::clear() {
     update();
 }
 
+void RemoteView::setOverlayVisible(bool visible) {
+    if (m_overlayVisible == visible)
+        return;
+    m_overlayVisible = visible;
+    update();
+}
+
+void RemoteView::setStatistics(double rttMs, bool showOverlay) {
+    m_rttMs = rttMs;
+    setOverlayVisible(showOverlay);
+}
+
 void RemoteView::handleVideoFrame(const QByteArray &payload) {
     if (payload.size() <= kFrameHeader)
         return;
+    if (!m_sessionClock.isValid())
+        m_sessionClock.start();
+    ++m_frames;
+    m_bytes += quint64(payload.size());
     const quint64 session = readU64(payload, 0);
     Q_UNUSED(session);
     const quint16 width = readU16(payload, 18);
@@ -170,6 +198,50 @@ void RemoteView::paintEvent(QPaintEvent *) {
         p.setPen(Qt::darkGray);
         p.drawText(rect(), Qt::AlignCenter, tr("Waiting for video…"));
     }
+    if (m_overlayVisible)
+        paintStatistics(p);
+}
+
+void RemoteView::paintStatistics(QPainter &painter) {
+    QStringList lines;
+    const qint64 secs = m_sessionClock.isValid() ? m_sessionClock.elapsed() / 1000 : 0;
+    lines << QStringLiteral("%1:%2:%3")
+                 .arg(secs / 3600, 2, 10, QLatin1Char('0'))
+                 .arg((secs / 60) % 60, 2, 10, QLatin1Char('0'))
+                 .arg(secs % 60, 2, 10, QLatin1Char('0'));
+    lines << QStringLiteral("UDP P2P");
+    lines << QStringLiteral("%1 fps").arg(m_fps, 0, 'f', 1);
+    lines << QStringLiteral("%1 Kbps").arg(m_kbps, 0, 'f', 1);
+    lines << (m_rttMs >= 0.0 ? QStringLiteral("%1 ms").arg(qRound(m_rttMs))
+                             : QStringLiteral("延迟 —"));
+    lines << (m_sourceSize.isValid()
+                  ? QStringLiteral("%1x%2").arg(m_sourceSize.width()).arg(m_sourceSize.height())
+                  : QStringLiteral("分辨率 —"));
+
+    QFont font(QStringLiteral("Consolas"));
+    font.setPixelSize(12);
+    painter.save();
+    painter.setFont(font);
+    const QFontMetrics fm(font);
+    int textWidth = 0;
+    for (const QString &line : lines)
+        textWidth = qMax(textWidth, fm.horizontalAdvance(line));
+    const int lineHeight = fm.height() + 2;
+    const int padding = 10;
+    const QRect box(this->width() - textWidth - padding * 2 - 16,
+                    this->height() - lineHeight * lines.size() - padding * 2 - 16,
+                    textWidth + padding * 2, lineHeight * lines.size() + padding * 2);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(QColor(20, 20, 20, 200));
+    painter.drawRoundedRect(box, 8, 8);
+    painter.setPen(QColor(235, 238, 242));
+    int y = box.top() + padding + fm.ascent();
+    for (const QString &line : lines) {
+        painter.drawText(box.left() + padding, y, line);
+        y += lineHeight;
+    }
+    painter.restore();
 }
 
 bool RemoteView::sendMouseMove(const QPointF &pos) {

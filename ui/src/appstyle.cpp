@@ -79,6 +79,21 @@ QPushButton#titleButtonClose:hover {
     background: #e81123;
     color: #ffffff;
 }
+QPushButton#titleGhost {
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    padding: 0 10px;
+    color: #3c4048;
+    font-size: 12px;
+}
+QPushButton#titleGhost:hover {
+    background: #f2f4f7;
+}
+QPushButton#titleGhost:checked {
+    background: #e8f0ff;
+    color: #2b6cf7;
+}
 QToolBar {
     background: #ffffff;
     border: none;

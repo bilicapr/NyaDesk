@@ -44,6 +44,7 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
         return button;
     };
     auto *minimize = makeButton(QStringLiteral("–"), QStringLiteral("titleButton"));
+    m_minimizeButton = minimize;
     m_maximizeButton = makeButton(QStringLiteral("□"), QStringLiteral("titleButton"));
     auto *close = makeButton(QStringLiteral("✕"), QStringLiteral("titleButtonClose"));
     m_titleLayout->addWidget(minimize);
@@ -60,6 +61,18 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
         layout->addWidget(content, 1);
     }
     setCentralWidget(root);
+}
+
+void FramelessWindow::addTitleAction(QWidget *action) {
+    if (!m_titleLayout)
+        return;
+    const int index = m_titleLayout->indexOf(m_minimizeButton);
+    m_titleLayout->insertWidget(index >= 0 ? index : m_titleLayout->count(), action);
+}
+
+void FramelessWindow::setTitleBarVisible(bool visible) {
+    if (m_titleBar)
+        m_titleBar->setVisible(visible);
 }
 
 void FramelessWindow::toggleMaximize() {

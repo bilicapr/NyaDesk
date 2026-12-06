@@ -144,6 +144,10 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 	m.workers.Go(func() {
 		failures <- link.ServeControl(func(d time.Duration) {
 			m.log.Info("quic control pong", "session_id", e.id, "rtt", d)
+			m.sink.Event(e.role, "session.stats", struct {
+				SessionID string  `json:"session_id"`
+				RTTMs     float64 `json:"rtt_ms"`
+			}{e.id, float64(d.Microseconds()) / 1000.0})
 		})
 	})
 	if e.role == ipc.UI {
