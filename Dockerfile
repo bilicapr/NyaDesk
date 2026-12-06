@@ -4,6 +4,12 @@
 # bookworm-slim 用 glibc，workerd 的预编译二进制依赖它；不要换 alpine。
 FROM node:24-bookworm-slim
 
+# workerd starts an internal TLS-capable "internet" service and refuses to run
+# without a system CA bundle; bookworm-slim does not ship ca-certificates.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Local Explorer / Observability 是免鉴权的本地管理接口（可直写 DO 的 SQLite），
 # 只要端口对外就必须关掉。
 ENV NODE_ENV=development \
