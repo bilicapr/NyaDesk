@@ -170,7 +170,7 @@ impl H264Encoder {
                         seq: frame.seq,
                     }));
                 }
-                Err(_) => nvenc_failed = true,
+                Err(error) => { eprintln!("[nvenc] encode failed: {error}"); nvenc_failed = true; }
             }
         }
         // A hardware encode failure at runtime drops to OpenH264 for the

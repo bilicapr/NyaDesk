@@ -148,69 +148,17 @@ impl NvencEncoder {
     }
 
     fn initialize(&mut self, width: u32, height: u32) -> Result<()> {
-        let get_preset_simple = self
-            .api
-            .nvEncGetEncodePresetConfig
-            .ok_or_else(|| other("nvEncGetEncodePresetConfig missing"))?;
-        let mut candidates: Vec<GUID> = vec![
-            NV_ENC_PRESET_P1_GUID,
-            NV_ENC_PRESET_P2_GUID,
-            NV_ENC_PRESET_P3_GUID,
-            NV_ENC_PRESET_P4_GUID,
-            NV_ENC_PRESET_P5_GUID,
-            NV_ENC_PRESET_P6_GUID,
-            NV_ENC_PRESET_P7_GUID,
-        ];
-        if let (Some(count), Some(guids)) = (
-            self.api.nvEncGetEncodePresetCount,
-            self.api.nvEncGetEncodePresetGUIDs,
-        ) {
-            unsafe {
-                let mut n = 0u32;
-                if count(self.encoder, NV_ENC_CODEC_H264_GUID, &mut n) == NVENCSTATUS::NV_ENC_SUCCESS {
-                    let mut list = vec![NV_ENC_CODEC_H264_GUID; n.max(1) as usize];
-                    let mut got = 0u32;
-                    let status = guids(self.encoder, NV_ENC_CODEC_H264_GUID, list.as_mut_ptr(), n, &mut got);
-                    if status == NVENCSTATUS::NV_ENC_SUCCESS {
-                        candidates.extend_from_slice(&list[..got as usize]);
-                    }
-                }
-            }
-        }
-        let mut preset = NV_ENC_PRESET_CONFIG {
-            version: NV_ENC_PRESET_CONFIG_VER,
+        // Build the encoder configuration ourselves instead of asking the
+        // driver for a preset: on this driver generation the preset query
+        // rejects every GUID with NV_ENC_ERR_UNSUPPORTED_PARAM.
+        let mut config = NV_ENC_CONFIG {
+            version: NV_ENC_CONFIG_VER,
             ..Default::default()
         };
-        let mut chosen = false;
-        for candidate in candidates {
-            let mut current = NV_ENC_PRESET_CONFIG {
-                version: NV_ENC_PRESET_CONFIG_VER,
-                ..Default::default()
-            };
-            let status = unsafe {
-                get_preset_simple(
-                    self.encoder,
-                    NV_ENC_CODEC_H264_GUID,
-                    candidate,
-                    &mut current,
-                )
-            };
-            if status == NVENCSTATUS::NV_ENC_SUCCESS
-                && current.presetCfg.rcParams.rateControlMode as u32 != 0
-            {
-                preset = current;
-                chosen = true;
-                break;
-            }
-        }
-        if !chosen {
-            return Err(other("driver rejected every preset configuration"));
-        }
-
-        let mut config = preset.presetCfg;
         config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
         config.gopLength = self.fps.saturating_mul(2).max(2);
         config.frameIntervalP = 1; // no B-frames, low latency
+        config.rcParams.version = NV_ENC_RC_PARAMS_VER;
         config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
         config.rcParams.averageBitRate = self.bitrate_bps;
         config.rcParams.maxBitRate = self
@@ -218,6 +166,11 @@ impl NvencEncoder {
             .saturating_add(self.bitrate_bps / 2);
         config.rcParams.vbvBufferSize = self.bitrate_bps / 2;
         config.rcParams.lowDelayKeyFrameScale = 1;
+        unsafe {
+            // 4:2:0; a zeroed codec config means chromaFormatIDC = 0, which
+            // NVENC rejects as an unsupported color format.
+            config.encodeCodecConfig.h264Config.chromaFormatIDC = 1;
+        }
 
         let mut params = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
