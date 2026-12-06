@@ -106,6 +106,8 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_deviceId->setFont(idFont);
     m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
     idCol->addWidget(m_deviceId);
+    idCol->addWidget(makeHint(QStringLiteral("验证方式：仅使用临时验证码（生成配对码后 5 分钟内有效）"),
+                              selfCard));
     idRow->addLayout(idCol);
     idRow->addStretch();
     auto *copyButton = new QPushButton(QStringLiteral("复制并分享"), selfCard);
@@ -171,6 +173,15 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *recentRow = new QHBoxLayout();
     recentRow->addWidget(makeHint(QStringLiteral("最近连接"), peerCard));
     recentRow->addStretch();
+    auto *clearRecents = new QPushButton(QStringLiteral("清除记录"), peerCard);
+    clearRecents->setObjectName(QStringLiteral("ghost"));
+    clearRecents->setCursor(Qt::PointingHandCursor);
+    connect(clearRecents, &QPushButton::clicked, this, [this] {
+        QSettings settings;
+        settings.setValue(QStringLiteral("recent/devices"), QStringList());
+        rebuildRecents();
+    });
+    recentRow->addWidget(clearRecents);
     peerLayout->addLayout(recentRow);
 
     auto *recentHost = new QWidget(peerCard);
