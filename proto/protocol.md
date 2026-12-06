@@ -1,0 +1,222 @@
+# NyaDesk Protocol v0.1
+
+Status: **frozen for M0**。三端（Go / Rust / C++）按本文档实现，改动需同步更新本文件与版本号。
+
+## 1. 约定
+
+- 整数一律 **little-endian**（LE）。
+- 字符串 UTF-8。
+- 字节序、字段偏移以本文件为准；未知字段忽略，未知 type 直接丢弃并计数。
+- 协议版本：`1`。`hello` 中携带，不匹配则拒绝并返回 `PROTO_UNSUPPORTED`。
+- 时间：Unix 毫秒（`i64`）；视频时间戳用微秒（`u64`）。
+- 控制消息最大 **64 KiB**；视频帧最大 **16 MiB**（单帧 H.264 access unit）。
+- 身份：设备本地 Ed25519 密钥对。**设备公钥指纹** = SHA-256(32 字节原始公钥) 的小写 hex。
+  `device_id` = 对 SHA-256(pubkey) 从最高位起每 5 bit 取一个槽位（共 45 bit），映射到字母表
+  `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`，得到 9 字符。**QUIC 证书指纹**是另一个值 =
+  SHA-256(证书 SPKI) 的小写 hex，只出现在 offer/answer 的 `cert_fingerprint` 字段。
+- 设备 id 推导与 Worker（NyaDesk_SERVER 仓库 `src/auth.ts: publicKeyIdentity`）必须逐位一致。
+
+## 2. 本地 IPC
+
+每种 profile 一套端点（profile 默认 `default`）：
+
+- Windows：`\\.\pipe\nyadesk-net-<profile>`（控制）、`\\.\pipe\nyadesk-net-<profile>-media`（媒体）
+- Linux：`$XDG_RUNTIME_DIR/nyadesk/<profile>/net.sock`（控制）、`net-media.sock`（媒体）
+
+连接建立后客户端首先发送 `hello`（控制连接）。每条消息的帧格式：
+
+```
+u32 length      # = 1 (type) + payload length
+u8  type        # 1 = JSON control, 2 = video frame, 3 = input event JSON, 4 = clipboard (reserved)
+u8  payload[length-1]
+```
+
+控制连接承载 type 1、3；媒体连接承载 type 2。type 4 预留给剪贴板。
+
+**媒体连接关联**：媒体连接建立后，客户端必须先发一条 type 1 JSON 控制消息：
+
+```json
+{"id":"m1","method":"media.hello","params":{"role":"ui"}}
+```
+
+服务端回 `{"id":"m1","ok":true}`。随后该连接只承载 type 2 视频帧；控制连接与该媒体连接通过
+role（ui/host）关联。
+
+### 2.1 控制消息（type 1，JSON 对象，UTF-8，无换行）
+
+请求：
+
+```json
+{"id":"req-1","method":"session.connect","params":{}}
+```
+
+响应：
+
+```json
+{"id":"req-1","ok":true,"result":{}}
+{"id":"req-1","ok":false,"error":{"code":"AUTH_FAILED","message":"..."}}
+```
+
+事件（无 id）：
+
+```json
+{"event":"session.state","data":{}}
+```
+
+方法：
+
+| method | params | result |
+|---|---|---|
+| `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, server_connected, udp_addr?}` |
+| `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
+| `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
+| `session.connect` | `{device_id, password?, mode:"view"\|"control"}` | `{session_id}` |
+| `session.accept` | `{session_id, allow:{view:bool, control:bool}}` | `{}` |
+| `session.reject` | `{session_id, reason}` | `{}` |
+| `session.close` | `{session_id}` | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool}` | `{}` |
+
+事件：
+
+| event | data |
+|---|---|
+| `session.state` | `{session_id, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic", addr?, error?}` |
+| `session.permission` | `{session_id, view:bool, control:bool}` |
+| `session.incoming` | `{session_id, from_device_id, fingerprint, auto_accept, allow_control}`（host 侧收到连接请求；后两项是本机 net 策略，host 未用命令行显式指定时采用） |
+| `device.online` | `{device_id, online:bool}` |
+| `error` | `{code, message}` |
+
+### 2.2 输入事件（type 3，JSON）
+
+由控制端 `ui` 发往 net，net 转发给对端，再由对端 net 投递给 `host`：
+
+```json
+{"session_id":"...","event":{"kind":"key","code":4,"down":true}}
+{"session_id":"...","event":{"kind":"mouse_move","x":0.5,"y":0.5,"screen":0}}
+{"session_id":"...","event":{"kind":"mouse_button","button":1,"down":true}}
+{"session_id":"...","event":{"kind":"wheel","dx":0,"dy":-1}}
+{"session_id":"...","event":{"kind":"key_text","text":"你好"}}
+```
+
+- `key.code` 为 USB HID Usage Code（Keyboard/Keypad page 0x07）。
+- `mouse_move` 坐标归一化到 [0,1]，相对目标屏幕 `screen`；由 host 换算为像素坐标。
+- 断线、关闭会话、授权撤销时，双方清空按下的键并请求释放。
+
+### 2.3 视频帧（type 2，二进制）
+
+```
+u64 session_id      # net 分配的会话内部 id（host/ui 侧与 session 对应）
+u64 seq             # 帧序号，单调递增
+u8  flags           # bit0 keyframe, bit1 config(SPS/PPS), bit2 screen_changed
+u8  screen          # 屏幕序号
+u16 width
+u16 height
+u64 pts_us
+u8  nal[...]        # Annex-B H.264 access unit
+```
+
+## 3. 信令（Cloudflare Worker）
+
+### 3.1 HTTP API
+
+所有请求/响应 `Content-Type: application/json`；除注册外需要 `Authorization: Bearer <device_token>`。
+
+| method | path | body | resp |
+|---|---|---|---|
+| POST | `/v1/devices/begin` | `{device_id, pubkey_b64}` | `{challenge_b64, expires_at}` |
+| POST | `/v1/devices/complete` | `{device_id, challenge_b64, signature_b64, name, platform}` | `{device_token, device_id}` |
+| POST | `/v1/pairings` | `{}` | `{code, expires_at}` |
+| POST | `/v1/pairings/lookup` | `{code}` | `{device_id, fingerprint, online:bool}` |
+| POST | `/v1/token/revoke` | `{}` | `{ok:true}` |
+| GET | `/v1/ws` | `Authorization: Bearer` | WebSocket upgrade |
+| GET | `/v1/health` | - | `{ok:true, version}` |
+
+签名消息：`NyaDesk-register:<device_id>:<challenge_b64>`，Ed25519，Base64。
+`device_id` 必须等于由 `pubkey` 计算的 9 位 Base32；`begin` 的挑战 5 分钟有效、一次性。
+`fingerprint` 为设备公钥 SHA-256 hex（Worker 由注册公钥计算并保存）。
+
+配对码：6 位数字，TTL 5 分钟；`lookup` 原子消费一次；按设备/来源限流
+（MVP：每设备 10 次/分钟，全局每 IP 30 次/分钟）。
+
+### 3.2 WebSocket 消息
+
+客户端 → 服务端：
+
+```json
+{"type":"hello","proto":1}
+{"type":"signal","to":"<device_id>","payload":{"kind":"offer","session_id":"...","candidates":[],"cert_fingerprint":"...","password_required":false}}
+{"type":"signal","to":"<device_id>","payload":{"kind":"answer","session_id":"...","candidates":[],"cert_fingerprint":"..."}}
+{"type":"signal","to":"<device_id>","payload":{"kind":"candidate","session_id":"...","candidate":{"addr":"...","family":"ipv4","type":"srflx"}}}
+{"type":"signal","to":"<device_id>","payload":{"kind":"reject","session_id":"...","reason":"..."}}
+{"type":"ping","t":0}
+```
+
+服务端 → 客户端：
+
+```json
+{"type":"hello_ok","device_id":"...","proto":1}
+{"type":"signal","from":"<device_id>","payload":{...}}
+{"type":"peer_online","device_id":"...","online":true}
+{"type":"error","code":"...","message":"..."}
+{"type":"pong","t":0}
+```
+
+`candidate` 对象：
+
+```json
+{"addr":"[2001:db8::1]:4433","family":"ipv6","type":"srflx|host"}
+```
+
+- `offer` 由**控制端**发起，`answer` 由被控端返回；控制端为 QUIC `Dial` 方，被控端 `Listen`。
+- **授权前置**：被控端 net 收到 offer 后不得立即回复 answer；先通过 IPC 向 `host` 推送
+  `session.incoming`，等 `host` 调用 `session.accept`（或 `session.reject`）后，才发送 answer、
+  公告 candidate 并开始打洞。QUIC 建立后仍执行 §4 的 `auth` 授权。
+- 双方都向对方 candidate 发 UDP 探针；探针包 = 4 字节魔数 `0E 59 00 00` + 会话 id 的
+  `u64 LE`（与视频帧头中的数值相同，不是十进制字符串截断）。首字节 `0x0E` 高两位为 `00`，
+  会被 quic-go 分流到 `ReadNonQUICPacket`。
+- 身份验证：QUIC 自签证书 SPKI 指纹必须等于 `payload.cert_fingerprint`；不匹配立即断开并报
+  `PEER_IDENTITY_MISMATCH`。
+- 授权：QUIC 控制流首条消息为 `auth`，见 §4。
+
+## 4. QUIC 会话
+
+一个会话一个 QUIC 连接。双方 `tls.Config.NextProtos = ["nyadesk/1"]`，TLS 1.3，自签证书，
+0-RTT 关闭。流分配：
+
+| stream id | 用途 |
+|---|---|
+| 0 | 控制（双向 JSON 行，每行一个对象） |
+| 4 | 视频（控制端打开并立即发空 FIN 表示只接收；被控端写帧） |
+| 8 | 输入（控制端写 `{"event":{...}}` JSON 行；被控端读） |
+| 12 | 文件（后续） |
+| 16 | 剪贴板（后续） |
+
+视频流上的帧格式：`u32 LE length` + **30 字节帧头** + H.264 NAL；帧头字段与 §2.3 完全一致
+（8+8+1+1+2+2+8 = 30）。整个 payload 与本地媒体连接 type 2 的 payload 相同（不含 IPC 的
+`length+type` 包装）。会话 id 在二进制帧头与 IPC 中是 `u64`；在控制流/输入流 JSON 中是
+无前导零的十进制字符串（避免 JSON number 精度问题），表示同一个数值。
+
+控制流首条消息：
+
+```json
+{"type":"auth","session_id":"...","password":"..."}
+```
+
+被控端回复：
+
+```json
+{"type":"auth_ok","permission":{"view":true,"control":true}}
+{"type":"auth_fail","reason":"..."}
+```
+
+`permission.control=false` 时仅传输视频，输入流不创建。
+
+## 5. 错误码
+
+- 信令/授权：`AUTH_FAILED`, `PAIR_CODE_INVALID`, `PAIR_CODE_EXPIRED`, `DEVICE_OFFLINE`,
+  `SIGNAL_REJECTED`, `RATE_LIMITED`, `PROTO_UNSUPPORTED`, `TOKEN_INVALID`
+- 网络：`CANDIDATES_EMPTY`, `PROBE_TIMEOUT`, `QUIC_HANDSHAKE_FAILED`,
+  `PEER_IDENTITY_MISMATCH`, `RELAY_UNAVAILABLE`
+- 媒体/输入：`CAPTURE_FAILED`, `ENCODE_FAILED`, `DECODE_FAILED`, `PERMISSION_DENIED`,
+  `NOT_SUPPORTED`
