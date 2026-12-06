@@ -62,8 +62,8 @@ bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
     m_control.connectToServer(controlServerName(profile));
     if (!m_control.waitForConnected(timeoutMs)) {
         m_connecting = false;
-        emit errorOccurred(QStringLiteral("cannot reach nyadesk-net: ") +
-                           m_control.errorString());
+        // Callers decide whether this is fatal (the UI starts the daemon and
+        // retries), so only the raw socket error is reported by the error slot.
         return false;
     }
 
