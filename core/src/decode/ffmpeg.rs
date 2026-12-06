@@ -98,6 +98,9 @@ impl FfmpegDecoder {
                 return Err("avcodec_alloc_context3 failed".into());
             }
 
+            // Low latency: no frame threading, emit each access unit at once.
+            (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            (*ctx).thread_type = 2; // FF_THREAD_SLICE
             let mut hw_device: *mut ffi::AVBufferRef = ptr::null_mut();
             let created = ffi::av_hwdevice_ctx_create(
                 &mut hw_device,
@@ -331,6 +334,9 @@ impl FfmpegDecoder {
 }
 
 fn looks_like_hevc(annex_b: &[u8]) -> bool {
+    // Decide from the first parameter-set NAL: H.264 SPS/PPS headers are
+    // 0x67/0x68 (forbidden bit clear, type 7/8); an HEVC VPS/SPS/PPS starts
+    // with 0x40/0x42/0x44, whose low five bits are zero (invalid for H.264).
     let mut index = 0usize;
     while index + 3 < annex_b.len() {
         let start = if annex_b[index..].starts_with(&[0, 0, 0, 1]) {
@@ -342,9 +348,13 @@ fn looks_like_hevc(annex_b: &[u8]) -> bool {
         };
         if let Some(header) = start {
             if let Some(&byte) = annex_b.get(header) {
-                // HEVC NAL unit types 32..=34 are VPS/SPS/PPS; H.264 SPS/PPS
-                // sit at 7/8 and have the top bits clear.
-                return ((byte >> 1) & 0x3f) >= 32;
+                let h264_type = byte & 0x1f;
+                if matches!(h264_type, 7 | 8) {
+                    return false;
+                }
+                if h264_type == 0 {
+                    return true;
+                }
             }
         }
         index += 1;
