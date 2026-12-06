@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 
@@ -35,7 +36,7 @@ private:
     void toggleFullscreen();
     void requestDisconnect();
 
-    NetClient *m_net = nullptr;
+    QPointer<NetClient> m_net;
     RemoteView *m_view = nullptr;
     QLabel *m_duration = nullptr;
     QPushButton *m_statsButton = nullptr;

@@ -190,7 +190,18 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     }
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow() {
+    // Destroy order matters: stopping the daemon makes the sockets emit
+    // disconnect signals, which must not reach a half-destroyed window.
+    if (m_net) {
+        QObject::disconnect(m_net, nullptr, this, nullptr);
+        m_net->shutdown();
+    }
+    if (m_procs) {
+        QObject::disconnect(m_procs, nullptr, this, nullptr);
+        m_procs->stop();
+    }
+}
 
 void MainWindow::appendLog(const QString &text) { m_settings->appendLog(text); }
 

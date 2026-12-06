@@ -17,7 +17,11 @@ NetClient::NetClient(QObject *parent) : QObject(parent) {
     connect(&m_control, &QLocalSocket::disconnected, this,
             &NetClient::onControlDisconnected);
     connect(&m_control, &QLocalSocket::errorOccurred, this,
-            [this](QLocalSocket::LocalSocketError) {
+            [this](QLocalSocket::LocalSocketError error) {
+                // "Server not found" while probing at startup is expected and
+                // already reported by connectToDaemon when all retries fail.
+                if (m_connecting && error == QLocalSocket::ServerNotFoundError)
+                    return;
                 emit errorOccurred(m_control.errorString());
             });
     connect(&m_media, &QLocalSocket::errorOccurred, this,
@@ -50,12 +54,14 @@ QString NetClient::mediaServerName(const QString &profile) {
 
 bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
     m_profile = profile;
+    m_connecting = true;
     m_control.abort();
     m_media.abort();
     m_controlBuffer.clear();
     m_mediaBuffer.clear();
     m_control.connectToServer(controlServerName(profile));
     if (!m_control.waitForConnected(timeoutMs)) {
+        m_connecting = false;
         emit errorOccurred(QStringLiteral("cannot reach nyadesk-net: ") +
                            m_control.errorString());
         return false;
@@ -74,8 +80,16 @@ bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
             QJsonObject{{QStringLiteral("role"), QStringLiteral("ui")},
                         {QStringLiteral("profile"), profile},
                         {QStringLiteral("proto"), 1}});
+    m_connecting = false;
     emit daemonConnected();
     return true;
+}
+
+void NetClient::shutdown() {
+    QObject::disconnect(&m_control, nullptr, this, nullptr);
+    QObject::disconnect(&m_media, nullptr, this, nullptr);
+    m_control.abort();
+    m_media.abort();
 }
 
 bool NetClient::isConnected() const {

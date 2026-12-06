@@ -21,6 +21,8 @@ public:
                           int timeoutMs = 3000);
 
     bool isConnected() const;
+    // Detach the sockets so no signal reaches a half-destroyed receiver.
+    void shutdown();
     QString profile() const { return m_profile; }
 
     // Low-level request; returns the request id used in the response signal.
@@ -70,5 +72,6 @@ private:
     QByteArray m_controlBuffer;
     QByteArray m_mediaBuffer;
     QString m_profile;
+    bool m_connecting = false;
     quint64 m_nextId = 1;
 };
