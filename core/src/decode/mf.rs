@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
     D3D_FEATURE_LEVEL_10_1,
 };
+use windows::Win32::Graphics::Direct3D10::ID3D10Multithread;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
@@ -122,6 +123,16 @@ impl MfDecoder {
             .map_err(|error| format!("D3D11CreateDevice: {error}"))?;
             let device = device.ok_or("no D3D11 device")?;
             let context = context.ok_or("no D3D11 context")?;
+            // Media Foundation video MFTs require a multithread-protected
+            // device; without this the decoder never produces output.
+            match device.cast::<ID3D10Multithread>() {
+                Ok(multithread) => {
+                    multithread.SetMultithreadProtected(true);
+                }
+                Err(error) => {
+                    return Err(format!("ID3D10Multithread unavailable: {error}"));
+                }
+            }
 
             let mut token = 0u32;
             let mut manager: Option<IMFDXGIDeviceManager> = None;
@@ -188,10 +199,27 @@ impl MfDecoder {
 
     fn configure(&mut self, width: u32, height: u32) -> Result<(), String> {
         unsafe {
-            let input = media_type_h264_no_size().map_err(|e| e.to_string())?;
+            let input = media_type_h264(width, height).map_err(|e| e.to_string())?;
             self.transform
                 .SetInputType(0, &input, 0)
                 .map_err(|error| format!("SetInputType: {error}"))?;
+            // Use the decoder's own offered type (it carries the D3D11
+            // attributes the surfaces are allocated with); only force the
+            // NV12 subtype when the offer names something else.
+            let offered = self
+                .transform
+                .GetOutputAvailableType(0, 0)
+                .map_err(|e| format!("GetOutputAvailableType: {e}"))?;
+            let subtype = offered.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+            if subtype != MFVideoFormat_NV12 {
+                offered
+                    .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)
+                    .map_err(|e| format!("force NV12: {e}"))?;
+            }
+            self.transform
+                .SetOutputType(0, &offered, 0)
+                .map_err(|error| format!("SetOutputType(offered): {error}"))?;
+            self.negotiated = true;
             self.width = width;
             self.height = height;
         }
@@ -214,11 +242,6 @@ impl MfDecoder {
                 if let Ok(size) = kind.GetUINT64(&MF_MT_FRAME_SIZE) {
                     self.width = (size >> 32) as u32;
                     self.height = (size & 0xffff_ffff) as u32;
-                }
-                if self.width > 0 && self.height > 0 {
-                    if let Ok(input) = media_type_h264(self.width, self.height) {
-                        let _ = self.transform.SetInputType(0, &input, 0);
-                    }
                 }
                 if self.transform.SetOutputType(0, &kind, 0).is_ok() {
                     self.negotiated = true;
@@ -271,22 +294,40 @@ impl MfDecoder {
                 .ProcessInput(0, &sample, 0)
                 .map_err(|e| format!("ProcessInput: {e}"))?;
 
-            self.drain()
+            self.drain(&sample)
         }
     }
 
-    fn drain(&mut self) -> Result<Option<DecodedFrame>, String> {
+    fn drain(&mut self, input: &IMFSample) -> Result<Option<DecodedFrame>, String> {
         let info = unsafe {
             self.transform
                 .GetOutputStreamInfo(0)
                 .map_err(|e| format!("GetOutputStreamInfo: {e}"))?
         };
+        let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
         let mut negotiations = 0;
-        loop {
+        let mut resends = 0;
+        for _ in 0..16 {
             let mut output = MFT_OUTPUT_DATA_BUFFER::default();
+            let mut _allocated: Option<IMFSample> = None;
+            if !provides {
+                unsafe {
+                    let buffer = MFCreateMemoryBuffer(info.cbSize)
+                        .map_err(|e| format!("create output buffer: {e}"))?;
+                    let sample =
+                        MFCreateSample().map_err(|e| format!("create output sample: {e}"))?;
+                    sample
+                        .AddBuffer(&buffer)
+                        .map_err(|e| format!("output AddBuffer: {e}"))?;
+                    output.pSample = std::mem::ManuallyDrop::new(Some(sample));
+                }
+            }
             let mut status = 0u32;
-            let hr = unsafe { self.transform.ProcessOutput(0, std::slice::from_mut(&mut output), &mut status) };
-            if let Err(error) = hr {
+            let result = unsafe {
+                self.transform
+                    .ProcessOutput(0, std::slice::from_mut(&mut output), &mut status)
+            };
+            if let Err(error) = result {
                 let code = error.code().0 as u32;
                 match code {
                     // MF_E_TRANSFORM_STREAM_CHANGE / TYPE_NOT_SET
@@ -308,10 +349,9 @@ impl MfDecoder {
             let Some(sample) = sample else {
                 return Ok(None);
             };
-            let frame = self.readback(&sample);
-            let _ = info;
-            return frame.map(Some);
+            return self.readback(&sample).map(Some);
         }
+        Ok(None)
     }
 
     fn readback(&mut self, sample: &IMFSample) -> Result<DecodedFrame, String> {
