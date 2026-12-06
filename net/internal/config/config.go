@@ -31,6 +31,10 @@ type Settings struct {
 	AutoAccept bool `json:"auto_accept"`
 	// AllowControl is the default keyboard/mouse grant for accepted sessions.
 	AllowControl bool `json:"allow_control"`
+	// FPS and BitrateKbps are the capture quality offered to the local host
+	// daemon for incoming sessions (the host's CLI flags still win).
+	FPS         int `json:"fps"`
+	BitrateKbps int `json:"bitrate_kbps"`
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -50,11 +54,11 @@ func DefaultDataDir(profile string) (string, error) {
 }
 
 func Load(dir string) (Settings, error) {
-	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true}
+	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 30, BitrateKbps: 4000}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err == nil {
-		// Unmarshal keeps the AllowControl default when older settings files
-		// have no such field; an explicit false in JSON still turns it off.
+		// Unmarshal keeps defaults (AllowControl, FPS, BitrateKbps) for fields
+		// that older settings files do not contain.
 		err = json.Unmarshal(b, &cfg)
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
@@ -78,6 +82,12 @@ func (s Settings) Validate() error {
 	}
 	if len(s.STUN) > 16 {
 		return errors.New("at most 16 STUN servers are supported")
+	}
+	if s.FPS < 1 || s.FPS > 240 {
+		return errors.New("fps must be between 1 and 240")
+	}
+	if s.BitrateKbps < 1 || s.BitrateKbps > 500_000 {
+		return errors.New("bitrate_kbps must be between 1 and 500000 (500 Mbps)")
 	}
 	for _, addr := range s.STUN {
 		host, port, err := net.SplitHostPort(addr)

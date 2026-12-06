@@ -174,6 +174,8 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode string, stun []str
 type Policy struct {
 	AutoAccept   bool
 	AllowControl bool
+	FPS          int
+	BitrateKbps  int
 }
 
 func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
@@ -206,6 +208,8 @@ func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin str
 			"fingerprint":    p.CertFingerprint,
 			"auto_accept":    policy.AutoAccept,
 			"allow_control":  policy.AllowControl,
+			"fps":            policy.FPS,
+			"bitrate_kbps":   policy.BitrateKbps,
 		})
 		m.workers.Go(func() { m.awaitApproval(e) })
 	case "answer":

@@ -4,6 +4,7 @@
 #include <QStringList>
 #include <QWidget>
 
+class QComboBox;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
@@ -62,24 +63,28 @@ private:
     QLabel *m_policy = nullptr;
 };
 
-// 「设置」页：信令/STUN + 诊断日志。
+// 「设置」页：信令/STUN + 画质（帧率、码率）+ 诊断日志。
 class SettingsPage : public QWidget {
     Q_OBJECT
 
 public:
     explicit SettingsPage(QWidget *parent = nullptr);
-    void setSettings(const QString &serverUrl, const QStringList &stun);
+    void setSettings(const QString &serverUrl, const QStringList &stun, int fps,
+                     int bitrateKbps);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
 
 signals:
-    void saveRequested(const QString &serverUrl, const QStringList &stun);
+    void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
+                       int bitrateKbps);
 
 private:
     void save();
 
     QLineEdit *m_server = nullptr;
     QPlainTextEdit *m_stun = nullptr;
+    QComboBox *m_fps = nullptr;
+    QComboBox *m_bitrate = nullptr;
     QLabel *m_status = nullptr;
     QPlainTextEdit *m_log = nullptr;
 };

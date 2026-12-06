@@ -32,9 +32,9 @@ pub struct AccessUnit {
 
 impl H264Encoder {
     pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self> {
-        if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=60).contains(&fps) {
+        if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=240).contains(&fps) {
             return Err(invalid(
-                "H.264 requires a positive i32 bitrate and 1–60 fps",
+                "H.264 requires a positive i32 bitrate and 1–240 fps",
             ));
         }
         let config = EncoderConfig::new()

@@ -122,7 +122,8 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 	case "signal":
 		if msg.Payload != nil {
 			a.sessions.Signal(client, msg.From, *msg.Payload, a.pins[server][msg.From], a.cfg.STUN,
-				session.Policy{AutoAccept: a.cfg.AutoAccept, AllowControl: a.cfg.AllowControl})
+				session.Policy{AutoAccept: a.cfg.AutoAccept, AllowControl: a.cfg.AllowControl,
+					FPS: a.cfg.FPS, BitrateKbps: a.cfg.BitrateKbps})
 		}
 	case "peer_online":
 		if msg.Online == nil || !device.ValidID(msg.DeviceID) {
@@ -168,6 +169,8 @@ func (a *daemon) update(params json.RawMessage) error {
 		STUN         *[]string `json:"stun"`
 		AutoAccept   *bool     `json:"auto_accept"`
 		AllowControl *bool     `json:"allow_control"`
+		FPS          *int      `json:"fps"`
+		BitrateKbps  *int      `json:"bitrate_kbps"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
@@ -186,6 +189,12 @@ func (a *daemon) update(params json.RawMessage) error {
 	}
 	if p.AllowControl != nil {
 		next.AllowControl = *p.AllowControl
+	}
+	if p.FPS != nil {
+		next.FPS = *p.FPS
+	}
+	if p.BitrateKbps != nil {
+		next.BitrateKbps = *p.BitrateKbps
 	}
 	if err := next.Save(a.dir); err != nil {
 		return err
@@ -221,6 +230,8 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["stun"] = cfg.STUN
 			result["auto_accept"] = cfg.AutoAccept
 			result["allow_control"] = cfg.AllowControl
+			result["fps"] = cfg.FPS
+			result["bitrate_kbps"] = cfg.BitrateKbps
 		}
 		return result, nil
 	case "settings.update":

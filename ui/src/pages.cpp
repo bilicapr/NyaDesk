@@ -1,6 +1,7 @@
 #include "pages.h"
 
 #include <QClipboard>
+#include <QComboBox>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
@@ -340,6 +341,31 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
     connLayout->addWidget(m_stun);
 
+    connLayout->addWidget(makeSeparator(connCard));
+    auto *qualityRow = new QHBoxLayout();
+    qualityRow->setSpacing(10);
+    qualityRow->addWidget(new QLabel(QStringLiteral("分辨率"), connCard));
+    auto *resolution = makeHint(QStringLiteral("自动（跟随对方屏幕，最大 4K）"), connCard);
+    qualityRow->addWidget(resolution);
+    qualityRow->addSpacing(14);
+    qualityRow->addWidget(new QLabel(QStringLiteral("帧率"), connCard));
+    m_fps = new QComboBox(connCard);
+    for (const int fps : {30, 60, 90, 144, 165, 240})
+        m_fps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
+    qualityRow->addWidget(m_fps);
+    qualityRow->addSpacing(14);
+    qualityRow->addWidget(new QLabel(QStringLiteral("码率"), connCard));
+    m_bitrate = new QComboBox(connCard);
+    for (const int mbps : {4, 8, 14, 20, 30})
+        m_bitrate->addItem(QStringLiteral("%1 Mbps").arg(mbps), mbps * 1000);
+    qualityRow->addWidget(m_bitrate);
+    qualityRow->addStretch();
+    connLayout->addLayout(qualityRow);
+    connLayout->addWidget(makeHint(
+        QStringLiteral("画质在对方接受连接时生效（本机作为被控端）。高帧率与 4K 的实际表现受"
+                       "软件编码器和 CPU 限制；240 fps 需要硬件编码器支持。"),
+        connCard));
+
     auto *saveRow = new QHBoxLayout();
     m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
     saveRow->addWidget(m_status, 1);
@@ -365,9 +391,14 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     connect(saveButton, &QPushButton::clicked, this, &SettingsPage::save);
 }
 
-void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun) {
+void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
+                               int bitrateKbps) {
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
+    const int fpsIndex = m_fps->findData(fps);
+    m_fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 0);
+    const int bitrateIndex = m_bitrate->findData(bitrateKbps);
+    m_bitrate->setCurrentIndex(bitrateIndex >= 0 ? bitrateIndex : 0);
 }
 
 void SettingsPage::appendLog(const QString &text) {
@@ -387,5 +418,6 @@ void SettingsPage::save() {
         if (!entry.isEmpty())
             stun.append(entry);
     }
-    emit saveRequested(m_server->text().trimmed(), stun);
+    emit saveRequested(m_server->text().trimmed(), stun,
+                       m_fps->currentData().toInt(), m_bitrate->currentData().toInt());
 }

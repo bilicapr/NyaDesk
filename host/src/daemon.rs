@@ -130,6 +130,10 @@ struct ActiveSession {
     deadline: Instant,
     #[cfg(windows)]
     clock: Arc<crate::capture::Clock>,
+    /// Effective capture quality for this session (CLI override, then the
+    /// net daemon's UI setting, then defaults).
+    #[cfg(windows)]
+    options: CaptureOptions,
 }
 
 struct CaptureWorker {
@@ -163,6 +167,11 @@ struct Incoming {
     auto_accept: bool,
     #[serde(default = "allow_control_by_default")]
     allow_control: bool,
+    /// Capture quality chosen in the UI; the CLI flags win when present.
+    #[serde(default)]
+    fps: Option<u32>,
+    #[serde(default)]
+    bitrate_kbps: Option<u32>,
 }
 
 fn allow_control_by_default() -> bool {
@@ -360,12 +369,27 @@ impl Host<'_> {
             Some(Mode::Control) | Some(Mode::Auto) => true,
             None => offer.allow_control,
         };
+        #[cfg(windows)]
+        let options = CaptureOptions {
+            fps: self.cli.fps.or(offer.fps).unwrap_or(self.options.fps).clamp(1, 240),
+            bitrate_bps: self
+                .cli
+                .bitrate_kbps
+                .or(offer.bitrate_kbps)
+                .unwrap_or(self.options.bitrate_bps / 1000)
+                .clamp(1, 500_000)
+                * 1000,
+        };
         tracing::info!(session_id = id, from_device_id = ?offer.from_device_id, control, "authorizing incoming session");
+        #[cfg(windows)]
+        tracing::info!(session_id = id, fps = options.fps, bitrate_bps = options.bitrate_bps, "session capture quality");
         self.session = Some(ActiveSession {
             state: Session::new(id, control),
             deadline: Instant::now() + Duration::from_secs(60),
             #[cfg(windows)]
             clock: Arc::new(crate::capture::Clock::default()),
+            #[cfg(windows)]
+            options,
         });
         ipc::send_json(writer, json!({"id":format!("accept-{id}"),"method":"session.accept","params":{"session_id":offer.session_id,"allow":{"view":true,"control":control}}})).await
     }
@@ -410,7 +434,7 @@ impl Host<'_> {
             #[cfg(windows)]
             {
                 let queue = Arc::new(Queue::new());
-                let (id, options, clock) = (session.state.id, self.options, session.clock.clone());
+                let (id, options, clock) = (session.state.id, session.options, session.clock.clone());
                 let producer = queue.clone();
                 let task = tokio::task::spawn_blocking(move || {
                     crate::capture::stream(id, options, producer, clock)

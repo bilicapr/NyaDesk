@@ -20,10 +20,12 @@ struct Cli {
     /// Session permission ceiling. Omit to follow the net daemon's policy.
     #[arg(long, value_enum)]
     mode: Option<Mode>,
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
-    fps: u32,
-    #[arg(long, default_value_t = 4000, value_parser = clap::value_parser!(u32).range(1..=2_147_483))]
-    bitrate_kbps: u32,
+    /// Capture frame rate (1–60). Omit to follow the net daemon's setting.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=240))]
+    fps: Option<u32>,
+    /// Capture bitrate in kbps (1–500000). Omit to follow the net daemon.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500_000))]
+    bitrate_kbps: Option<u32>,
     /// Capture and encode 30 frames locally without IPC or input injection.
     #[arg(long)]
     self_test: bool,
@@ -73,8 +75,8 @@ async fn main() -> Result<()> {
         .context("initialize logging")?;
 
     let options = CaptureOptions {
-        fps: cli.fps,
-        bitrate_bps: cli.bitrate_kbps * 1000,
+        fps: cli.fps.unwrap_or(30),
+        bitrate_bps: cli.bitrate_kbps.unwrap_or(4000) * 1000,
     };
     #[cfg(windows)]
     input::init_platform();
