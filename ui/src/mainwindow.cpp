@@ -139,7 +139,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     });
     connect(m_settings, &SettingsPage::saveRequested, this,
             [this](const QString &url, const QStringList &stun, int fps, int bitrateKbps,
-                   const QString &resolution) {
+                   const QString &resolution, const QString &codec) {
                 if (!m_net->isConnected()) {
                     m_settings->setSaveResult(false, QStringLiteral("守护进程未连接"));
                     return;
@@ -150,6 +150,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
                     {QStringLiteral("fps"), fps},
                     {QStringLiteral("bitrate_kbps"), bitrateKbps},
                     {QStringLiteral("resolution"), resolution},
+                    {QStringLiteral("codec"), codec},
                 };
                 const QString id =
                     m_net->sendRequest(QStringLiteral("settings.update"), params);
@@ -299,7 +300,8 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         m_settings->setSettings(result.value(QStringLiteral("server_url")).toString(), stun,
                                 result.value(QStringLiteral("fps")).toInt(),
                                 result.value(QStringLiteral("bitrate_kbps")).toInt(),
-                                result.value(QStringLiteral("resolution")).toString());
+                                result.value(QStringLiteral("resolution")).toString(),
+                                result.value(QStringLiteral("codec")).toString());
         return;
     }
 

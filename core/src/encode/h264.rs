@@ -12,6 +12,14 @@ use crate::frame::{Frame, FrameData};
 pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
 
+/// Video codec produced by [`H264Encoder`]. HEVC requires a hardware encoder;
+/// software output is always H.264.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+}
+
 enum Backend {
     Software(Encoder),
     #[cfg(windows)]
@@ -25,6 +33,7 @@ pub struct H264Encoder {
     hardware: bool,
     bitrate_bps: u32,
     fps: u32,
+    codec: Codec,
 }
 
 #[derive(Debug)]
@@ -41,6 +50,10 @@ pub struct AccessUnit {
 
 impl H264Encoder {
     pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self> {
+        Self::new_with_codec(bitrate_bps, fps, Codec::H264)
+    }
+
+    pub fn new_with_codec(bitrate_bps: u32, fps: u32, codec: Codec) -> Result<Self> {
         if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=240).contains(&fps) {
             return Err(invalid(
                 "H.264 requires a positive i32 bitrate and 1–240 fps",
@@ -50,7 +63,7 @@ impl H264Encoder {
         // OpenH264 path, and any NVENC init failure falls back automatically.
         #[cfg(windows)]
         if std::env::var("NYADESK_ENCODER").as_deref() != Ok("software") {
-            match crate::encode::nvenc::NvencEncoder::new(bitrate_bps, fps) {
+            match crate::encode::nvenc::NvencEncoder::new(bitrate_bps, fps, codec) {
                 Ok(encoder) => return Ok(Self {
                     backend: Backend::Nvenc(encoder),
                     last_dimensions: None,
@@ -58,6 +71,7 @@ impl H264Encoder {
                     hardware: true,
                     bitrate_bps,
                     fps,
+                    codec,
                 }),
                 Err(error) => eprintln!("[nvenc] unavailable: {error}"),
             }
@@ -70,7 +84,13 @@ impl H264Encoder {
             hardware: false,
             bitrate_bps,
             fps,
+            codec: Codec::H264,
         })
+    }
+
+    /// Codec actually produced (HEVC falls back to H.264 without NVENC).
+    pub fn codec(&self) -> Codec {
+        self.codec
     }
 }
 
@@ -155,11 +175,7 @@ impl H264Encoder {
                     if unit.keyframe {
                         self.request_idr = false;
                     }
-                    let has_config = nal_units(&unit.annex_b).any(|nal| {
-                        let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
-                        nal.get(header)
-                            .is_some_and(|byte| matches!(byte & 0x1f, 7 | 8))
-                    });
+                    let has_config = has_config_nal(self.codec, &unit.annex_b);
                     return Ok(Some(AccessUnit {
                         annex_b: unit.annex_b,
                         keyframe: unit.keyframe,
@@ -213,11 +229,7 @@ impl H264Encoder {
         if annex_b.is_empty() {
             return Ok(None);
         }
-        let has_config = nal_units(&annex_b).any(|nal| {
-            let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
-            nal.get(header)
-                .is_some_and(|byte| matches!(byte & 0x1f, 7 | 8))
-        });
+        let has_config = has_config_nal(Codec::H264, &annex_b);
         if frame_type == FrameType::IDR {
             self.request_idr = false;
         }
@@ -232,6 +244,19 @@ impl H264Encoder {
             seq: frame.seq,
         }))
     }
+}
+
+fn has_config_nal(codec: Codec, annex_b: &[u8]) -> bool {
+    nal_units(annex_b).any(|nal| {
+        let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
+        let Some(&byte) = nal.get(header) else {
+            return false;
+        };
+        match codec {
+            Codec::H264 => matches!(byte & 0x1f, 7 | 8),
+            Codec::Hevc => matches!((byte >> 1) & 0x3f, 32 | 33 | 34),
+        }
+    })
 }
 
 struct I420<'a> {

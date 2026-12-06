@@ -22,6 +22,7 @@ pub struct FfmpegDecoder {
     sw_frame: *mut ffi::AVFrame,
     hw_device: *mut ffi::AVBufferRef,
     hardware: bool,
+    opened: bool,
     timestamp: i64,
     sws: *mut ffi::SwsContext,
     sws_key: Option<(i32, i32, i32)>,
@@ -70,18 +71,33 @@ unsafe extern "C" fn choose_format(
 
 impl FfmpegDecoder {
     pub fn new() -> Result<Self, String> {
+        // The codec (H.264 or HEVC) is sniffed from the first access unit, so
+        // the decoder opens lazily and the device manager is shared.
+        Ok(Self {
+            ctx: ptr::null_mut(),
+            packet: ptr::null_mut(),
+            frame: ptr::null_mut(),
+            sw_frame: ptr::null_mut(),
+            hw_device: ptr::null_mut(),
+            hardware: false,
+            opened: false,
+            timestamp: 0,
+            sws: ptr::null_mut(),
+            sws_key: None,
+        })
+    }
+
+    fn open(&mut self, codec: ffi::AVCodecID) -> Result<(), String> {
         unsafe {
-            // H.264 decoder; hardware output is negotiated through get_format.
-            let codec = ffi::avcodec_find_decoder(ffi::AVCodecID::AV_CODEC_ID_H264);
-            if codec.is_null() {
-                return Err("ffmpeg has no H.264 decoder".into());
+            let decoder = ffi::avcodec_find_decoder(codec);
+            if decoder.is_null() {
+                return Err(format!("ffmpeg has no decoder for {codec:?}"));
             }
-            let ctx = ffi::avcodec_alloc_context3(codec);
+            let ctx = ffi::avcodec_alloc_context3(decoder);
             if ctx.is_null() {
                 return Err("avcodec_alloc_context3 failed".into());
             }
 
-            let mut hardware = false;
             let mut hw_device: *mut ffi::AVBufferRef = ptr::null_mut();
             let created = ffi::av_hwdevice_ctx_create(
                 &mut hw_device,
@@ -93,16 +109,18 @@ impl FfmpegDecoder {
             if created >= 0 && !hw_device.is_null() {
                 (*ctx).hw_device_ctx = ffi::av_buffer_ref(hw_device);
                 (*ctx).get_format = Some(choose_format);
-                hardware = true;
+                self.hardware = true;
             } else {
                 hw_device = ptr::null_mut();
             }
 
-            let opened = ffi::avcodec_open2(ctx, codec, ptr::null_mut());
+            let opened = ffi::avcodec_open2(ctx, decoder, ptr::null_mut());
             if opened < 0 {
-                let _ = ffi::avcodec_free_context(&mut { ctx });
+                let mut ctx_slot = ctx;
+                let _ = ffi::avcodec_free_context(&mut ctx_slot);
                 if !hw_device.is_null() {
-                    ffi::av_buffer_unref(&mut { hw_device });
+                    let mut slot = hw_device;
+                    ffi::av_buffer_unref(&mut slot);
                 }
                 return Err(format!("avcodec_open2 failed: {opened}"));
             }
@@ -112,17 +130,13 @@ impl FfmpegDecoder {
             if packet.is_null() || frame.is_null() || sw_frame.is_null() {
                 return Err("ffmpeg frame allocation failed".into());
             }
-            Ok(Self {
-                ctx,
-                packet,
-                frame,
-                sw_frame,
-                hw_device,
-                hardware,
-                timestamp: 0,
-                sws: ptr::null_mut(),
-                sws_key: None,
-            })
+            self.ctx = ctx;
+            self.packet = packet;
+            self.frame = frame;
+            self.sw_frame = sw_frame;
+            self.hw_device = hw_device;
+            self.opened = true;
+            Ok(())
         }
     }
 
@@ -133,6 +147,14 @@ impl FfmpegDecoder {
     pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<DecodedFrame>, String> {
         if annex_b.is_empty() || annex_b.len() > i32::MAX as usize {
             return Err("invalid Annex-B packet length".into());
+        }
+        if !self.opened {
+            let codec = if looks_like_hevc(annex_b) {
+                ffi::AVCodecID::AV_CODEC_ID_HEVC
+            } else {
+                ffi::AVCodecID::AV_CODEC_ID_H264
+            };
+            self.open(codec)?;
         }
         unsafe {
             let size = annex_b.len() as c_int;
@@ -306,6 +328,28 @@ impl FfmpegDecoder {
             stride: (width * 4) as u32,
         })
     }
+}
+
+fn looks_like_hevc(annex_b: &[u8]) -> bool {
+    let mut index = 0usize;
+    while index + 3 < annex_b.len() {
+        let start = if annex_b[index..].starts_with(&[0, 0, 0, 1]) {
+            Some(index + 4)
+        } else if annex_b[index..].starts_with(&[0, 0, 1]) {
+            Some(index + 3)
+        } else {
+            None
+        };
+        if let Some(header) = start {
+            if let Some(&byte) = annex_b.get(header) {
+                // HEVC NAL unit types 32..=34 are VPS/SPS/PPS; H.264 SPS/PPS
+                // sit at 7/8 and have the top bits clear.
+                return ((byte >> 1) & 0x3f) >= 32;
+            }
+        }
+        index += 1;
+    }
+    false
 }
 
 fn yuv_to_rgb(yy: i32, u: i32, v: i32) -> (u8, u8, u8) {

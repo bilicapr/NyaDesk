@@ -175,6 +175,9 @@ struct Incoming {
     /// "auto" | "1080p" | "720p" | "540p".
     #[serde(default)]
     resolution: Option<String>,
+    /// "h264" | "hevc".
+    #[serde(default)]
+    codec: Option<String>,
 }
 
 fn allow_control_by_default() -> bool {
@@ -391,6 +394,10 @@ impl Host<'_> {
                 * 1000,
             max_width: cap_w,
             max_height: cap_h,
+            codec: match offer.codec.as_deref() {
+                Some("hevc") => nyadesk_core::encode::h264::Codec::Hevc,
+                _ => self.options.codec,
+            },
         };
         tracing::info!(session_id = id, from_device_id = ?offer.from_device_id, control, "authorizing incoming session");
         #[cfg(windows)]

@@ -77,6 +77,11 @@ echo "[e2e] starting Worker"
 PIDS=$!
 wait_http
 
+if [ -n "${E2E_CODEC:-}" ]; then
+  echo "{\"codec\":\"$E2E_CODEC\"}" > "$LOG/data-a/settings.json"
+  echo "[e2e] host codec=$E2E_CODEC"
+fi
+
 echo "[e2e] starting net A (host side)"
 "$ROOT/target/debug/nyadesk-net" --profile e2ea --data-dir "$LOG/data-a" \
   --server http://127.0.0.1:8787 --log-level debug > "$LOG/neta.log" 2>&1 &

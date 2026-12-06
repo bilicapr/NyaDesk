@@ -123,7 +123,7 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 		if msg.Payload != nil {
 			a.sessions.Signal(client, msg.From, *msg.Payload, a.pins[server][msg.From], a.cfg.STUN,
 				session.Policy{AutoAccept: a.cfg.AutoAccept, AllowControl: a.cfg.AllowControl,
-					FPS: a.cfg.FPS, BitrateKbps: a.cfg.BitrateKbps, Resolution: a.cfg.Resolution})
+					FPS: a.cfg.FPS, BitrateKbps: a.cfg.BitrateKbps, Resolution: a.cfg.Resolution, Codec: a.cfg.Codec})
 		}
 	case "peer_online":
 		if msg.Online == nil || !device.ValidID(msg.DeviceID) {
@@ -172,6 +172,7 @@ func (a *daemon) update(params json.RawMessage) error {
 		FPS          *int      `json:"fps"`
 		BitrateKbps  *int      `json:"bitrate_kbps"`
 		Resolution   *string   `json:"resolution"`
+		Codec        *string   `json:"codec"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
@@ -199,6 +200,9 @@ func (a *daemon) update(params json.RawMessage) error {
 	}
 	if p.Resolution != nil {
 		next.Resolution = *p.Resolution
+	}
+	if p.Codec != nil {
+		next.Codec = *p.Codec
 	}
 	if err := next.Save(a.dir); err != nil {
 		return err
@@ -237,6 +241,7 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["fps"] = cfg.FPS
 			result["bitrate_kbps"] = cfg.BitrateKbps
 			result["resolution"] = cfg.Resolution
+			result["codec"] = cfg.Codec
 		}
 		return result, nil
 	case "settings.update":

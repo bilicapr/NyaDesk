@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
+use crate::encode::h264::Codec;
 use crate::frame::{Frame, FrameData};
 
 const BITSTREAM_BUFFER_BYTES: u32 = 16 << 20;
@@ -34,6 +35,7 @@ pub struct NvencEncoder {
     height: u32,
     fps: u32,
     bitrate_bps: u32,
+    codec: Codec,
     frame_index: u32,
     force_idr: bool,
 }
@@ -47,7 +49,7 @@ pub struct NvencUnit {
 }
 
 impl NvencEncoder {
-    pub fn new(bitrate_bps: u32, fps: u32) -> Result<Self> {
+    pub fn new(bitrate_bps: u32, fps: u32, codec: Codec) -> Result<Self> {
         let library = unsafe { libloading::Library::new("nvEncodeAPI64.dll") }
             .or_else(|_| unsafe { libloading::Library::new("nvEncodeAPI.dll") })
             .map_err(|error| other(format!("load nvEncodeAPI: {error}")))?;
@@ -140,6 +142,7 @@ impl NvencEncoder {
             height: 0,
             fps,
             bitrate_bps,
+            codec,
             frame_index: 0,
             force_idr: false,
         })
@@ -180,11 +183,15 @@ impl NvencEncoder {
         // Build the encoder configuration ourselves instead of asking the
         // driver for a preset: on this driver generation the preset query
         // rejects every GUID with NV_ENC_ERR_UNSUPPORTED_PARAM.
+        let (encode_guid, profile_guid) = match self.codec {
+            Codec::H264 => (NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID),
+            Codec::Hevc => (NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID),
+        };
         let mut config = NV_ENC_CONFIG {
             version: NV_ENC_CONFIG_VER,
             ..Default::default()
         };
-        config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+        config.profileGUID = profile_guid;
         config.gopLength = self.fps.saturating_mul(2).max(2);
         config.frameIntervalP = 1; // no B-frames, low latency
         config.rcParams.version = NV_ENC_RC_PARAMS_VER;
@@ -198,12 +205,15 @@ impl NvencEncoder {
         unsafe {
             // 4:2:0; a zeroed codec config means chromaFormatIDC = 0, which
             // NVENC rejects as an unsupported color format.
-            config.encodeCodecConfig.h264Config.chromaFormatIDC = 1;
+            match self.codec {
+                Codec::H264 => config.encodeCodecConfig.h264Config.chromaFormatIDC = 1,
+                Codec::Hevc => config.encodeCodecConfig.hevcConfig.set_chromaFormatIDC(1),
+            }
         }
 
         let mut params = NV_ENC_INITIALIZE_PARAMS {
             version: NV_ENC_INITIALIZE_PARAMS_VER,
-            encodeGUID: NV_ENC_CODEC_H264_GUID,
+            encodeGUID: encode_guid,
             presetGUID: NV_ENC_PRESET_P4_GUID,
             encodeWidth: width,
             encodeHeight: height,

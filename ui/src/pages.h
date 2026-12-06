@@ -70,14 +70,14 @@ class SettingsPage : public QWidget {
 public:
     explicit SettingsPage(QWidget *parent = nullptr);
     void setSettings(const QString &serverUrl, const QStringList &stun, int fps,
-                     int bitrateKbps, const QString &resolution);
+                     int bitrateKbps, const QString &resolution, const QString &codec);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
     void setServiceStatus(const QString &text);
 
 signals:
     void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
-                       int bitrateKbps, const QString &resolution);
+                       int bitrateKbps, const QString &resolution, const QString &codec);
 
 private:
     void save();
@@ -85,6 +85,7 @@ private:
     QLineEdit *m_server = nullptr;
     QPlainTextEdit *m_stun = nullptr;
     QComboBox *m_resolution = nullptr;
+    QComboBox *m_codec = nullptr;
     QComboBox *m_fps = nullptr;
     QComboBox *m_bitrate = nullptr;
     QLabel *m_status = nullptr;

@@ -169,11 +169,16 @@ impl Pipeline {
                 fps = self.options.fps,
                 "starting H.264 encoder"
             );
-            let encoder = H264Encoder::new(self.options.bitrate_bps, self.options.fps)
-                .context("initialize H.264 encoder")?;
+            let encoder = H264Encoder::new_with_codec(
+                self.options.bitrate_bps,
+                self.options.fps,
+                self.options.codec,
+            )
+            .context("initialize video encoder")?;
             tracing::info!(
                 hardware = encoder.is_hardware(),
-                "H.264 encoder backend selected"
+                codec = ?encoder.codec(),
+                "video encoder backend selected"
             );
             self.encoder = Some(encoder);
         }

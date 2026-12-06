@@ -365,6 +365,12 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_resolution->addItem(QStringLiteral("540p"), QStringLiteral("540p"));
     qualityRow->addWidget(m_resolution);
     qualityRow->addSpacing(14);
+    qualityRow->addWidget(new QLabel(QStringLiteral("编码"), connCard));
+    m_codec = new QComboBox(connCard);
+    m_codec->addItem(QStringLiteral("H.264"), QStringLiteral("h264"));
+    m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
+    qualityRow->addWidget(m_codec);
+    qualityRow->addSpacing(14);
     qualityRow->addWidget(new QLabel(QStringLiteral("帧率"), connCard));
     m_fps = new QComboBox(connCard);
     for (const int fps : {30, 60, 90, 144, 165, 240})
@@ -409,7 +415,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
 }
 
 void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
-                               int bitrateKbps, const QString &resolution) {
+                               int bitrateKbps, const QString &resolution,
+                               const QString &codec) {
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
     const int fpsIndex = m_fps->findData(fps);
@@ -418,6 +425,8 @@ void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun
     m_bitrate->setCurrentIndex(bitrateIndex >= 0 ? bitrateIndex : 0);
     const int resolutionIndex = m_resolution->findData(resolution);
     m_resolution->setCurrentIndex(resolutionIndex >= 0 ? resolutionIndex : 0);
+    const int codecIndex = m_codec->findData(codec);
+    m_codec->setCurrentIndex(codecIndex >= 0 ? codecIndex : 0);
 }
 
 void SettingsPage::setServiceStatus(const QString &text) {
@@ -443,5 +452,6 @@ void SettingsPage::save() {
     }
     emit saveRequested(m_server->text().trimmed(), stun,
                        m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
-                       m_resolution->currentData().toString());
+                       m_resolution->currentData().toString(),
+                       m_codec->currentData().toString());
 }

@@ -50,6 +50,8 @@ struct CaptureOptions {
     /// Upper bound for the encoded frame (policy "resolution" setting).
     max_width: u32,
     max_height: u32,
+    /// Requested codec; NVENC HEVC falls back to H.264 software without it.
+    codec: nyadesk_core::encode::h264::Codec,
 }
 
 fn parse_profile(profile: &str) -> std::result::Result<String, String> {
@@ -82,6 +84,7 @@ async fn main() -> Result<()> {
         bitrate_bps: cli.bitrate_kbps.unwrap_or(4000) * 1000,
         max_width: nyadesk_core::encode::h264::MAX_WIDTH,
         max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
+        codec: nyadesk_core::encode::h264::Codec::H264,
     };
     #[cfg(windows)]
     input::init_platform();

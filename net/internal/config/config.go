@@ -37,6 +37,8 @@ type Settings struct {
 	BitrateKbps int `json:"bitrate_kbps"`
 	// Resolution caps the encoded frame: auto, 1080p, 720p or 540p.
 	Resolution string `json:"resolution"`
+	// Codec is h264 or hevc for the capture stream.
+	Codec string `json:"codec"`
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -56,7 +58,7 @@ func DefaultDataDir(profile string) (string, error) {
 }
 
 func Load(dir string) (Settings, error) {
-	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 30, BitrateKbps: 4000, Resolution: "auto"}
+	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 30, BitrateKbps: 4000, Resolution: "auto", Codec: "h264"}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err == nil {
 		// Unmarshal keeps defaults (AllowControl, FPS, BitrateKbps) for fields
@@ -95,6 +97,11 @@ func (s Settings) Validate() error {
 	case "auto", "1080p", "720p", "540p":
 	default:
 		return errors.New("resolution must be auto, 1080p, 720p or 540p")
+	}
+	switch s.Codec {
+	case "h264", "hevc":
+	default:
+		return errors.New("codec must be h264 or hevc")
 	}
 	for _, addr := range s.STUN {
 		host, port, err := net.SplitHostPort(addr)
