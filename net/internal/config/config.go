@@ -1,0 +1,123 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+const DefaultServer = "http://127.0.0.1:8787"
+
+var profilePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// Profiles are lowercase on all platforms because Windows pipe names are case insensitive.
+func ValidProfile(profile string) bool {
+	return profilePattern.MatchString(profile) && !strings.HasSuffix(profile, "-media")
+}
+
+type Settings struct {
+	ServerURL string   `json:"server_url"`
+	STUN      []string `json:"stun"`
+	// AutoAccept lets incoming sessions proceed without the local host app
+	// approving each one (the host still honors its own CLI flags).
+	AutoAccept bool `json:"auto_accept"`
+	// AllowControl is the default keyboard/mouse grant for accepted sessions.
+	AllowControl bool `json:"allow_control"`
+}
+
+func DefaultDataDir(profile string) (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	name := "nyadesk"
+	if runtime.GOOS == "windows" {
+		name = "NyaDesk"
+	}
+	base = filepath.Join(base, name)
+	if profile != "default" {
+		base = filepath.Join(base, "profiles", profile)
+	}
+	return base, nil
+}
+
+func Load(dir string) (Settings, error) {
+	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true}
+	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if err == nil {
+		// Unmarshal keeps the AllowControl default when older settings files
+		// have no such field; an explicit false in JSON still turns it off.
+		err = json.Unmarshal(b, &cfg)
+	} else if errors.Is(err, os.ErrNotExist) {
+		err = nil
+	}
+	if err == nil {
+		err = cfg.Validate()
+	}
+	return cfg, err
+}
+
+func (s Settings) Validate() error {
+	u, err := url.Parse(s.ServerURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("server_url must be an HTTP(S) URL without credentials, query or fragment")
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			return errors.New("server_url requires HTTPS outside loopback")
+		}
+	}
+	if len(s.STUN) > 16 {
+		return errors.New("at most 16 STUN servers are supported")
+	}
+	for _, addr := range s.STUN {
+		host, port, err := net.SplitHostPort(addr)
+		p, portErr := strconv.ParseUint(port, 10, 16)
+		if err != nil || host == "" || portErr != nil || p == 0 {
+			return fmt.Errorf("invalid STUN address %q (expected host:port)", addr)
+		}
+	}
+	return nil
+}
+
+func (s Settings) Save(dir string) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	return WriteJSON(filepath.Join(dir, "settings.json"), s)
+}
+
+// WriteJSON replaces a state file only after the complete replacement has been written.
+func WriteJSON(path string, value any) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".nyadesk-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	enc := json.NewEncoder(f)
+	enc.SetIndent("", "  ")
+	err = enc.Encode(value)
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}

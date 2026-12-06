@@ -1,0 +1,113 @@
+package device
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base32"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+
+	"nyadesk/net/internal/config"
+)
+
+const Alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+var encoding = base32.NewEncoding(Alphabet).WithPadding(base32.NoPadding)
+
+type state struct {
+	Seed   []byte `json:"seed_b64"`
+	Token  string `json:"device_token,omitempty"`
+	Server string `json:"token_server,omitempty"`
+}
+
+type Identity struct {
+	ID          string
+	Fingerprint string
+	Public      ed25519.PublicKey
+	Private     ed25519.PrivateKey
+
+	path  string
+	mu    sync.Mutex
+	state state
+}
+
+func ID(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return encoding.EncodeToString(sum[:])[:9]
+}
+
+func ValidID(id string) bool {
+	return len(id) == 9 && strings.IndexFunc(id, func(c rune) bool { return !strings.ContainsRune(Alphabet, c) }) == -1
+}
+
+func Fingerprint(pub ed25519.PublicKey) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:])
+}
+
+func CertFingerprint(pub ed25519.PublicKey) string {
+	spki, _ := x509.MarshalPKIXPublicKey(pub)
+	sum := sha256.Sum256(spki)
+	return hex.EncodeToString(sum[:])
+}
+
+func ValidFingerprint(fp string) bool {
+	_, err := hex.DecodeString(fp)
+	return len(fp) == 64 && strings.ToLower(fp) == fp && err == nil
+}
+
+func Load(dir string) (*Identity, error) {
+	d := &Identity{path: filepath.Join(dir, "device.json")}
+	b, err := os.ReadFile(d.path)
+	switch {
+	case err == nil:
+		if err := json.Unmarshal(b, &d.state); err != nil {
+			return nil, err
+		}
+	case errors.Is(err, os.ErrNotExist):
+		d.state.Seed = make([]byte, ed25519.SeedSize)
+		if _, err := rand.Read(d.state.Seed); err != nil {
+			return nil, err
+		}
+		if err := config.WriteJSON(d.path, d.state); err != nil {
+			return nil, err
+		}
+	default:
+		return nil, err
+	}
+	if len(d.state.Seed) != ed25519.SeedSize {
+		return nil, errors.New("invalid device.json Ed25519 seed size")
+	}
+	d.Private = ed25519.NewKeyFromSeed(d.state.Seed)
+	d.Public = d.Private.Public().(ed25519.PublicKey)
+	d.ID, d.Fingerprint = ID(d.Public), Fingerprint(d.Public)
+	return d, nil
+}
+
+func (d *Identity) Token(server string) string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.state.Server == server {
+		return d.state.Token
+	}
+	return ""
+}
+
+func (d *Identity) SaveToken(server, token string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	next := d.state
+	next.Server, next.Token = server, token
+	if err := config.WriteJSON(d.path, next); err != nil {
+		return err
+	}
+	d.state = next
+	return nil
+}
