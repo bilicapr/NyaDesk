@@ -673,7 +673,14 @@ unsafe fn create_d3d11_hw_contexts(
         (*frames_ctx).sw_format = ffi::AVPixelFormat::AV_PIX_FMT_NV12;
         (*frames_ctx).width = width as c_int;
         (*frames_ctx).height = height as c_int;
-        (*frames_ctx).initial_pool_size = 4;
+        // FFmpeg n9.x treats initial_pool_size as the ArraySize of a single
+        // texture array. AMD drivers reject an NV12/P010 array with
+        // ArraySize >= 3 unless D3D11_BIND_DECODER is set on the frames
+        // context, which we never set, so av_hwframe_ctx_init failed with
+        // E_INVALIDARG (0x80070057) and zero-copy was disabled for good.
+        // 0 selects the dynamic pool, which allocates one single-slice
+        // texture per frame and initialises fine on every driver tested.
+        (*frames_ctx).initial_pool_size = 0;
 
         let finit_rc = ffi::av_hwframe_ctx_init(hw_frames);
         if finit_rc < 0 {
