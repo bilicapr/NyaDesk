@@ -8,6 +8,7 @@
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use ffmpeg_sys_next as ffi;
 use openh264::nal_units;
@@ -18,6 +19,13 @@ use crate::encode::h264::Codec;
 use crate::frame::{ColorRange, ColorSpace, Frame, FrameData};
 
 const AVERROR_EAGAIN: c_int = -11;
+
+/// Minimum spacing between AMF/MF context rebuilds requested by ABR. AMF and
+/// MF only read `bit_rate`/`rc_*` inside their init callback, so an in-place
+/// write to an already-opened `AVCodecContext` never reaches the driver;
+/// rebuilding is the only way to apply a bitrate change, and it costs a
+/// ~200–400 ms encoder stall plus a forced IDR, hence the cooldown.
+const BITRATE_REBUILD_COOLDOWN: Duration = Duration::from_secs(4);
 
 /// Prefix of FFmpeg's `AVD3D11VADeviceContext` (`libavutil/hwcontext_d3d11va.h`).
 /// Only the leading `device` pointer is populated before `av_hwdevice_ctx_init`,
@@ -84,6 +92,11 @@ pub struct FfmpegHwEncoder {
     color_range: ColorRange,
     request_idr: bool,
     cached_config: Vec<u8>,
+    /// Bitrate the currently open context was created with (0 until the first
+    /// successful open). AMF/MF never observe live field updates, so this is
+    /// what `needs_bitrate_rebuild` compares the ABR target against.
+    applied_bitrate_bps: u32,
+    last_rebuild: Option<Instant>,
     readback_y: Vec<u8>,
     readback_uv: Vec<u8>,
 }
@@ -148,6 +161,8 @@ impl FfmpegHwEncoder {
             color_range: ColorRange::Limited,
             request_idr: true,
             cached_config: Vec::new(),
+            applied_bitrate_bps: 0,
+            last_rebuild: None,
             readback_y: Vec::new(),
             readback_uv: Vec::new(),
         };
@@ -170,9 +185,14 @@ impl FfmpegHwEncoder {
         self.request_idr = true;
     }
 
-    /// Updates bitrate live in-place without tearing down the GPU encoder
-    /// session (eliminates 200–434 ms ABR freezes and forced IDR bursts).
-    /// Only reopens the context when FPS changes.
+    /// Updates the target bitrate/FPS for subsequent frames.
+    ///
+    /// FPS changes always reopen the context. QSV re-reads the rate-control
+    /// fields on every frame and resets its MFX encoder, so a live in-place
+    /// update is enough for it. AMF and MF bake `bit_rate`/`rc_*` into driver
+    /// attributes inside their init callback and never look at the context
+    /// again at runtime, so for them this only records the target; the next
+    /// `encode()` rebuilds the context via `needs_bitrate_rebuild`.
     pub fn reconfigure(&mut self, bitrate_bps: u32, fps: u32) {
         let fps_changed = self.fps != fps;
         self.bitrate_bps = bitrate_bps;
@@ -181,11 +201,42 @@ impl FfmpegHwEncoder {
             self.request_idr = true;
             self.close_session();
         } else if !self.ctx.is_null() {
-            unsafe {
-                let kind = self.active_kind.unwrap_or(HwBackendKind::Amf);
-                apply_rate_control_fields(self.ctx, kind, bitrate_bps, fps);
+            let kind = self.active_kind.unwrap_or(HwBackendKind::Amf);
+            match kind {
+                HwBackendKind::Qsv => unsafe {
+                    apply_rate_control_fields(self.ctx, kind, bitrate_bps, fps);
+                },
+                HwBackendKind::Amf | HwBackendKind::Mf => {}
             }
         }
+    }
+
+    /// Bitrate the currently running encoder was actually opened with.
+    /// AMF/MF lag `bitrate_bps` until the next rebuild.
+    pub fn applied_bitrate_bps(&self) -> u32 {
+        self.applied_bitrate_bps
+    }
+
+    /// True when AMF/MF need a fresh `AVCodecContext` to observe the latest
+    /// target bitrate (>= 20% away from what the open context was built with,
+    /// at most once per `BITRATE_REBUILD_COOLDOWN`). QSV applies in place and
+    /// NVENC lives in `nvenc.rs`, so only AMF/MF qualify here.
+    fn needs_bitrate_rebuild(&self) -> bool {
+        if self.applied_bitrate_bps == 0
+            || !matches!(
+                self.active_kind,
+                Some(HwBackendKind::Amf) | Some(HwBackendKind::Mf)
+            )
+        {
+            return false;
+        }
+        let target = u64::from(self.bitrate_bps);
+        let applied = u64::from(self.applied_bitrate_bps);
+        if target.abs_diff(applied) * 100 < applied * 20 {
+            return false;
+        }
+        self.last_rebuild
+            .is_none_or(|at| at.elapsed() >= BITRATE_REBUILD_COOLDOWN)
     }
 
     pub fn encode(&mut self, frame: &Frame) -> Result<Option<EncodedUnit>, String> {
@@ -197,6 +248,12 @@ impl FfmpegHwEncoder {
             _ => None,
         };
         let dev_key = d3d11_dev.map_or(0, |d| d.as_raw() as usize);
+        // AMF/MF cannot retune bitrate on a live context; tear the session
+        // down here so the regular need_open path below rebuilds it.
+        let rebuilding_bitrate = self.needs_bitrate_rebuild();
+        if rebuilding_bitrate {
+            self.close_session();
+        }
         let need_open = self.ctx.is_null()
             || self.dimensions != Some(dims)
             || self.color_space != frame.color_space
@@ -209,13 +266,43 @@ impl FfmpegHwEncoder {
             || (self.d3d11_input_active && dev_key != self.d3d11_device_key);
 
         if need_open {
-            self.open_for_size(
+            let opened = self.open_for_size(
                 frame.width,
                 frame.height,
                 frame.color_space,
                 frame.color_range,
                 d3d11_dev,
-            )?;
+            );
+            if let Err(error) = opened {
+                if !rebuilding_bitrate || self.applied_bitrate_bps == 0 {
+                    return Err(error);
+                }
+                // The rebuild only existed to land a new ABR bitrate. If the
+                // backend refuses to open at it, go back to the last known-good
+                // bitrate and retry once: `h264.rs` treats any returned error as
+                // a permanent downgrade to software OpenH264, which must not be
+                // triggered by an ordinary ABR step.
+                let fallback = self.applied_bitrate_bps;
+                eprintln!(
+                    "[ffmpeg-hw] bitrate rebuild to {}kbps failed ({error}); retrying at previously applied {}kbps",
+                    self.bitrate_bps / 1000,
+                    fallback / 1000,
+                );
+                self.bitrate_bps = fallback;
+                self.open_for_size(
+                    frame.width,
+                    frame.height,
+                    frame.color_space,
+                    frame.color_range,
+                    d3d11_dev,
+                )
+                .map_err(|retry| {
+                    format!(
+                        "bitrate rebuild failed at target ({error}) and at fallback {}kbps ({retry})",
+                        fallback / 1000
+                    )
+                })?;
+            }
         }
 
         unsafe {
@@ -567,6 +654,8 @@ impl FfmpegHwEncoder {
                         is_d3d11,
                         color_space,
                     );
+                    self.applied_bitrate_bps = self.bitrate_bps;
+                    self.last_rebuild = Some(Instant::now());
                     return Ok(());
                 }
                 Err(err) => {
