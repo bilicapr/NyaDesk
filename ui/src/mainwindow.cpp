@@ -13,7 +13,10 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QSettings>
 #include <QStackedWidget>
 #include <QSystemTrayIcon>
 #include <QThread>
@@ -228,20 +231,25 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         const QString id = m_net->sendRequest(QStringLiteral("pairing.create"), {});
         m_pending.insert(id, QStringLiteral("pairing.create"));
     });
-    connect(m_assist, &AssistPage::pairingPolicyChanged, this,
-            [this](const QString &refresh, const QString &mode, const QString &customCode) {
-                if (!m_net->isConnected()) {
-                    appendLog(QStringLiteral("守护进程未连接，验证码策略未保存。"));
-                    return;
-                }
-                QJsonObject params{
-                    {QStringLiteral("pairing_refresh"), refresh},
-                    {QStringLiteral("pairing_mode"), mode},
-                    {QStringLiteral("pairing_custom_code"), customCode},
-                };
-                const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
-                m_pending.insert(id, QStringLiteral("pairing.policy"));
-            });
+    auto syncPairingPolicy = [this](const QString &refresh, const QString &mode,
+                                    const QString &customCode) {
+        m_assist->setPairingPolicy(refresh, mode, customCode);
+        m_settings->setPairingPolicy(refresh, mode, customCode);
+        if (!m_net->isConnected()) {
+            appendLog(QStringLiteral("守护进程未连接，验证码策略未保存。"));
+            return;
+        }
+        QJsonObject params{
+            {QStringLiteral("pairing_refresh"), refresh},
+            {QStringLiteral("pairing_mode"), mode},
+            {QStringLiteral("pairing_custom_code"), customCode},
+        };
+        const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
+        m_pending.insert(id, QStringLiteral("pairing.policy"));
+    };
+    connect(m_assist, &AssistPage::pairingPolicyChanged, this, syncPairingPolicy);
+    connect(m_settings, &SettingsPage::pairingPolicyChanged, this, syncPairingPolicy);
+    connect(m_settings, &SettingsPage::policyChanged, this, &MainWindow::onPolicyChanged);
     connect(m_settings, &SettingsPage::saveRequested, this,
             [this](const QString &url, const QStringList &stun, int fps, int bitrateKbps,
                    const QString &resolution, const QString &codec, bool allowInsecureHttp) {
@@ -278,6 +286,52 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         if (m_procs)
             m_procs->stop();
     });
+    // 远程协助剪贴板识别：自动检测形如「设备 ID：xxx / 配对码：xxx」的分享文案。
+    if (QClipboard *clip = QGuiApplication::clipboard()) {
+        connect(clip, &QClipboard::dataChanged, this, [this, clip] {
+            if (!QSettings().value(QStringLiteral("settings/clipboard_detect"), true).toBool())
+                return;
+            const QString text = clip->text().trimmed();
+            if (text.isEmpty() || text.size() > 300)
+                return;
+            static QString s_lastSeen;
+            if (text == s_lastSeen)
+                return;
+            static const QRegularExpression idRe(
+                QStringLiteral(R"(设备\s*ID[：:]\s*([23456789A-HJ-NP-Z]{3}\s?[23456789A-HJ-NP-Z]{3}\s?[23456789A-HJ-NP-Z]{3}))"),
+                QRegularExpression::CaseInsensitiveOption);
+            const QRegularExpressionMatch idMatch = idRe.match(text);
+            if (!idMatch.hasMatch())
+                return;
+            QString targetId = idMatch.captured(1).simplified();
+            targetId.remove(QLatin1Char(' '));
+            targetId = targetId.toUpper();
+            if (targetId.isEmpty() || targetId == m_deviceId)
+                return;
+            s_lastSeen = text;
+            QString targetCode;
+            static const QRegularExpression codeRe(
+                QStringLiteral(R"((?:配对码|验证码)[：:]\s*(\d{3}\s?\d{3}))"));
+            const QRegularExpressionMatch codeMatch = codeRe.match(text);
+            if (codeMatch.hasMatch()) {
+                targetCode = codeMatch.captured(1);
+                targetCode.remove(QLatin1Char(' '));
+            }
+            m_assist->fillPeerInput(targetId);
+            if (QMessageBox::question(
+                    this, QStringLiteral("识别到远程协助邀请"),
+                    QStringLiteral("检测到剪贴板中的设备 ID：%1%2\n是否立即发起远程控制？")
+                        .arg(targetId,
+                             targetCode.isEmpty() ? QString()
+                                                  : QStringLiteral("（含配对码）")),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
+                m_settingsButton->setChecked(false);
+                m_nav->setCurrentRow(1);
+                onConnectRequested(targetId, targetCode);
+            }
+        });
+    }
+
     // Start attaching right after the window is shown so startup feels instant.
     QTimer::singleShot(0, this, &MainWindow::startDaemonConnection);
 
@@ -349,7 +403,9 @@ void MainWindow::updateNavIcons() {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
-    if (!m_quitting && m_tray && m_tray->isVisible()) {
+    const bool minimizeToTray =
+        QSettings().value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
+    if (!m_quitting && minimizeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
         hide();
         if (!m_trayNotified) {
@@ -361,8 +417,14 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         }
         return;
     }
+    m_quitting = true;
     closeAllApprovalPopups();
+    if (m_remoteWindow)
+        m_remoteWindow->close();
+    if (m_tray)
+        m_tray->hide();
     FramelessWindow::closeEvent(event);
+    qApp->quit();
 }
 
 void MainWindow::startDaemonConnection() {
@@ -540,6 +602,8 @@ void MainWindow::onCancelConnectRequested() {
 }
 
 void MainWindow::onPolicyChanged(bool autoAccept) {
+    m_assist->setPolicy(autoAccept);
+    m_settings->setPolicy(autoAccept);
     if (!m_net->isConnected()) {
         appendLog(QStringLiteral("守护进程未连接，策略未保存。"));
         return;
@@ -599,12 +663,14 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
                 m_pending.insert(id, QStringLiteral("policy.update"));
             }
         }
+        const QString pairRefresh = result.value(QStringLiteral("pairing_refresh")).toString();
+        const QString pairMode = result.value(QStringLiteral("pairing_mode")).toString();
+        const QString pairCustom = result.value(QStringLiteral("pairing_custom_code")).toString();
         m_assist->setDeviceId(m_deviceId, name);
         m_assist->setPolicy(autoAccept);
-        m_assist->setPairingPolicy(
-            result.value(QStringLiteral("pairing_refresh")).toString(),
-            result.value(QStringLiteral("pairing_mode")).toString(),
-            result.value(QStringLiteral("pairing_custom_code")).toString());
+        m_assist->setPairingPolicy(pairRefresh, pairMode, pairCustom);
+        m_settings->setPolicy(autoAccept);
+        m_settings->setPairingPolicy(pairRefresh, pairMode, pairCustom);
         const QString pairCode = result.value(QStringLiteral("pairing_code")).toString();
         if (!pairCode.isEmpty()) {
             m_pairCode = pairCode;

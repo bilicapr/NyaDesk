@@ -197,6 +197,40 @@ const QHash<QString, const char *> &svgBodies() {
          "<rect x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"
          "<rect x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"},
 
+        {QStringLiteral("monitor-check"),
+         "<rect x=\"2.5\" y=\"3.5\" width=\"17\" height=\"13\" rx=\"2\"/>"
+         "<line x1=\"7.5\" y1=\"20\" x2=\"14.5\" y2=\"20\"/>"
+         "<line x1=\"11\" y1=\"16.5\" x2=\"11\" y2=\"20\"/>"
+         "<circle cx=\"18\" cy=\"15\" r=\"4.2\" fill=\"#ffffff\" stroke=\"none\"/>"
+         "<circle cx=\"18\" cy=\"15\" r=\"3.6\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<polyline points=\"16.3 15 17.5 16.2 19.8 13.8\" stroke=\"#ffffff\" stroke-width=\"1.8\"/>"},
+
+        {QStringLiteral("monitor-sun"),
+         "<rect x=\"2.5\" y=\"3.5\" width=\"17\" height=\"13\" rx=\"2\"/>"
+         "<line x1=\"7.5\" y1=\"20\" x2=\"14.5\" y2=\"20\"/>"
+         "<line x1=\"11\" y1=\"16.5\" x2=\"11\" y2=\"20\"/>"
+         "<circle cx=\"18\" cy=\"14.8\" r=\"4.3\" fill=\"#ffffff\" stroke=\"none\"/>"
+         "<circle cx=\"18\" cy=\"14.8\" r=\"2\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<line x1=\"18\" y1=\"10.8\" x2=\"18\" y2=\"11.6\" stroke-width=\"1.6\"/>"
+         "<line x1=\"18\" y1=\"18\" x2=\"18\" y2=\"18.8\" stroke-width=\"1.6\"/>"
+         "<line x1=\"14\" y1=\"14.8\" x2=\"14.8\" y2=\"14.8\" stroke-width=\"1.6\"/>"
+         "<line x1=\"21.2\" y1=\"14.8\" x2=\"22\" y2=\"14.8\" stroke-width=\"1.6\"/>"},
+
+        {QStringLiteral("folder-down"),
+         "<path d=\"M22 12.5V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h7.5\"/>"
+         "<circle cx=\"18\" cy=\"17.5\" r=\"4.2\" fill=\"#ffffff\" stroke=\"none\"/>"
+         "<circle cx=\"18\" cy=\"17.5\" r=\"3.6\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<line x1=\"18\" y1=\"15.4\" x2=\"18\" y2=\"19.2\" stroke=\"#ffffff\" stroke-width=\"1.7\"/>"
+         "<polyline points=\"16.4 17.8 18 19.4 19.6 17.8\" stroke=\"#ffffff\" stroke-width=\"1.7\"/>"},
+
+        {QStringLiteral("folder"),
+         "<path d=\"M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z\"/>"},
+
+        {QStringLiteral("globe"),
+         "<circle cx=\"12\" cy=\"12\" r=\"9.5\"/>"
+         "<line x1=\"2.5\" y1=\"12\" x2=\"21.5\" y2=\"12\"/>"
+         "<path d=\"M12 2.5a14.5 14.5 0 0 1 4 9.5 14.5 14.5 0 0 1-4 9.5 14.5 14.5 0 0 1-4-9.5 14.5 14.5 0 0 1 4-9.5z\"/>"},
+
         {QStringLiteral("keyboard"),
          "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/>"
          "<circle cx=\"6.5\" cy=\"8.5\" r=\"1\" fill=\"currentColor\" stroke=\"none\"/>"

@@ -6,6 +6,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QFrame;
 class QGridLayout;
 class QHBoxLayout;
 class QLabel;
@@ -15,6 +16,7 @@ class QActionGroup;
 class QPushButton;
 class QPlainTextEdit;
 class QScrollArea;
+class QStackedWidget;
 class QTimer;
 class QVBoxLayout;
 class SwitchButton;
@@ -32,6 +34,7 @@ public:
     void setBusy(bool busy, const QString &status = {});
     void setConnectingStatus(const QString &status, bool isError = false);
     void refreshRecents();
+    void fillPeerInput(const QString &deviceId);
 
 signals:
     void connectRequested(const QString &input, const QString &password);
@@ -100,7 +103,7 @@ private:
     bool m_busy = false;
 };
 
-// 「设置」页：信令/STUN + 画质（帧率、码率）+ 诊断日志。
+// 「设置」页：分标签页（常规 / 安全 / 画质 / 网络），卡片式行布局。
 class SettingsPage : public QWidget {
     Q_OBJECT
 
@@ -109,25 +112,61 @@ public:
     void setSettings(const QString &serverUrl, const QStringList &stun, int fps,
                      int bitrateKbps, const QString &resolution, const QString &codec,
                      bool allowInsecureHttp);
+    void setPolicy(bool autoAccept);
+    void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
     void setServiceStatus(const QString &text);
+
+    static void applySystemSleepPolicy(bool preventSleep);
+    static QString defaultSaveDir();
 
 signals:
     void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
                        int bitrateKbps, const QString &resolution, const QString &codec,
                        bool allowInsecureHttp);
+    void policyChanged(bool autoAccept);
+    void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
 private:
     void save();
+    void selectTab(int index);
+    void openCustomCodeDialog();
+    void openLockPasswordDialog();
 
+    QStackedWidget *m_tabs = nullptr;
+    QList<QPushButton *> m_tabButtons;
+    QList<QFrame *> m_tabIndicators;
+
+    // 常规
+    SwitchButton *m_autoStart = nullptr;
+    SwitchButton *m_preventSleep = nullptr;
+    SwitchButton *m_clipboardDetect = nullptr;
+    QComboBox *m_closeAction = nullptr;
+    QLabel *m_saveDirLabel = nullptr;
+
+    // 安全
+    SwitchButton *m_allowRemote = nullptr;
+    QComboBox *m_pairModeCombo = nullptr;
+    QLabel *m_customCodeState = nullptr;
+    SwitchButton *m_allowInsecureHttp = nullptr;
+    SwitchButton *m_clientLock = nullptr;
+    QWidget *m_lockDetails = nullptr;
+    QPushButton *m_lockPwdBtn = nullptr;
+    SwitchButton *m_lockOnAssist = nullptr;
+    SwitchButton *m_lockOnMinimize = nullptr;
+    QString m_refresh = QStringLiteral("after_session");
+    QString m_mode = QStringLiteral("temporary");
+    QString m_customCodeValue;
+
+    // 画质 & 网络
     QLineEdit *m_server = nullptr;
     QPlainTextEdit *m_stun = nullptr;
     QComboBox *m_resolution = nullptr;
     QComboBox *m_codec = nullptr;
-    QCheckBox *m_allowInsecureHttp = nullptr;
     QComboBox *m_fps = nullptr;
     QComboBox *m_bitrate = nullptr;
+    QLabel *m_qualityStatus = nullptr;
     QLabel *m_status = nullptr;
     QLabel *m_service = nullptr;
     QPlainTextEdit *m_log = nullptr;
