@@ -6,6 +6,8 @@
     <Publisher>NyaDesk</Publisher>
     <StartMenuDir>NyaDesk</StartMenuDir>
     <TargetDir>@ApplicationsDirX64@/NyaDesk</TargetDir>
+    <RemoveTargetDir>true</RemoveTargetDir>
+    <ControlScript>controller.qs</ControlScript>
     <MaintenanceToolName>NyaDeskMaintenance</MaintenanceToolName>
     <InstallerApplicationIcon>nyadesk</InstallerApplicationIcon>
     <InstallerWindowIcon>nyadesk</InstallerWindowIcon>
