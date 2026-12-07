@@ -32,8 +32,8 @@ public:
     void requestDeviceInfo();
     void createPairing();
     void joinPairing(const QString &code, const QString &password = {});
-    void connectSession(const QString &deviceId, const QString &password,
-                        const QString &mode);
+    QString connectSession(const QString &deviceId, const QString &password,
+                           const QString &mode, const QString &pairingCode = {});
     void acceptSession(const QString &sessionId, bool view, bool control);
     void rejectSession(const QString &sessionId, const QString &reason);
     void closeSession(const QString &sessionId);
@@ -41,6 +41,8 @@ public:
 
     // Input events (type 3) for an active session.
     void sendInput(const QString &sessionId, const QJsonObject &event);
+    // Live session control RPC (quality, fps, resolution, monitor, security).
+    void sendSessionControl(const QString &sessionId, const QJsonObject &params);
 
 signals:
     void daemonConnected();

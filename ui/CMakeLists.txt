@@ -1,4 +1,4 @@
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network OpenGL OpenGLWidgets Svg)
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
@@ -6,8 +6,16 @@ set(CMAKE_AUTORCC ON)
 add_executable(nyadesk-ui WIN32
     src/main.cpp
     src/appstyle.cpp
+    src/approvalpopup.cpp
+    src/approvalpopup.h
+    src/controlcenter.cpp
+    src/controlcenter.h
+    src/debuglog.cpp
+    src/debuglog.h
     src/framelesswindow.cpp
     src/framelesswindow.h
+    src/icons.cpp
+    src/icons.h
     src/appstyle.h
     src/mainwindow.cpp
     src/mainwindow.h
@@ -45,8 +53,9 @@ endif()
 # Ship the control UI as nyadesk.exe; the CMake target keeps its old name.
 set_target_properties(nyadesk-ui PROPERTIES OUTPUT_NAME nyadesk)
 
+target_compile_definitions(nyadesk-ui PRIVATE NYADESK_VERSION="${PROJECT_VERSION}")
 target_include_directories(nyadesk-ui PRIVATE include)
-target_link_libraries(nyadesk-ui PRIVATE Qt6::Widgets Qt6::Network)
+target_link_libraries(nyadesk-ui PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGL Qt6::OpenGLWidgets Qt6::Svg)
 
 add_dependencies(nyadesk-ui nyadesk_core)
 
@@ -56,7 +65,10 @@ if (WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${NYADESK_CORE_DLL}"
             "$<TARGET_FILE_DIR:nyadesk-ui>"
-        COMMENT "Copying nyadesk_core.dll next to nyadesk-ui"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts"
+            "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
+        COMMENT "Copying nyadesk_core.dll and MiSans fonts next to nyadesk-ui"
         VERBATIM
     )
 else()

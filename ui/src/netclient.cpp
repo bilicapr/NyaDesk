@@ -111,13 +111,15 @@ void NetClient::joinPairing(const QString &code, const QString &password) {
     sendRpc(QStringLiteral("pairing.join"), params);
 }
 
-void NetClient::connectSession(const QString &deviceId, const QString &password,
-                               const QString &mode) {
+QString NetClient::connectSession(const QString &deviceId, const QString &password,
+                                  const QString &mode, const QString &pairingCode) {
     QJsonObject params{{QStringLiteral("device_id"), deviceId},
                        {QStringLiteral("mode"), mode}};
     if (!password.isEmpty())
         params.insert(QStringLiteral("password"), password);
-    sendRpc(QStringLiteral("session.connect"), params);
+    if (!pairingCode.isEmpty())
+        params.insert(QStringLiteral("pairing_code"), pairingCode);
+    return sendRpc(QStringLiteral("session.connect"), params);
 }
 
 void NetClient::acceptSession(const QString &sessionId, bool view, bool control) {
@@ -147,6 +149,12 @@ void NetClient::sendInput(const QString &sessionId, const QJsonObject &event) {
     QJsonObject payload{{QStringLiteral("session_id"), sessionId},
                         {QStringLiteral("event"), event}};
     sendFrame(&m_control, 3, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+}
+
+void NetClient::sendSessionControl(const QString &sessionId, const QJsonObject &params) {
+    QJsonObject full = params;
+    full.insert(QStringLiteral("session_id"), sessionId);
+    sendRpc(QStringLiteral("session.control"), full);
 }
 
 QString NetClient::sendRequest(const QString &method, const QJsonObject &params) {
@@ -188,22 +196,24 @@ void NetClient::sendFrame(QLocalSocket *socket, quint8 type,
 }
 
 void NetClient::processBuffer(QLocalSocket *socket, QByteArray &buffer) {
-    for (;;) {
-        if (buffer.size() < 4)
-            return;
-        const quint32 length = qFromLittleEndian<quint32>(buffer.constData());
+    int offset = 0;
+    const int total = buffer.size();
+    while (total - offset >= 4) {
+        const quint32 length = qFromLittleEndian<quint32>(buffer.constData() + offset);
         if (length == 0 || length > kMaxFrame) {
             emit errorOccurred(QStringLiteral("invalid IPC frame length"));
             buffer.clear();
             socket->disconnectFromServer();
             return;
         }
-        if (static_cast<quint32>(buffer.size()) < 4 + length)
-            return;
+        const int frameSize = 4 + static_cast<int>(length);
+        if (total - offset < frameSize)
+            break;
 
-        const quint8 type = static_cast<quint8>(buffer[4]);
-        const QByteArray payload = buffer.mid(5, static_cast<int>(length) - 1);
-        buffer.remove(0, static_cast<int>(4 + length));
+        const quint8 type = static_cast<quint8>(buffer[offset + 4]);
+        const QByteArray payload(buffer.constData() + offset + 5,
+                                 static_cast<int>(length) - 1);
+        offset += frameSize;
 
         if (type == 2) {
             emit videoFrame(payload);
@@ -222,7 +232,12 @@ void NetClient::processBuffer(QLocalSocket *socket, QByteArray &buffer) {
                               obj.value(QStringLiteral("error")).toObject());
             }
         }
-        // type 3/4 are not expected from the daemon on these connections.
+    }
+    if (offset > 0) {
+        if (offset >= total)
+            buffer.clear();
+        else
+            buffer.remove(0, offset);
     }
 }
 

@@ -11,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QPlainTextEdit;
+class QTimer;
 class SwitchButton;
 
 // 「远程协助」页：本设备卡片（策略开关、设备 ID、配对码）+ 伙伴连接卡片。
@@ -22,10 +23,12 @@ public:
     void setDeviceId(const QString &deviceId, const QString &name);
     void setPolicy(bool autoAccept, bool allowControl);
     void setPairingCode(const QString &code);
-    void setBusy(bool busy);
+    void setBusy(bool busy, const QString &status = {});
+    void setConnectingStatus(const QString &status, bool isError = false);
 
 signals:
     void connectRequested(const QString &input, const QString &password);
+    void cancelRequested();
     void pairingRequested();
     void policyChanged(bool autoAccept, bool allowControl);
 
@@ -33,6 +36,7 @@ private:
     void submit();
     void addRecent(const QString &id);
     void rebuildRecents();
+    void flashCopied(QPushButton *button, QTimer *timer, const QString &originalText);
 
     QLabel *m_deviceId = nullptr;
     QLabel *m_pairCode = nullptr;
@@ -40,11 +44,18 @@ private:
     QLineEdit *m_input = nullptr;
     QLineEdit *m_password = nullptr;
     QPushButton *m_connectButton = nullptr;
+    QLabel *m_connectStatus = nullptr;
     QPushButton *m_pairButton = nullptr;
+    QPushButton *m_copyIdButton = nullptr;
+    QPushButton *m_copyPairButton = nullptr;
+    QTimer *m_copyIdTimer = nullptr;
+    QTimer *m_copyPairTimer = nullptr;
     SwitchButton *m_autoAccept = nullptr;
     SwitchButton *m_allowControl = nullptr;
     QHBoxLayout *m_recentLayout = nullptr;
     QString m_deviceIdRaw;
+    QString m_pairCodeRaw;
+    bool m_busy = false;
 };
 
 // 「本机」页：设备信息概览。
