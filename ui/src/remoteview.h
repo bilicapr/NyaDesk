@@ -270,6 +270,7 @@ private:
 
     // Live statistics for the overlay
     QTimer m_statsTimer;
+    QElapsedTimer m_statsClock;
     std::atomic<qint64> m_sessionStartUs{0};
     QString m_lastHudText;
     int m_idleDecodeSecs = 0;
