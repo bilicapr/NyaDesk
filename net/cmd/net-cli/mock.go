@@ -28,6 +28,7 @@ type mockSignal struct {
 	peers      map[string]signal.Peer
 	codes      map[string]pairingCode
 	sockets    map[string]*websocket.Conn
+	relays     map[string]map[string]*websocket.Conn
 }
 
 type challenge struct {
@@ -45,6 +46,7 @@ func newMockSignal() *mockSignal {
 	return &mockSignal{
 		challenges: make(map[string]challenge), tokens: make(map[string]string), peers: make(map[string]signal.Peer),
 		codes: make(map[string]pairingCode), sockets: make(map[string]*websocket.Conn),
+		relays: make(map[string]map[string]*websocket.Conn),
 	}
 }
 
@@ -72,6 +74,10 @@ func (m *mockSignal) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/ws" {
 		m.ws(w, r, token)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/relay" {
+		m.relayWS(w, r, token)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -255,10 +261,74 @@ func mockPayload(p *signal.Payload) bool {
 		return p.Candidates != nil && device.ValidFingerprint(p.CertFingerprint) && (p.Kind == "answer" || p.PasswordRequired != nil)
 	case "candidate":
 		return p.Candidate != nil
+	case "relay":
+		return true
 	case "reject":
 		return p.Reason != ""
 	default:
 		return false
+	}
+}
+
+func (m *mockSignal) relayWS(w http.ResponseWriter, r *http.Request, token string) {
+	m.mu.Lock()
+	id := m.tokens[token]
+	m.mu.Unlock()
+	if id == "" {
+		mockError(w, 401, "TOKEN_INVALID")
+		return
+	}
+	sid := r.URL.Query().Get("session_id")
+	role := r.URL.Query().Get("role")
+	if sid == "" || (role != "client" && role != "host") {
+		mockError(w, 400, "SIGNAL_REJECTED")
+		return
+	}
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(4096)
+	m.mu.Lock()
+	if m.relays[sid] == nil {
+		m.relays[sid] = make(map[string]*websocket.Conn)
+	}
+	m.relays[sid][role] = conn
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if room := m.relays[sid]; room != nil {
+			if room[role] == conn {
+				delete(room, role)
+			}
+			if len(room) == 0 {
+				delete(m.relays, sid)
+			}
+		}
+		m.mu.Unlock()
+	}()
+	peerRole := "host"
+	if role == "host" {
+		peerRole = "client"
+	}
+	ctx := r.Context()
+	for {
+		typ, data, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		if typ != websocket.MessageBinary {
+			continue
+		}
+		m.mu.Lock()
+		dst := m.relays[sid][peerRole]
+		m.mu.Unlock()
+		if dst != nil {
+			wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_ = dst.Write(wctx, websocket.MessageBinary, data)
+			cancel()
+		}
 	}
 }
 

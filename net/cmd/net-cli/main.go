@@ -23,7 +23,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: net-cli selftest | stun [--server host:port] | ipc [--profile name] | connect --profile name --device id")
+		return errors.New("usage: net-cli selftest | stun [--server host:port] | ipc [--profile name] | pairing-create [--profile name] | connect --profile name --device id [--pairing-code code]")
 	}
 	start := time.Now()
 	switch args[0] {
@@ -77,6 +77,29 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Printf("PASS IPC profile=%s %+v\n", *profile, info)
+	case "pairing-create":
+		flags := flag.NewFlagSet("pairing-create", flag.ContinueOnError)
+		profile := flags.String("profile", "default", "daemon profile")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 {
+			return errors.New("unexpected pairing-create positional arguments")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		client, err := openIPC(ctx, *profile, ipc.Host, false)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		var pair struct {
+			Code string `json:"code"`
+		}
+		if err := client.rpc("pairing.create", struct{}{}, &pair); err != nil {
+			return err
+		}
+		fmt.Println(pair.Code)
 	case "connect":
 		return runConnect(args[1:], start)
 	default:

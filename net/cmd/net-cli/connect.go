@@ -18,6 +18,7 @@ func runConnect(args []string, start time.Time) error {
 	profile := flags.String("profile", "default", "daemon profile")
 	device := flags.String("device", "", "target device id")
 	mode := flags.String("mode", "control", "view or control")
+	pairingCode := flags.String("pairing-code", "", "6-digit pairing code for unattended/auto-accept host")
 	wait := flags.Duration("wait", 20*time.Second, "total timeout")
 	inputTest := flags.Bool("input-test", false, "send a harmless key probe after connecting")
 	if err := flags.Parse(args); err != nil {
@@ -51,10 +52,14 @@ func runConnect(args []string, start time.Time) error {
 	var result struct {
 		SessionID string `json:"session_id"`
 	}
-	if err := control.rpc("session.connect", map[string]any{
+	params := map[string]any{
 		"device_id": *device,
 		"mode":      *mode,
-	}, &result); err != nil {
+	}
+	if *pairingCode != "" {
+		params["pairing_code"] = *pairingCode
+	}
+	if err := control.rpc("session.connect", params, &result); err != nil {
 		return fmt.Errorf("session.connect: %w", err)
 	}
 	if result.SessionID == "" {

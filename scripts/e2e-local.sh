@@ -77,8 +77,20 @@ echo "[e2e] starting Worker"
 PIDS=$!
 wait_http
 
+CODEC_VAL=${E2E_CODEC:-h264}
+cat > "$LOG/data-a/settings.json" <<EOF
+{
+  "server_url": "http://127.0.0.1:8787",
+  "stun": [],
+  "auto_accept": true,
+  "allow_control": true,
+  "fps": 60,
+  "bitrate_kbps": 8000,
+  "resolution": "auto",
+  "codec": "$CODEC_VAL"
+}
+EOF
 if [ -n "${E2E_CODEC:-}" ]; then
-  echo "{\"codec\":\"$E2E_CODEC\"}" > "$LOG/data-a/settings.json"
   echo "[e2e] host codec=$E2E_CODEC"
 fi
 
@@ -129,15 +141,21 @@ if [ "${E2E_UI:-0}" = "1" ]; then
   echo "[e2e] screenshots: $LOG/ui.png (remote), $LOG/ui-main.png (layout)"
   echo "[e2e] UI session running"
 else
-  echo "[e2e] connecting UI -> host"
+  PAIR_CODE=$("$ROOT/target/debug/net-cli" pairing-create --profile e2ea)
+  if [ -z "$PAIR_CODE" ]; then
+    echo "[e2e] failed to create pairing code on net A" >&2
+    exit 1
+  fi
+  echo "[e2e] connecting UI -> host (pairing_code=$PAIR_CODE)"
   # wrangler's local runtime occasionally restarts mid-run and kills in-flight
   # sessions; retry the connect once before failing the whole run.
   if ! "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
-      --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"; then
+      --pairing-code "$PAIR_CODE" --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"; then
     echo "[e2e] connect attempt failed; retrying once"
     sleep 3
+    PAIR_CODE=$("$ROOT/target/debug/net-cli" pairing-create --profile e2ea)
     "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
-      --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"
+        --pairing-code "$PAIR_CODE" --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"
   fi
   if [ "${E2E_INPUT:-0}" = "1" ]; then
     if grep -q "input event (dry run)" "$LOG/host.log"; then

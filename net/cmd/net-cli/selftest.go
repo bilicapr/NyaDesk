@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"time"
 
 	"nyadesk/net/internal/config"
@@ -65,7 +64,15 @@ func selftest() error {
 	}
 	for _, profile := range profiles {
 		dataDir := filepath.Join(root, profile)
-		if err := (config.Settings{ServerURL: mock.URL, STUN: []string{}}).Save(dataDir); err != nil {
+		if err := (config.Settings{
+			ServerURL:    mock.URL,
+			STUN:         []string{},
+			AllowControl: true,
+			FPS:          60,
+			BitrateKbps:  8000,
+			Resolution:   "auto",
+			Codec:        "h264",
+		}).Save(dataDir); err != nil {
 			return err
 		}
 		cmd := exec.CommandContext(ctx, binaryPath, "--profile", profile, "--data-dir", dataDir)
@@ -178,7 +185,7 @@ func selftest() error {
 	if err := expectKey(host, id, true); err != nil {
 		return fmt.Errorf("input forwarding: %w", err)
 	}
-	if err := waitPong(ctx, filepath.Join(root, profiles[0]+".log")); err != nil {
+	if err := waitStats(ui, id); err != nil {
 		return err
 	}
 	if err := ui.rpc("session.close", map[string]string{"session_id": id}, nil); err != nil {
@@ -251,23 +258,22 @@ func expectKey(dst *ipcClient, id string, down bool) error {
 	return err
 }
 
-func waitPong(ctx context.Context, logPath string) error {
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		data, err := os.ReadFile(logPath)
-		if err != nil {
-			return err
+func waitStats(ui *ipcClient, id string) error {
+	_, err := ui.match(func(e envelope) (bool, error) {
+		if e.Event != "session.stats" {
+			return false, nil
 		}
-		if strings.Contains(string(data), "msg=\"quic control pong\"") {
-			return nil
+		var stats struct {
+			SessionID string  `json:"session_id"`
+			RTTMs     float64 `json:"rtt_ms"`
 		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("QUIC stream 0 ping/pong: %w", ctx.Err())
-		case <-ticker.C:
+		if err := json.Unmarshal(e.Data, &stats); err != nil {
+			return false, err
 		}
+		return stats.SessionID == id, nil
+	})
+	if err != nil {
+		return fmt.Errorf("QUIC stream 0 ping/pong stats: %w", err)
 	}
+	return nil
 }
