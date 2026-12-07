@@ -164,9 +164,24 @@ const QHash<QString, const char *> &svgBodies() {
          "<path d=\"M14.12 14.12a3 3 0 1 1-4.24-4.24\"/>"
          "<line x1=\"2\" y1=\"2\" x2=\"22\" y2=\"22\"/>"},
 
+        {QStringLiteral("eye-closed"),
+         "<path d=\"M2 10c2.6 4.4 6.1 6.5 10 6.5s7.4-2.1 10-6.5\"/>"
+         "<line x1=\"6.2\" y1=\"14.8\" x2=\"4.3\" y2=\"18\"/>"
+         "<line x1=\"12\" y1=\"16.5\" x2=\"12\" y2=\"20\"/>"
+         "<line x1=\"17.8\" y1=\"14.8\" x2=\"19.7\" y2=\"18\"/>"},
+
         {QStringLiteral("eye"),
          "<path d=\"M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z\"/>"
          "<circle cx=\"12\" cy=\"12\" r=\"3\"/>"},
+
+        {QStringLiteral("chevron-down"),
+         "<polyline points=\"6 9 12 15 18 9\"/>"},
+
+        {QStringLiteral("star"),
+         "<polygon points=\"12 2.5 14.95 8.48 21.55 9.44 16.77 14.09 17.9 20.66 12 17.56 6.1 20.66 7.23 14.09 2.45 9.44 9.05 8.48 12 2.5\"/>"},
+
+        {QStringLiteral("star-filled"),
+         "<polygon fill=\"currentColor\" points=\"12 2.5 14.95 8.48 21.55 9.44 16.77 14.09 17.9 20.66 12 17.56 6.1 20.66 7.23 14.09 2.45 9.44 9.05 8.48 12 2.5\"/>"},
 
         {QStringLiteral("keyboard"),
          "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/>"

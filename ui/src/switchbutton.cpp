@@ -5,11 +5,11 @@
 SwitchButton::SwitchButton(QWidget *parent) : QAbstractButton(parent) {
     setCheckable(true);
     setCursor(Qt::PointingHandCursor);
-    setFixedSize(44, 24);
+    setFixedSize(42, 22);
     setFocusPolicy(Qt::NoFocus);
 }
 
-QSize SwitchButton::sizeHint() const { return {44, 24}; }
+QSize SwitchButton::sizeHint() const { return {42, 22}; }
 
 void SwitchButton::paintEvent(QPaintEvent *) {
     QPainter painter(this);
@@ -17,7 +17,7 @@ void SwitchButton::paintEvent(QPaintEvent *) {
     painter.setPen(Qt::NoPen);
 
     const qreal radius = height() / 2.0;
-    painter.setBrush(isChecked() ? QColor(0x2b, 0x6c, 0xf7) : QColor(0xd5, 0xd9, 0xdf));
+    painter.setBrush(isChecked() ? QColor(0x33, 0x70, 0xff) : QColor(0xd5, 0xd9, 0xdf));
     painter.drawRoundedRect(QRectF(0, 0, width(), height()), radius, radius);
 
     const qreal knob = height() - 6;
