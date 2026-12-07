@@ -258,6 +258,12 @@ impl Host<'_> {
         let mut clip_seq: u64 = 0;
         #[cfg(windows)]
         let (clip_tx, mut clip_rx) = mpsc::channel::<(u32, std::result::Result<Option<String>, ()>)>(2);
+        // The clipboard watcher is Windows-only. Keep a receiver that never
+        // yields elsewhere so the select below stays a single unconditional
+        // branch list: tokio's select! macro parses arms as
+        // `pat = future => handler` and rejects `#[cfg]` on an arm.
+        #[cfg(not(windows))]
+        let (_clip_tx, mut clip_rx) = mpsc::channel::<(u32, std::result::Result<Option<String>, ()>)>(1);
         #[cfg(windows)]
         let mut clip_in_flight = false;
         loop {
@@ -317,38 +323,42 @@ impl Host<'_> {
                         .await;
                     }
                 }
-                #[cfg(windows)]
                 Some((seq, read_res)) = clip_rx.recv() => {
-                    clip_in_flight = false;
-                    if let Some(session) = self.session.as_mut() {
-                        match read_res {
-                            Ok(Some(text)) => {
-                                session.last_clipboard_seq = seq;
-                                let hash = hash_clipboard_text(&text);
-                                if session.last_clipboard_hash != Some(hash) {
-                                    session.last_clipboard_hash = Some(hash);
-                                    clip_seq += 1;
-                                    let sid = session.state.id.to_string();
-                                    let _ = ipc::send_json(
-                                        writer,
-                                        json!({
-                                            "id": format!("ctrl-clip-{clip_seq}"),
-                                            "method": "session.control",
-                                            "params": {
-                                                "session_id": sid,
-                                                "action": "clipboard",
-                                                "text": text,
-                                            },
-                                        }),
-                                    )
-                                    .await;
+                    #[cfg(not(windows))]
+                    let _ = (seq, read_res);
+                    #[cfg(windows)]
+                    {
+                        clip_in_flight = false;
+                        if let Some(session) = self.session.as_mut() {
+                            match read_res {
+                                Ok(Some(text)) => {
+                                    session.last_clipboard_seq = seq;
+                                    let hash = hash_clipboard_text(&text);
+                                    if session.last_clipboard_hash != Some(hash) {
+                                        session.last_clipboard_hash = Some(hash);
+                                        clip_seq += 1;
+                                        let sid = session.state.id.to_string();
+                                        let _ = ipc::send_json(
+                                            writer,
+                                            json!({
+                                                "id": format!("ctrl-clip-{clip_seq}"),
+                                                "method": "session.control",
+                                                "params": {
+                                                    "session_id": sid,
+                                                    "action": "clipboard",
+                                                    "text": text,
+                                                },
+                                            }),
+                                        )
+                                        .await;
+                                    }
                                 }
-                            }
-                            Ok(None) => {
-                                session.last_clipboard_seq = seq;
-                            }
-                            Err(()) => {
-                                // Clipboard temporarily busy; retry on the next 350ms tick.
+                                Ok(None) => {
+                                    session.last_clipboard_seq = seq;
+                                }
+                                Err(()) => {
+                                    // Clipboard temporarily busy; retry on the next 350ms tick.
+                                }
                             }
                         }
                     }
