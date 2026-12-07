@@ -20,7 +20,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if err := run(); err != nil {
@@ -76,35 +76,41 @@ func run() error {
 	if name == "" || err != nil {
 		name = "NyaDesk"
 	}
+	id, err := device.Load(*dir)
+	if err != nil {
+		return fmt.Errorf("load device identity: %w", err)
+	}
+	app, err := newDaemon(ctx, *dir, name, cfg, id, log, !*noSignal)
+	if err != nil {
+		return err
+	}
+	// Dial the signaling server immediately in parallel with local UDP/QUIC/IPC init.
+	go app.signaling()
+	go app.pairingLoop()
+	defer func() {
+		stop()
+		<-app.signalDone
+	}()
 	sockets, err := punch.Open(*port)
 	if err != nil {
 		return fmt.Errorf("open UDP sockets: %w", err)
 	}
 	defer sockets.Close()
-	id, err := device.Load(*dir)
-	if err != nil {
-		return fmt.Errorf("load device identity: %w", err)
-	}
 	transport, err := quicx.New(ctx, sockets, id)
 	if err != nil {
 		return fmt.Errorf("start QUIC listeners: %w", err)
 	}
 	defer transport.Close()
-	app, err := newDaemon(ctx, *dir, name, cfg, id, log, !*noSignal)
-	if err != nil {
-		return err
-	}
-	app.sessions = session.New(ctx, sockets, transport, id, app, log, os.Getenv("NYADESK_SESSION_PASSWORD"))
-	defer app.sessions.Close()
+	sm := session.New(ctx, sockets, transport, id, app, log, os.Getenv("NYADESK_SESSION_PASSWORD"))
+	app.sessions.Store(sm)
+	defer sm.Close()
 	endpoint, err := ipc.Start(ctx, *profile, app)
 	if err != nil {
 		return fmt.Errorf("start local IPC: %w", err)
 	}
 	app.endpoint.Store(endpoint)
 	defer endpoint.Close()
-	go app.signaling()
 	log.Info("ipc ready", "profile", *profile, "device_id", id.ID, "udp4", sockets.IPv4 != nil, "udp6", sockets.IPv6 != nil)
 	<-ctx.Done()
-	<-app.signalDone
 	return nil
 }

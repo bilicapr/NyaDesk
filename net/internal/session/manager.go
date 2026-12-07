@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net"
@@ -56,25 +57,28 @@ type Manager struct {
 }
 
 type entry struct {
-	id                           string
-	number                       uint64
-	peer, role                   string
-	devicePin, certPin, password string
-	viewOnly                     bool
-	initial                      []signal.Candidate
-	stun                         []string
-	signaler                     Signaler
-	ctx                          context.Context
-	cancel                       context.CancelFunc
-	answers                      chan signal.Payload
-	updates                      chan signal.Candidate
-	state                        State
-	addr                         string
-	approval                     bool
-	link                         *quicx.Session
-	video                        chan []byte
-	input                        chan []byte
-	pressed                      map[button]struct{}
+	id                                     string
+	number                                 uint64
+	peer, role                             string
+	devicePin, certPin, password           string
+	pairingCode, fromName, fromPlatform    string
+	viewOnly                               bool
+	initial                                []signal.Candidate
+	stun                                   []string
+	signaler                               Signaler
+	ctx                                    context.Context
+	cancel                                 context.CancelFunc
+	answers                                chan signal.Payload
+	updates                                chan signal.Candidate
+	state                                  State
+	addr                                   string
+	approval                               bool
+	approved                               bool
+	uiNotified                             bool
+	link                                   *quicx.Session
+	video                                  chan []byte
+	input                                  chan []byte
+	pressed                                map[button]struct{}
 }
 
 type stateEvent struct {
@@ -102,7 +106,7 @@ func (m *Manager) add(e *entry) error {
 	e.ctx, e.cancel = context.WithCancel(m.ctx)
 	e.answers = make(chan signal.Payload, 1)
 	e.updates = make(chan signal.Candidate, punch.MaxCandidates)
-	e.video = make(chan []byte, 2)
+	e.video = make(chan []byte, 4)
 	e.input = make(chan []byte, 32)
 	e.pressed = make(map[button]struct{})
 	m.sessions[e.id] = e
@@ -125,6 +129,9 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault) bool {
 	}
 	m.log.Info("session state", attrs...)
 	m.sink.Event(e.role, "session.state", stateEvent{e.id, to, "quic", e.addr, failure})
+	if e.role == ipc.Host && e.uiNotified && !e.approved && (to == Failed || to == Closed) {
+		m.sink.Event(ipc.UI, "session.state", stateEvent{e.id, to, "quic", e.addr, failure})
+	}
 	return true
 }
 
@@ -158,11 +165,24 @@ func (m *Manager) finishLocked(e *entry, failure *ipc.Fault) {
 	}
 }
 
-func (m *Manager) Start(s Signaler, peer, pin, password, mode string, stun []string) (string, error) {
+func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, fromName, fromPlatform string, stun []string) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	number, id := newID()
-	e := &entry{id: id, number: number, role: ipc.UI, peer: peer, devicePin: pin, password: password, viewOnly: mode == "view", signaler: s, stun: stun}
+	e := &entry{
+		id:           id,
+		number:       number,
+		role:         ipc.UI,
+		peer:         peer,
+		devicePin:    pin,
+		password:     password,
+		pairingCode:  pairingCode,
+		fromName:     fromName,
+		fromPlatform: fromPlatform,
+		viewOnly:     mode == "view",
+		signaler:     s,
+		stun:         stun,
+	}
 	if err := m.add(e); err != nil {
 		return "", err
 	}
@@ -172,12 +192,14 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode string, stun []str
 
 // Policy is the local acceptance policy forwarded to the host with each offer.
 type Policy struct {
-	AutoAccept   bool
-	AllowControl bool
-	FPS          int
-	BitrateKbps  int
-	Resolution   string
-	Codec        string
+	AutoAccept        bool
+	AllowControl      bool
+	FPS               int
+	BitrateKbps       int
+	Resolution        string
+	Codec             string
+	ActivePairingCode string
+	UIOnline          bool
 }
 
 func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
@@ -185,40 +207,91 @@ func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin str
 	if !ok || !device.ValidID(from) || from == m.id.ID {
 		return
 	}
+	if reason := m.handleSignal(s, from, number, p, knownPin, stun, policy); reason != "" {
+		_ = s.Send(m.ctx, from, signal.Payload{Kind: "reject", SessionID: p.SessionID, Reason: reason})
+	}
+}
+
+func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.Payload, knownPin string, stun []string, policy Policy) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e := m.sessions[p.SessionID]
 	if e != nil && (e.peer != from || e.signaler != s) {
-		return
+		return ""
 	}
 	switch p.Kind {
 	case "offer":
 		if e != nil {
-			return
+			return ""
 		}
 		if !device.ValidFingerprint(p.CertFingerprint) {
 			m.sink.Event(ipc.Host, "error", fault(IdentityMismatch, quicx.ErrPeerIdentity))
-			return
+			return ""
 		}
-		e = &entry{id: p.SessionID, number: number, role: ipc.Host, peer: from, devicePin: knownPin, certPin: p.CertFingerprint, initial: p.Candidates, signaler: s, stun: stun}
+		var autoAccept, requiresApproval, hasPairingCode bool
+		if p.PairingCode != "" {
+			if policy.ActivePairingCode == "" || subtle.ConstantTimeCompare([]byte(p.PairingCode), []byte(policy.ActivePairingCode)) != 1 {
+				return "配对码无效或已过期"
+			}
+			hasPairingCode = true
+			autoAccept = policy.AutoAccept
+			requiresApproval = !policy.AutoAccept
+		} else {
+			if !policy.UIOnline {
+				return "需要被控端确认，但对方未开启桌面端界面"
+			}
+			hasPairingCode = false
+			autoAccept = false
+			requiresApproval = true
+		}
+		e = &entry{
+			id:         p.SessionID,
+			number:     number,
+			role:       ipc.Host,
+			peer:       from,
+			devicePin:  knownPin,
+			certPin:    p.CertFingerprint,
+			initial:    p.Candidates,
+			signaler:   s,
+			stun:       stun,
+			uiNotified: requiresApproval,
+		}
 		if err := m.add(e); err != nil {
-			return
+			return ""
 		}
 		m.sink.Event(ipc.Host, "session.incoming", map[string]any{
-			"session_id":     e.id,
-			"from_device_id": from,
-			"fingerprint":    p.CertFingerprint,
-			"auto_accept":    policy.AutoAccept,
-			"allow_control":  policy.AllowControl,
-			"fps":            policy.FPS,
-			"bitrate_kbps":   policy.BitrateKbps,
-			"resolution":     policy.Resolution,
-			"codec":          policy.Codec,
+			"session_id":        e.id,
+			"from_device_id":    from,
+			"from_name":         p.FromName,
+			"from_platform":     p.FromPlatform,
+			"from_public_ip":    p.FromPublicIP,
+			"fingerprint":       p.CertFingerprint,
+			"auto_accept":       autoAccept,
+			"requires_approval": requiresApproval,
+			"has_pairing_code":  hasPairingCode,
+			"allow_control":     policy.AllowControl,
+			"fps":               policy.FPS,
+			"bitrate_kbps":      policy.BitrateKbps,
+			"resolution":        policy.Resolution,
+			"codec":             policy.Codec,
 		})
+		if requiresApproval {
+			m.sink.Event(ipc.UI, "session.incoming", map[string]any{
+				"session_id":        e.id,
+				"from_device_id":    from,
+				"from_name":         p.FromName,
+				"from_platform":     p.FromPlatform,
+				"from_public_ip":    p.FromPublicIP,
+				"fingerprint":       p.CertFingerprint,
+				"requires_approval": true,
+				"has_pairing_code":  hasPairingCode,
+				"allow_control":     policy.AllowControl,
+			})
+		}
 		m.workers.Go(func() { m.awaitApproval(e) })
 	case "answer":
 		if e == nil || e.role != ipc.UI || e.state != Connecting {
-			return
+			return ""
 		}
 		select {
 		case e.answers <- p:
@@ -226,7 +299,7 @@ func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin str
 		}
 	case "candidate":
 		if e == nil || e.state != Connecting || p.Candidate == nil {
-			return
+			return ""
 		}
 		select {
 		case e.updates <- *p.Candidate:
@@ -237,6 +310,7 @@ func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin str
 			m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(p.Reason)))
 		}
 	}
+	return ""
 }
 
 // Offline can arrive at any time, including after direct QUIC has started.
@@ -261,6 +335,7 @@ func (m *Manager) Accept(id string, allow quicx.Permission) error {
 		return errors.New("no incoming session awaiting approval")
 	}
 	e.approval = true
+	e.approved = true
 	m.workers.Go(func() { m.answer(e, allow) })
 	return nil
 }
@@ -299,7 +374,11 @@ func (m *Manager) CloseSession(role, id string) error {
 	m.finishLocked(e, nil)
 	m.mu.Unlock()
 	if connecting {
-		_ = e.signaler.Send(m.ctx, e.peer, signal.Payload{Kind: "reject", SessionID: id, Reason: "session closed"})
+		reason := "session closed"
+		if role == ipc.UI {
+			reason = "controller cancelled"
+		}
+		_ = e.signaler.Send(m.ctx, e.peer, signal.Payload{Kind: "reject", SessionID: id, Reason: reason})
 	}
 	return nil
 }
@@ -348,7 +427,15 @@ func (m *Manager) offer(e *entry) {
 	}
 	noPasswordRequired := false
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
-		Kind: "offer", SessionID: e.id, CertFingerprint: device.CertFingerprint(m.id.Public), Candidates: local, PasswordRequired: &noPasswordRequired,
+		Kind:             "offer",
+		SessionID:        e.id,
+		CertFingerprint:  device.CertFingerprint(m.id.Public),
+		Candidates:       local,
+		PasswordRequired: &noPasswordRequired,
+		PairingCode:      e.pairingCode,
+		FromName:         e.fromName,
+		FromPlatform:     e.fromPlatform,
+		FromPublicIP:     pickPublicIP(local),
 	}); err != nil {
 		m.finish(e, fault(signal.ErrorCode(err), err))
 		return
@@ -459,6 +546,26 @@ func (m *Manager) authorizing(e *entry, addr net.Addr) bool {
 	defer m.mu.Unlock()
 	e.addr = addr.String()
 	return m.move(e, Authorizing, nil)
+}
+
+func pickPublicIP(candidates []signal.Candidate) string {
+	for _, c := range candidates {
+		if c.Type == "srflx" {
+			if host, _, err := net.SplitHostPort(c.Addr); err == nil && host != "" {
+				return host
+			}
+		}
+	}
+	for _, c := range candidates {
+		host, _, err := net.SplitHostPort(c.Addr)
+		if err != nil || host == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && !addr.IsLoopback() {
+			return host
+		}
+	}
+	return ""
 }
 
 func fault(code string, err error) *ipc.Fault { return &ipc.Fault{Code: code, Message: err.Error()} }

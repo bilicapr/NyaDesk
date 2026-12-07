@@ -143,7 +143,7 @@ func (s *Server) accept(ctx context.Context, l net.Listener, media bool) {
 		}
 		capacity := 32
 		if media {
-			capacity = 2
+			capacity = 32
 		}
 		p := &peer{conn: c, media: media, queue: make(chan frame, capacity), done: make(chan struct{})}
 		slog.Debug("ipc peer accepted", "media", media, "remote", c.RemoteAddr())
@@ -298,6 +298,11 @@ func (s *Server) remove(p *peer) {
 	}
 }
 
+// HasRole reports whether at least one control peer for role is connected.
+func (s *Server) HasRole(role string) bool {
+	return s.hasControl(role)
+}
+
 func (s *Server) hasControl(role string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -322,7 +327,10 @@ func (s *Server) Broadcast(role string, kind byte, data []byte) {
 	for p := range s.peers {
 		if p.role != "" && (role == "" || p.role == role) && p.media == (kind == Video) {
 			if !p.send(kind, data) {
-				s.Dropped.Add(1)
+				n := s.Dropped.Add(1)
+				if kind == Video && (n == 1 || n%10 == 0) {
+					slog.Warn("ipc video frame dropped (receiver queue full)", "role", p.role, "queue_cap", cap(p.queue), "total_dropped", n)
+				}
 			}
 		}
 	}

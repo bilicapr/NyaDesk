@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
@@ -26,21 +27,25 @@ type daemon struct {
 	dir, name    string
 	id           *device.Identity
 	log          *slog.Logger
-	sessions     *session.Manager
-	endpoint     atomic.Pointer[ipc.Server]
-	signalDone   chan struct{}
-	reload       chan struct{}
-	enableSignal bool
+	sessions     atomic.Pointer[session.Manager]
+	endpoint      atomic.Pointer[ipc.Server]
+	signalDone    chan struct{}
+	reload        chan struct{}
+	rotatePairing chan struct{}
+	enableSignal  bool
 
-	mu     sync.Mutex
-	cfg    config.Settings
-	client *signal.Client
-	pins   map[string]map[string]string // signaling origin -> device ID -> raw public key fingerprint
+	mu             sync.Mutex
+	cfg            config.Settings
+	client         *signal.Client
+	pins           map[string]map[string]string // signaling origin -> device ID -> raw public key fingerprint
+	pairingCode    string
+	pairingExpires int64
 }
 
 func newDaemon(ctx context.Context, dir, name string, cfg config.Settings, id *device.Identity, log *slog.Logger, enabled bool) (*daemon, error) {
 	a := &daemon{ctx: ctx, dir: dir, name: name, cfg: cfg, id: id, log: log, enableSignal: enabled,
-		signalDone: make(chan struct{}), reload: make(chan struct{}, 1), pins: make(map[string]map[string]string),
+		signalDone: make(chan struct{}), reload: make(chan struct{}, 1), rotatePairing: make(chan struct{}, 1),
+		pins: make(map[string]map[string]string),
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "peers.json"))
 	if err == nil {
@@ -59,6 +64,100 @@ func (a *daemon) Event(role, name string, data any) {
 	if s := a.endpoint.Load(); s != nil {
 		s.Event(role, name, data)
 	}
+	// Automatically rotate the pairing code once an incoming remote-control session ends.
+	if role == ipc.Host && name == "session.state" {
+		if b, err := json.Marshal(data); err == nil {
+			var st struct {
+				State string `json:"state"`
+			}
+			if json.Unmarshal(b, &st) == nil && (st.State == "closed" || st.State == "failed") {
+				a.triggerPairingRotate()
+			}
+		}
+	}
+}
+
+func (a *daemon) triggerPairingRotate() {
+	select {
+	case a.rotatePairing <- struct{}{}:
+	default:
+	}
+}
+
+// pairingLoop keeps an active pairing code ready whenever signaling is online,
+// rotates it immediately after a remote-control session ends, and renews it
+// just before the server's TTL expires so the user never needs to generate one manually.
+func (a *daemon) pairingLoop() {
+	if !a.enableSignal {
+		return
+	}
+	var renewTimer *time.Timer
+	var renewC <-chan time.Time
+	resetRenew := func(expiresAtMs int64) {
+		if renewTimer != nil {
+			renewTimer.Stop()
+			renewTimer = nil
+			renewC = nil
+		}
+		if expiresAtMs <= 0 {
+			return
+		}
+		wait := time.Until(time.UnixMilli(expiresAtMs)) - 30*time.Second
+		if wait < 30*time.Second {
+			wait = 30 * time.Second
+		}
+		renewTimer = time.NewTimer(wait)
+		renewC = renewTimer.C
+	}
+	defer func() {
+		if renewTimer != nil {
+			renewTimer.Stop()
+		}
+	}()
+
+	for {
+		forced := false
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-a.rotatePairing:
+			forced = true
+		case <-renewC:
+		}
+		a.mu.Lock()
+		client := a.client
+		curExp := a.pairingExpires
+		a.mu.Unlock()
+		if client == nil || !client.Connected() {
+			continue
+		}
+		if !forced && curExp > 0 && time.Until(time.UnixMilli(curExp)) > 45*time.Second {
+			resetRenew(curExp)
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
+		res, err := client.CreatePairing(reqCtx)
+		cancel()
+		if err != nil {
+			a.log.Warn("auto pairing refresh failed", "error", err)
+			// Retry shortly if signaling is still up.
+			if renewTimer != nil {
+				renewTimer.Stop()
+			}
+			renewTimer = time.NewTimer(5 * time.Second)
+			renewC = renewTimer.C
+			continue
+		}
+		a.mu.Lock()
+		a.pairingCode = res.Code
+		a.pairingExpires = res.ExpiresAt
+		a.mu.Unlock()
+		resetRenew(res.ExpiresAt)
+		a.Event(ipc.UI, "pairing.updated", map[string]any{
+			"code":       res.Code,
+			"expires_at": res.ExpiresAt,
+		})
+	}
 }
 
 func (a *daemon) Broadcast(role string, kind byte, data []byte) {
@@ -67,8 +166,16 @@ func (a *daemon) Broadcast(role string, kind byte, data []byte) {
 	}
 }
 
-func (a *daemon) Frame(role string, kind byte, data []byte) { a.sessions.Frame(role, kind, data) }
-func (a *daemon) Disconnected(role string)                  { a.sessions.Disconnected(role) }
+func (a *daemon) Frame(role string, kind byte, data []byte) {
+	if s := a.sessions.Load(); s != nil {
+		s.Frame(role, kind, data)
+	}
+}
+func (a *daemon) Disconnected(role string) {
+	if s := a.sessions.Load(); s != nil {
+		s.Disconnected(role)
+	}
+}
 
 func (a *daemon) signaling() {
 	defer close(a.signalDone)
@@ -86,11 +193,20 @@ func (a *daemon) signaling() {
 		go func() {
 			defer close(done)
 			client.Run(ctx, a.name, runtime.GOOS, func(msg signal.Message) { a.onSignal(client, server, msg) }, func(online bool, err error) {
+				errText := ""
 				if online {
 					a.log.Info("signaling ready", "device_id", a.id.ID)
+					a.triggerPairingRotate()
 				} else {
+					if err != nil {
+						errText = err.Error()
+					}
 					a.log.Warn("signaling disconnected", "error", err)
 				}
+				a.Event("", "device.status", map[string]any{
+					"online": online,
+					"error":  errText,
+				})
 			})
 		}()
 	wait:
@@ -112,18 +228,49 @@ func (a *daemon) signaling() {
 	}
 }
 
+func friendlyPlatform() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "Windows"
+	case "darwin":
+		return "macOS"
+	case "linux":
+		return "Linux"
+	default:
+		return runtime.GOOS
+	}
+}
+
 func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Message) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.cfg.ServerURL != server || a.client != client {
+		a.mu.Unlock()
 		return
 	}
+	knownPin := a.pins[server][msg.From]
+	cfg := a.cfg
+	pairCode := a.pairingCode
+	a.mu.Unlock()
 	switch msg.Type {
 	case "signal":
 		if msg.Payload != nil {
-			a.sessions.Signal(client, msg.From, *msg.Payload, a.pins[server][msg.From], a.cfg.STUN,
-				session.Policy{AutoAccept: a.cfg.AutoAccept, AllowControl: a.cfg.AllowControl,
-					FPS: a.cfg.FPS, BitrateKbps: a.cfg.BitrateKbps, Resolution: a.cfg.Resolution, Codec: a.cfg.Codec})
+			if sm := a.sessions.Load(); sm != nil {
+				uiOnline := false
+				if ep := a.endpoint.Load(); ep != nil {
+					uiOnline = ep.HasRole(ipc.UI)
+				}
+				sm.Signal(client, msg.From, *msg.Payload, knownPin, cfg.STUN,
+					session.Policy{
+						AutoAccept:        cfg.AutoAccept,
+						AllowControl:      cfg.AllowControl,
+						FPS:               cfg.FPS,
+						BitrateKbps:       cfg.BitrateKbps,
+						Resolution:        cfg.Resolution,
+						Codec:             cfg.Codec,
+						ActivePairingCode: pairCode,
+						UIOnline:          uiOnline,
+					})
+			}
 		}
 	case "peer_online":
 		if msg.Online == nil || !device.ValidID(msg.DeviceID) {
@@ -134,7 +281,9 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 			Online   bool   `json:"online"`
 		}{msg.DeviceID, *msg.Online})
 		if !*msg.Online {
-			a.sessions.Offline(msg.DeviceID)
+			if sm := a.sessions.Load(); sm != nil {
+				sm.Offline(msg.DeviceID)
+			}
 		}
 	case "error":
 		a.Event("", "error", &ipc.Fault{Code: msg.Code, Message: msg.Message})
@@ -227,7 +376,7 @@ var pairingCode = regexp.MustCompile(`^[0-9]{6}$`)
 
 func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *ipc.Fault) {
 	a.mu.Lock()
-	client, cfg := a.client, a.cfg
+	client, cfg, pairCode, pairExp := a.client, a.cfg, a.pairingCode, a.pairingExpires
 	a.mu.Unlock()
 	f := func(code string, err error) (any, *ipc.Fault) {
 		return nil, &ipc.Fault{Code: code, Message: err.Error()}
@@ -247,6 +396,8 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["resolution"] = cfg.Resolution
 			result["codec"] = cfg.Codec
 			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
+			result["pairing_code"] = pairCode
+			result["pairing_expires_at"] = pairExp
 		}
 		return result, nil
 	case "settings.update":
@@ -262,6 +413,10 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 		if err != nil {
 			return f(signal.ErrorCode(err), err)
 		}
+		a.mu.Lock()
+		a.pairingCode = result.Code
+		a.pairingExpires = result.ExpiresAt
+		a.mu.Unlock()
 		return result, nil
 	case "pairing.join":
 		if client == nil || !client.Connected() {
@@ -289,24 +444,34 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			return fail("DEVICE_OFFLINE", "signaling is disconnected")
 		}
 		var p struct {
-			ID       string `json:"device_id"`
-			Password string `json:"password"`
-			Mode     string `json:"mode"`
+			ID          string `json:"device_id"`
+			Password    string `json:"password"`
+			Mode        string `json:"mode"`
+			PairingCode string `json:"pairing_code"`
 		}
-		if json.Unmarshal(req.Params, &p) != nil || (p.Mode != "view" && p.Mode != "control") || !device.ValidID(p.ID) || p.ID == a.id.ID || len(p.Password) > 1024 {
+		if json.Unmarshal(req.Params, &p) != nil || (p.Mode != "view" && p.Mode != "control") || !device.ValidID(p.ID) || p.ID == a.id.ID || len(p.Password) > 1024 || len(p.PairingCode) > 64 {
 			return fail("SIGNAL_REJECTED", "invalid peer, password length or mode")
 		}
+		p.PairingCode = strings.TrimSpace(p.PairingCode)
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.client != client {
 			return fail("SIGNAL_REJECTED", "signaling server is changing")
 		}
-		id, err := a.sessions.Start(client, p.ID, a.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, cfg.STUN)
+		sm := a.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
+		id, err := sm.Start(client, p.ID, a.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, a.name, friendlyPlatform(), cfg.STUN)
 		if err != nil {
 			return f("SIGNAL_REJECTED", err)
 		}
 		return map[string]string{"session_id": id}, nil
 	case "session.accept", "session.reject", "session.close":
+		sm := a.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
 		var p struct {
 			ID     string           `json:"session_id"`
 			Allow  quicx.Permission `json:"allow"`
@@ -318,22 +483,43 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 		var err error
 		switch req.Method {
 		case "session.accept":
-			if role != ipc.Host {
-				return fail("PERMISSION_DENIED", "session.accept requires host role")
+			if role != ipc.Host && role != ipc.UI {
+				return fail("PERMISSION_DENIED", "session.accept requires host or ui role")
 			}
-			err = a.sessions.Accept(p.ID, p.Allow)
+			err = sm.Accept(p.ID, p.Allow)
+			if err == nil && role == ipc.UI {
+				a.Event(ipc.Host, "session.approved", map[string]any{
+					"session_id": p.ID,
+					"allow":      p.Allow,
+				})
+			}
 		case "session.reject":
-			if role != ipc.Host {
-				return fail("PERMISSION_DENIED", "session.reject requires host role")
+			if role != ipc.Host && role != ipc.UI {
+				return fail("PERMISSION_DENIED", "session.reject requires host or ui role")
 			}
 			if p.Reason == "" {
 				p.Reason = "local host rejected the session"
 			}
-			err = a.sessions.Reject(p.ID, p.Reason)
+			err = sm.Reject(p.ID, p.Reason)
 		default:
-			err = a.sessions.CloseSession(role, p.ID)
+			err = sm.CloseSession(role, p.ID)
 		}
 		if err != nil {
+			return f("SIGNAL_REJECTED", err)
+		}
+		return success, nil
+	case "session.control":
+		sm := a.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
+		var p struct {
+			ID string `json:"session_id"`
+		}
+		if json.Unmarshal(req.Params, &p) != nil || p.ID == "" {
+			return fail("SIGNAL_REJECTED", "missing session_id for session.control")
+		}
+		if err := sm.SendControl(role, p.ID, req.Params); err != nil {
 			return f("SIGNAL_REJECTED", err)
 		}
 		return success, nil

@@ -128,7 +128,7 @@ func selftest() error {
 	var connect struct {
 		ID string `json:"session_id"`
 	}
-	if err := ui.rpc("session.connect", map[string]string{"device_id": hostID, "mode": "control", "password": "local-selftest"}, &connect); err != nil {
+	if err := ui.rpc("session.connect", map[string]string{"device_id": hostID, "mode": "control", "password": "local-selftest", "pairing_code": pair.Code}, &connect); err != nil {
 		return err
 	}
 	id := connect.ID
