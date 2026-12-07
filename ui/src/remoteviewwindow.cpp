@@ -15,6 +15,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QSettings>
 #include <QStandardPaths>
 #include <QVBoxLayout>
 
@@ -341,7 +342,9 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                 showToast(QStringLiteral("已发送组合键：%1").arg(label));
             });
     connect(m_menu, &ControlCenterMenu::screenshotRequested, this, [this] {
-        QString dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+        QString dir = QSettings().value(QStringLiteral("settings/save_dir")).toString().trimmed();
+        if (dir.isEmpty())
+            dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
         if (dir.isEmpty())
             dir = QDir::homePath();
         QDir().mkpath(dir);

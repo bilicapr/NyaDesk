@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/">
         <file alias="nyadesk.png">assets/nyadesk.png</file>
+        <file alias="chevron-down.svg">assets/chevron-down.svg</file>
     </qresource>
 </RCC>

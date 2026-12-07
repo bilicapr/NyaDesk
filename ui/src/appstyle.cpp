@@ -342,14 +342,25 @@ QMenu::separator {
 }
 QComboBox {
     background: #ffffff;
-    border: 1px solid #dcdfe6;
-    border-radius: 6px;
-    padding: 5px 8px;
-    min-height: 20px;
+    border: 1px solid #d5d8de;
+    border-radius: 5px;
+    padding: 4px 24px 4px 10px;
+    min-height: 22px;
     color: #1f2329;
 }
-QComboBox:hover { border-color: #2b6cf7; }
-QComboBox::drop-down { border: none; width: 20px; }
+QComboBox:hover { border-color: #3370ff; }
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    border: none;
+    width: 22px;
+}
+QComboBox::down-arrow {
+    image: url(:/chevron-down.svg);
+    width: 12px;
+    height: 12px;
+    margin-right: 4px;
+}
 QComboBox QAbstractItemView {
     background: #ffffff;
     border: 1px solid #e4e7ed;
@@ -410,6 +421,72 @@ QLabel#favName {
 }
 QDialog#favDialog {
     background: #ffffff;
+}
+QScrollArea#settingsScroll {
+    background: transparent;
+    border: none;
+}
+QScrollArea#settingsScroll > QWidget > QWidget {
+    background: transparent;
+}
+QPushButton#settingsTab {
+    background: transparent;
+    border: none;
+    border-radius: 0;
+    padding: 4px 0 6px 0;
+    font-size: 14px;
+    font-weight: 400;
+    color: #6b7280;
+}
+QPushButton#settingsTab:hover {
+    color: #111418;
+}
+QPushButton#settingsTab:checked {
+    color: #111418;
+    font-weight: 600;
+}
+QFrame#settingsTabBar {
+    background: transparent;
+}
+QFrame#settingsCard {
+    background: #ffffff;
+    border: 1px solid #e6e8ec;
+    border-radius: 6px;
+}
+QLabel#settingsRowTitle {
+    font-size: 14px;
+    font-weight: 400;
+    color: #111418;
+    background: transparent;
+}
+QLabel#settingsRowSub {
+    font-size: 12px;
+    color: #8c939e;
+    background: transparent;
+}
+QLabel#settingsState {
+    font-size: 13px;
+    color: #1f2329;
+    background: transparent;
+}
+QScrollBar:vertical {
+    background: transparent;
+    width: 6px;
+    margin: 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: #d5d9df;
+    border-radius: 3px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #9aa0a8;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+    height: 0;
+    border: none;
 }
 )");
 }

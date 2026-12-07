@@ -6,7 +6,12 @@
 #include <QClipboard>
 #include <QColor>
 #include <QComboBox>
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QDialog>
+#include <QDir>
+#include <QFileDialog>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
@@ -26,9 +31,16 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
+#include <QStackedWidget>
+#include <QStandardPaths>
 #include <QStyle>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 #include "icons.h"
 #include "switchbutton.h"
@@ -669,6 +681,14 @@ void AssistPage::refreshRecents() {
     rebuildRecents();
 }
 
+void AssistPage::fillPeerInput(const QString &deviceId) {
+    if (!m_input)
+        return;
+    m_input->setText(deviceId);
+    if (!m_busy && m_connectButton)
+        m_connectButton->setEnabled(!deviceId.trimmed().isEmpty());
+}
+
 void AssistPage::setConnectingStatus(const QString &status, bool isError) {
     if (!m_connectStatus)
         return;
@@ -1082,97 +1102,670 @@ void FavoritesPage::rebuildList() {
     m_listLayout->addStretch();
 }
 
+namespace {
+
+#ifdef Q_OS_WIN
+constexpr auto kWinRunRegPath =
+    "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr auto kWinRunValueName = "NyaDesk";
+
+bool isWindowsAutoStartEnabled() {
+    QSettings reg(QString::fromLatin1(kWinRunRegPath), QSettings::NativeFormat);
+    return !reg.value(QString::fromLatin1(kWinRunValueName)).toString().trimmed().isEmpty();
+}
+
+void setWindowsAutoStartEnabled(bool enabled) {
+    QSettings reg(QString::fromLatin1(kWinRunRegPath), QSettings::NativeFormat);
+    if (enabled) {
+        const QString exe = QDir::toNativeSeparators(QCoreApplication::applicationFilePath());
+        reg.setValue(QString::fromLatin1(kWinRunValueName),
+                     QStringLiteral("\"%1\"").arg(exe));
+    } else {
+        reg.remove(QString::fromLatin1(kWinRunValueName));
+    }
+    reg.sync();
+}
+#else
+bool isWindowsAutoStartEnabled() { return false; }
+void setWindowsAutoStartEnabled(bool) {}
+#endif
+
+QFrame *makeSettingsCard(QWidget *parent) {
+    auto *card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("settingsCard"));
+    return card;
+}
+
+QWidget *makeSettingsRow(QWidget *parent, const QString &iconName, const QString &title,
+                         const QString &subtitle, QWidget *rightWidget, bool indentWithoutIcon = false) {
+    auto *row = new QWidget(parent);
+    auto *layout = new QHBoxLayout(row);
+    layout->setContentsMargins(20, 15, 20, 15);
+    layout->setSpacing(14);
+    row->setMinimumHeight(subtitle.isEmpty() ? 60 : 68);
+
+    if (!iconName.isEmpty()) {
+        auto *iconLbl = new QLabel(row);
+        iconLbl->setFixedSize(22, 22);
+        iconLbl->setAlignment(Qt::AlignCenter);
+        iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
+        iconLbl->setPixmap(Icons::pixmap(iconName, QColor(0x1f, 0x23, 0x29), 20));
+        layout->addWidget(iconLbl, 0, Qt::AlignVCenter);
+    } else if (indentWithoutIcon) {
+        layout->addSpacing(36);
+    }
+
+    auto *textCol = new QVBoxLayout();
+    textCol->setContentsMargins(0, 0, 0, 0);
+    textCol->setSpacing(3);
+    auto *titleLbl = new QLabel(title, row);
+    titleLbl->setObjectName(QStringLiteral("settingsRowTitle"));
+    textCol->addWidget(titleLbl);
+    if (!subtitle.isEmpty()) {
+        auto *subLbl = new QLabel(subtitle, row);
+        subLbl->setObjectName(QStringLiteral("settingsRowSub"));
+        subLbl->setWordWrap(true);
+        textCol->addWidget(subLbl);
+    }
+    layout->addLayout(textCol, 1);
+
+    if (rightWidget)
+        layout->addWidget(rightWidget, 0, Qt::AlignVCenter);
+
+    return row;
+}
+
+QWidget *makeSwitchControl(QWidget *parent, SwitchButton **outSwitch, bool initialState) {
+    auto *box = new QWidget(parent);
+    box->setStyleSheet(QStringLiteral("background:transparent;"));
+    auto *layout = new QHBoxLayout(box);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(10);
+
+    auto *stateLbl = new QLabel(initialState ? QStringLiteral("开") : QStringLiteral("关"), box);
+    stateLbl->setObjectName(QStringLiteral("settingsState"));
+    auto *sw = new SwitchButton(box);
+    sw->setChecked(initialState);
+    sw->setProperty("_stateLabel", QVariant::fromValue<QObject *>(stateLbl));
+    QObject::connect(sw, &QAbstractButton::toggled, stateLbl, [stateLbl](bool checked) {
+        stateLbl->setText(checked ? QStringLiteral("开") : QStringLiteral("关"));
+    });
+    layout->addWidget(stateLbl);
+    layout->addWidget(sw);
+
+    if (outSwitch)
+        *outSwitch = sw;
+    return box;
+}
+
+void setSwitchCheckedSilent(SwitchButton *sw, bool checked) {
+    if (!sw)
+        return;
+    {
+        const QSignalBlocker block(sw);
+        sw->setChecked(checked);
+    }
+    if (auto *lbl = qobject_cast<QLabel *>(sw->property("_stateLabel").value<QObject *>()))
+        lbl->setText(checked ? QStringLiteral("开") : QStringLiteral("关"));
+}
+
+QScrollArea *makeTabScroll(QWidget *parent, QVBoxLayout **outLayout) {
+    auto *scroll = new QScrollArea(parent);
+    scroll->setObjectName(QStringLiteral("settingsScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    auto *host = new QWidget(scroll);
+    auto *layout = new QVBoxLayout(host);
+    layout->setContentsMargins(0, 8, 4, 16);
+    layout->setSpacing(10);
+    scroll->setWidget(host);
+    if (outLayout)
+        *outLayout = layout;
+    return scroll;
+}
+
+} // namespace
+
+void SettingsPage::applySystemSleepPolicy(bool preventSleep) {
+#ifdef Q_OS_WIN
+    if (preventSleep)
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+    else
+        SetThreadExecutionState(ES_CONTINUOUS);
+#else
+    Q_UNUSED(preventSleep);
+#endif
+}
+
+QString SettingsPage::defaultSaveDir() {
+    QString dir = QSettings().value(QStringLiteral("settings/save_dir")).toString().trimmed();
+    if (dir.isEmpty())
+        dir = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
+    if (dir.isEmpty())
+        dir = QDir::homePath();
+    return QDir::toNativeSeparators(dir);
+}
+
 SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
+    QSettings store;
+    const bool preventSleep = store.value(QStringLiteral("settings/prevent_sleep"), true).toBool();
+    applySystemSleepPolicy(preventSleep);
+
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(28, 24, 28, 24);
-    root->setSpacing(18);
+    root->setContentsMargins(32, 22, 32, 16);
+    root->setSpacing(0);
+
     root->addWidget(makePageTitle(QStringLiteral("设置"), this));
-    m_service = makeHint(QStringLiteral("本机服务：未知"), this);
-    root->addWidget(m_service);
+    root->addSpacing(14);
 
-    auto *connCard = makeCard(this);
-    auto *connLayout = new QVBoxLayout(connCard);
-    connLayout->setContentsMargins(24, 20, 24, 20);
-    connLayout->setSpacing(8);
-    connLayout->addWidget(makeCardTitle(QStringLiteral("连接设置"), connCard));
-    connLayout->addWidget(makeHint(QStringLiteral("信令服务器"), connCard));
-    m_server = new QLineEdit(connCard);
-    m_server->setPlaceholderText(QStringLiteral("https://signaling.example.com"));
-    connLayout->addWidget(m_server);
-    m_allowInsecureHttp = new QCheckBox(
-        QStringLiteral("允许不安全 HTTP（仅测试：明文传输设备令牌）"), connCard);
-    connLayout->addWidget(m_allowInsecureHttp);
-    connLayout->addWidget(makeHint(QStringLiteral("STUN 服务器（每行一个）"), connCard));
-    m_stun = new QPlainTextEdit(connCard);
-    m_stun->setFixedHeight(86);
-    m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
-    connLayout->addWidget(m_stun);
+    // --- 顶部下划线标签栏（常规 · 安全 · 画质 · 网络） ---
+    auto *tabBar = new QFrame(this);
+    tabBar->setObjectName(QStringLiteral("settingsTabBar"));
+    auto *tabRow = new QHBoxLayout(tabBar);
+    tabRow->setContentsMargins(0, 0, 0, 0);
+    tabRow->setSpacing(28);
 
-    connLayout->addWidget(makeSeparator(connCard));
-    auto *qualityRow = new QHBoxLayout();
-    qualityRow->setSpacing(10);
-    qualityRow->addWidget(new QLabel(QStringLiteral("分辨率"), connCard));
-    m_resolution = new QComboBox(connCard);
-    m_resolution->addItem(QStringLiteral("智能 1080P (自动)"), QStringLiteral("auto"));
-    m_resolution->addItem(QStringLiteral("原生 (2K/4K)"), QStringLiteral("native"));
-    m_resolution->addItem(QStringLiteral("1080p"), QStringLiteral("1080p"));
-    m_resolution->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
-    m_resolution->addItem(QStringLiteral("540p"), QStringLiteral("540p"));
-    qualityRow->addWidget(m_resolution);
-    qualityRow->addSpacing(14);
-    qualityRow->addWidget(new QLabel(QStringLiteral("编码"), connCard));
-    m_codec = new QComboBox(connCard);
-    m_codec->addItem(QStringLiteral("H.264"), QStringLiteral("h264"));
-    m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
-    qualityRow->addWidget(m_codec);
-    qualityRow->addSpacing(14);
-    qualityRow->addWidget(new QLabel(QStringLiteral("帧率"), connCard));
-    m_fps = new QComboBox(connCard);
-    for (const int fps : {30, 60, 90, 144, 165, 240})
-        m_fps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
-    qualityRow->addWidget(m_fps);
-    qualityRow->addSpacing(14);
-    qualityRow->addWidget(new QLabel(QStringLiteral("码率"), connCard));
-    m_bitrate = new QComboBox(connCard);
-    for (const int mbps : {4, 8, 14, 20, 30})
-        m_bitrate->addItem(QStringLiteral("%1 Mbps").arg(mbps), mbps * 1000);
-    qualityRow->addWidget(m_bitrate);
-    qualityRow->addStretch();
-    connLayout->addLayout(qualityRow);
-    connLayout->addWidget(makeHint(
-        QStringLiteral("画质在对方接受连接时生效（本机作为被控端）。实测：NVIDIA 硬编 720p 约 349 fps、"
-                       "1080p 约 183 fps；要 240 fps 建议 720p/540p 且接收端使用硬解。"),
-        connCard));
+    const QStringList tabNames = {
+        QStringLiteral("常规"),
+        QStringLiteral("安全"),
+        QStringLiteral("画质"),
+        QStringLiteral("网络"),
+    };
+    for (int i = 0; i < tabNames.size(); ++i) {
+        auto *col = new QVBoxLayout();
+        col->setContentsMargins(0, 0, 0, 0);
+        col->setSpacing(4);
+        auto *btn = new QPushButton(tabNames.at(i), tabBar);
+        btn->setObjectName(QStringLiteral("settingsTab"));
+        btn->setCheckable(true);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        connect(btn, &QPushButton::clicked, this, [this, i] { selectTab(i); });
+        col->addWidget(btn, 0, Qt::AlignHCenter);
 
-    auto *saveRow = new QHBoxLayout();
-    m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
-    saveRow->addWidget(m_status, 1);
-    auto *saveButton = new QPushButton(QStringLiteral("保存"), connCard);
-    saveButton->setObjectName(QStringLiteral("primary"));
-    saveButton->setCursor(Qt::PointingHandCursor);
-    saveRow->addWidget(saveButton);
-    connLayout->addSpacing(4);
-    connLayout->addLayout(saveRow);
-    root->addWidget(connCard);
+        auto *bar = new QFrame(tabBar);
+        bar->setFixedSize(18, 3);
+        bar->setStyleSheet(QStringLiteral("background:#3370ff;border-radius:1.5px;"));
+        col->addWidget(bar, 0, Qt::AlignHCenter);
 
-    auto *logCard = makeCard(this);
-    auto *logLayout = new QVBoxLayout(logCard);
-    logLayout->setContentsMargins(24, 20, 24, 20);
-    logLayout->setSpacing(8);
-    logLayout->addWidget(makeCardTitle(QStringLiteral("诊断日志"), logCard));
-    m_log = new QPlainTextEdit(logCard);
-    m_log->setReadOnly(true);
-    m_log->setPlaceholderText(QStringLiteral("事件日志"));
-    logLayout->addWidget(m_log, 1);
-    root->addWidget(logCard, 1);
+        m_tabButtons.append(btn);
+        m_tabIndicators.append(bar);
+        tabRow->addLayout(col);
+    }
+    tabRow->addStretch();
+    root->addWidget(tabBar);
+    root->addSpacing(8);
 
-    connect(saveButton, &QPushButton::clicked, this, &SettingsPage::save);
+    m_tabs = new QStackedWidget(this);
+    root->addWidget(m_tabs, 1);
+
+    // =========================================================================
+    // Tab 0: 常规
+    // =========================================================================
+    QVBoxLayout *genLayout = nullptr;
+    m_tabs->addWidget(makeTabScroll(m_tabs, &genLayout));
+
+    // 1. 开机自动启动
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        auto *swCtrl = makeSwitchControl(card, &m_autoStart, isWindowsAutoStartEnabled());
+        connect(m_autoStart, &QAbstractButton::toggled, this, [](bool checked) {
+            setWindowsAutoStartEnabled(checked);
+        });
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("monitor-check"),
+                                      QStringLiteral("开机自动启动"), {}, swCtrl));
+        genLayout->addWidget(card);
+    }
+
+    // 2. 防止电脑休眠
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        auto *swCtrl = makeSwitchControl(card, &m_preventSleep, preventSleep);
+        connect(m_preventSleep, &QAbstractButton::toggled, this, [](bool checked) {
+            QSettings s;
+            s.setValue(QStringLiteral("settings/prevent_sleep"), checked);
+            applySystemSleepPolicy(checked);
+        });
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("monitor-sun"), QStringLiteral("防止电脑休眠"),
+            QStringLiteral("休眠将导致电脑无法远程控制（强烈推荐开启）"), swCtrl));
+        genLayout->addWidget(card);
+    }
+
+    // 3. 远程协助剪贴板识别
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        const bool clipDetect =
+            store.value(QStringLiteral("settings/clipboard_detect"), true).toBool();
+        auto *swCtrl = makeSwitchControl(card, &m_clipboardDetect, clipDetect);
+        connect(m_clipboardDetect, &QAbstractButton::toggled, this, [](bool checked) {
+            QSettings s;
+            s.setValue(QStringLiteral("settings/clipboard_detect"), checked);
+        });
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("clipboard"), QStringLiteral("远程协助剪贴板识别"),
+            QStringLiteral("开启后，可检测剪贴板中邀请协助的信息，快速发起远控"), swCtrl));
+        genLayout->addWidget(card);
+    }
+
+    // 4. 截图与文件存储路径
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *row = new QHBoxLayout(card);
+        row->setContentsMargins(20, 15, 20, 15);
+        row->setSpacing(14);
+        card->setMinimumHeight(68);
+
+        auto *iconLbl = new QLabel(card);
+        iconLbl->setFixedSize(22, 22);
+        iconLbl->setAlignment(Qt::AlignCenter);
+        iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
+        iconLbl->setPixmap(Icons::pixmap(QStringLiteral("folder-down"), QColor(0x1f, 0x23, 0x29), 20));
+        row->addWidget(iconLbl, 0, Qt::AlignVCenter);
+
+        auto *textCol = new QVBoxLayout();
+        textCol->setContentsMargins(0, 0, 0, 0);
+        textCol->setSpacing(3);
+        auto *titleLbl = new QLabel(QStringLiteral("截图与文件存储路径"), card);
+        titleLbl->setObjectName(QStringLiteral("settingsRowTitle"));
+        textCol->addWidget(titleLbl);
+        m_saveDirLabel = new QLabel(defaultSaveDir(), card);
+        m_saveDirLabel->setObjectName(QStringLiteral("settingsRowSub"));
+        m_saveDirLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        textCol->addWidget(m_saveDirLabel);
+        row->addLayout(textCol, 1);
+
+        auto *editDirBtn = new QPushButton(card);
+        editDirBtn->setObjectName(QStringLiteral("iconFlat"));
+        editDirBtn->setIcon(Icons::icon(QStringLiteral("edit"), QColor(0x3c, 0x40, 0x48), 16));
+        editDirBtn->setIconSize(QSize(16, 16));
+        editDirBtn->setFixedSize(30, 30);
+        editDirBtn->setCursor(Qt::PointingHandCursor);
+        editDirBtn->setToolTip(QStringLiteral("更改存储路径"));
+        connect(editDirBtn, &QPushButton::clicked, this, [this] {
+            const QString picked = QFileDialog::getExistingDirectory(
+                this, QStringLiteral("选择存储路径"), defaultSaveDir());
+            if (picked.isEmpty())
+                return;
+            const QString native = QDir::toNativeSeparators(picked);
+            QSettings s;
+            s.setValue(QStringLiteral("settings/save_dir"), native);
+            m_saveDirLabel->setText(native);
+        });
+        row->addWidget(editDirBtn, 0, Qt::AlignVCenter);
+
+        auto *openDirBtn = new QPushButton(card);
+        openDirBtn->setObjectName(QStringLiteral("iconFlat"));
+        openDirBtn->setIcon(Icons::icon(QStringLiteral("folder"), QColor(0x3c, 0x40, 0x48), 16));
+        openDirBtn->setIconSize(QSize(16, 16));
+        openDirBtn->setFixedSize(30, 30);
+        openDirBtn->setCursor(Qt::PointingHandCursor);
+        openDirBtn->setToolTip(QStringLiteral("打开文件夹"));
+        connect(openDirBtn, &QPushButton::clicked, this, [] {
+            const QString dir = defaultSaveDir();
+            QDir().mkpath(dir);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+        });
+        row->addWidget(openDirBtn, 0, Qt::AlignVCenter);
+
+        genLayout->addWidget(card);
+    }
+
+    // 5. 关闭窗口时
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        m_closeAction = new QComboBox(card);
+        m_closeAction->addItem(QStringLiteral("隐藏至系统托盘"), QStringLiteral("tray"));
+        m_closeAction->addItem(QStringLiteral("直接退出程序"), QStringLiteral("quit"));
+        m_closeAction->setFixedWidth(136);
+        const bool minToTray =
+            store.value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
+        m_closeAction->setCurrentIndex(minToTray ? 0 : 1);
+        connect(m_closeAction, &QComboBox::currentIndexChanged, this, [this](int) {
+            QSettings s;
+            s.setValue(QStringLiteral("settings/minimize_to_tray"),
+                       m_closeAction->currentData().toString() == QStringLiteral("tray"));
+        });
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("layout"),
+                                      QStringLiteral("关闭窗口时"), {}, m_closeAction));
+        genLayout->addWidget(card);
+    }
+
+    genLayout->addStretch();
+
+    // =========================================================================
+    // Tab 1: 安全
+    // =========================================================================
+    QVBoxLayout *secLayout = nullptr;
+    m_tabs->addWidget(makeTabScroll(m_tabs, &secLayout));
+
+    // 1. 允许他人远程协助
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        auto *swCtrl = makeSwitchControl(card, &m_allowRemote, false);
+        connect(m_allowRemote, &QAbstractButton::toggled, this, [this](bool checked) {
+            emit policyChanged(checked);
+        });
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("shield"),
+                                      QStringLiteral("允许他人远程协助"), {}, swCtrl));
+        secLayout->addWidget(card);
+    }
+
+    // 2. 分组卡片：远程协助连接本设备的方式 · 验证码连接 · 自定义验证码
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+
+        auto *connWay = new QComboBox(card);
+        connWay->addItem(QStringLiteral("验证码连接"));
+        connWay->setFixedWidth(132);
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("lock"), QStringLiteral("远程协助连接本设备的方式"),
+            QStringLiteral("通过本机【设备 ID】和【设备验证码】即可发起远程协助"), connWay));
+
+        cl->addWidget(makeSeparator(card));
+
+        m_pairModeCombo = new QComboBox(card);
+        m_pairModeCombo->addItem(QStringLiteral("仅使用临时验证码"), QStringLiteral("temporary"));
+        m_pairModeCombo->addItem(QStringLiteral("仅使用自定义验证码"), QStringLiteral("custom"));
+        m_pairModeCombo->addItem(QStringLiteral("同时使用两种验证码"), QStringLiteral("both"));
+        m_pairModeCombo->setFixedWidth(164);
+        connect(m_pairModeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
+            m_mode = m_pairModeCombo->currentData().toString();
+            emit pairingPolicyChanged(m_refresh, m_mode, m_customCodeValue);
+        });
+        cl->addWidget(makeSettingsRow(card, {}, QStringLiteral("验证码连接"), {},
+                                      m_pairModeCombo, true));
+
+        cl->addWidget(makeSeparator(card));
+
+        auto *customRow = new QWidget(card);
+        auto *customLayout = new QHBoxLayout(customRow);
+        customLayout->setContentsMargins(20, 15, 20, 15);
+        customLayout->setSpacing(14);
+        customRow->setMinimumHeight(60);
+        customLayout->addSpacing(36);
+        auto *customTextCol = new QVBoxLayout();
+        customTextCol->setContentsMargins(0, 0, 0, 0);
+        customTextCol->setSpacing(2);
+        auto *customTitle = new QLabel(QStringLiteral("自定义验证码"), customRow);
+        customTitle->setObjectName(QStringLiteral("settingsRowTitle"));
+        customTextCol->addWidget(customTitle);
+        m_customCodeState = new QLabel(QStringLiteral("未设置"), customRow);
+        m_customCodeState->setObjectName(QStringLiteral("settingsRowSub"));
+        customTextCol->addWidget(m_customCodeState);
+        customLayout->addLayout(customTextCol, 1);
+        auto *editCodeBtn = new QPushButton(QStringLiteral("修改"), customRow);
+        editCodeBtn->setObjectName(QStringLiteral("outlineBtn"));
+        editCodeBtn->setFixedSize(76, 30);
+        editCodeBtn->setCursor(Qt::PointingHandCursor);
+        connect(editCodeBtn, &QPushButton::clicked, this, &SettingsPage::openCustomCodeDialog);
+        customLayout->addWidget(editCodeBtn, 0, Qt::AlignVCenter);
+        cl->addWidget(customRow);
+
+        secLayout->addWidget(card);
+    }
+
+    // 3. 允许不安全 HTTP 信令
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+        auto *swCtrl = makeSwitchControl(card, &m_allowInsecureHttp, false);
+        connect(m_allowInsecureHttp, &QAbstractButton::toggled, this, [this](bool) { save(); });
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("shield-alert"), QStringLiteral("允许不安全 HTTP 信令"),
+            QStringLiteral("仅测试环境使用：明文传输设备令牌（http 默认仅允许回环地址）"), swCtrl));
+        secLayout->addWidget(card);
+    }
+
+    // 4. 分组卡片：客户端锁定
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+
+        const bool lockOn = store.value(QStringLiteral("security/client_lock"), false).toBool();
+        auto *swCtrl = makeSwitchControl(card, &m_clientLock, lockOn);
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("lock"), QStringLiteral("客户端锁定"),
+            QStringLiteral("防止客户端设置被修改，保障数据与使用安全"), swCtrl));
+
+        m_lockDetails = new QWidget(card);
+        auto *dl = new QVBoxLayout(m_lockDetails);
+        dl->setContentsMargins(0, 0, 0, 0);
+        dl->setSpacing(0);
+
+        dl->addWidget(makeSeparator(m_lockDetails));
+        const bool hasPwd = !store.value(QStringLiteral("security/lock_hash")).toString().isEmpty();
+        m_lockPwdBtn = new QPushButton(
+            hasPwd ? QStringLiteral("修改") : QStringLiteral("设置"), m_lockDetails);
+        m_lockPwdBtn->setObjectName(QStringLiteral("outlineBtn"));
+        m_lockPwdBtn->setFixedSize(76, 30);
+        m_lockPwdBtn->setCursor(Qt::PointingHandCursor);
+        connect(m_lockPwdBtn, &QPushButton::clicked, this, &SettingsPage::openLockPasswordDialog);
+        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QStringLiteral("安全密码"), {},
+                                      m_lockPwdBtn, true));
+
+        dl->addWidget(makeSeparator(m_lockDetails));
+        auto *assistSw = makeSwitchControl(
+            m_lockDetails, &m_lockOnAssist,
+            store.value(QStringLiteral("security/lock_on_assist"), false).toBool());
+        connect(m_lockOnAssist, &QAbstractButton::toggled, this, [](bool checked) {
+            QSettings().setValue(QStringLiteral("security/lock_on_assist"), checked);
+        });
+        dl->addWidget(makeSettingsRow(
+            m_lockDetails, {}, QStringLiteral("远程协助本设备期间，自动锁定客户端"),
+            QStringLiteral("远程协助结束后，客户端将自动解锁"), assistSw, true));
+
+        dl->addWidget(makeSeparator(m_lockDetails));
+        auto *minSw = makeSwitchControl(
+            m_lockDetails, &m_lockOnMinimize,
+            store.value(QStringLiteral("security/lock_on_minimize"), false).toBool());
+        connect(m_lockOnMinimize, &QAbstractButton::toggled, this, [](bool checked) {
+            QSettings().setValue(QStringLiteral("security/lock_on_minimize"), checked);
+        });
+        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QStringLiteral("最小化时自动锁定客户端"),
+                                      {}, minSw, true));
+
+        m_lockDetails->setVisible(lockOn);
+        cl->addWidget(m_lockDetails);
+
+        connect(m_clientLock, &QAbstractButton::toggled, this, [this](bool checked) {
+            QSettings().setValue(QStringLiteral("security/client_lock"), checked);
+            m_lockDetails->setVisible(checked);
+        });
+
+        secLayout->addWidget(card);
+    }
+
+    secLayout->addStretch();
+
+    // =========================================================================
+    // Tab 2: 画质
+    // =========================================================================
+    QVBoxLayout *qualLayout = nullptr;
+    m_tabs->addWidget(makeTabScroll(m_tabs, &qualLayout));
+
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *cl = new QVBoxLayout(card);
+        cl->setContentsMargins(0, 0, 0, 0);
+        cl->setSpacing(0);
+
+        m_resolution = new QComboBox(card);
+        m_resolution->addItem(QStringLiteral("智能 1080P (自动)"), QStringLiteral("auto"));
+        m_resolution->addItem(QStringLiteral("原生 (2K/4K)"), QStringLiteral("native"));
+        m_resolution->addItem(QStringLiteral("1080p"), QStringLiteral("1080p"));
+        m_resolution->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
+        m_resolution->addItem(QStringLiteral("540p"), QStringLiteral("540p"));
+        m_resolution->setFixedWidth(164);
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("monitor"),
+                                      QStringLiteral("分辨率"),
+                                      QStringLiteral("画质在对方接受连接时生效（本机作为被控端）"),
+                                      m_resolution));
+
+        cl->addWidget(makeSeparator(card));
+        m_codec = new QComboBox(card);
+        m_codec->addItem(QStringLiteral("H.264"), QStringLiteral("h264"));
+        m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
+        m_codec->setFixedWidth(164);
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("sliders"),
+                                      QStringLiteral("视频编码"),
+                                      QStringLiteral("优先使用硬件编码器，兼容性最佳推荐 H.264"),
+                                      m_codec));
+
+        cl->addWidget(makeSeparator(card));
+        m_fps = new QComboBox(card);
+        for (const int fps : {30, 60, 90, 144, 165, 240})
+            m_fps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
+        m_fps->setFixedWidth(164);
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("zap"),
+                                      QStringLiteral("目标帧率"),
+                                      QStringLiteral("240 fps 建议配合 720p/540p 与硬件解码使用"),
+                                      m_fps));
+
+        cl->addWidget(makeSeparator(card));
+        m_bitrate = new QComboBox(card);
+        for (const int mbps : {4, 8, 14, 20, 30})
+            m_bitrate->addItem(QStringLiteral("%1 Mbps").arg(mbps), mbps * 1000);
+        m_bitrate->setFixedWidth(164);
+        cl->addWidget(makeSettingsRow(card, QStringLiteral("sparkles"),
+                                      QStringLiteral("目标码率"),
+                                      QStringLiteral("弱网环境下会自动触发动态码率平滑降档"),
+                                      m_bitrate));
+
+        cl->addWidget(makeSeparator(card));
+        auto *footer = new QWidget(card);
+        auto *fl = new QHBoxLayout(footer);
+        fl->setContentsMargins(20, 14, 20, 14);
+        m_qualityStatus = makeHint(QStringLiteral("修改后点击保存立即写入守护进程配置"), footer);
+        fl->addWidget(m_qualityStatus, 1);
+        auto *saveQualBtn = new QPushButton(QStringLiteral("保存"), footer);
+        saveQualBtn->setObjectName(QStringLiteral("primary"));
+        saveQualBtn->setFixedSize(84, 32);
+        saveQualBtn->setCursor(Qt::PointingHandCursor);
+        connect(saveQualBtn, &QPushButton::clicked, this, &SettingsPage::save);
+        fl->addWidget(saveQualBtn);
+        cl->addWidget(footer);
+
+        qualLayout->addWidget(card);
+    }
+    qualLayout->addStretch();
+
+    // =========================================================================
+    // Tab 3: 网络
+    // =========================================================================
+    QVBoxLayout *netLayout = nullptr;
+    m_tabs->addWidget(makeTabScroll(m_tabs, &netLayout));
+
+    {
+        auto *svcCard = makeSettingsCard(m_tabs);
+        auto *svcRow = new QHBoxLayout(svcCard);
+        svcRow->setContentsMargins(20, 15, 20, 15);
+        svcRow->setSpacing(14);
+        auto *iconLbl = new QLabel(svcCard);
+        iconLbl->setFixedSize(22, 22);
+        iconLbl->setAlignment(Qt::AlignCenter);
+        iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
+        iconLbl->setPixmap(Icons::pixmap(QStringLiteral("globe"), QColor(0x1f, 0x23, 0x29), 20));
+        svcRow->addWidget(iconLbl);
+        auto *col = new QVBoxLayout();
+        col->setSpacing(3);
+        auto *title = new QLabel(QStringLiteral("本机守护服务"), svcCard);
+        title->setObjectName(QStringLiteral("settingsRowTitle"));
+        col->addWidget(title);
+        m_service = new QLabel(QStringLiteral("本机服务：未知"), svcCard);
+        m_service->setObjectName(QStringLiteral("settingsRowSub"));
+        col->addWidget(m_service);
+        svcRow->addLayout(col, 1);
+        netLayout->addWidget(svcCard);
+    }
+
+    {
+        auto *connCard = makeSettingsCard(m_tabs);
+        auto *connLayout = new QVBoxLayout(connCard);
+        connLayout->setContentsMargins(20, 18, 20, 18);
+        connLayout->setSpacing(10);
+        connLayout->addWidget(makeCardTitle(QStringLiteral("连接与打洞设置"), connCard));
+        connLayout->addWidget(makeHint(QStringLiteral("信令服务器"), connCard));
+        m_server = new QLineEdit(connCard);
+        m_server->setPlaceholderText(QStringLiteral("https://signaling.example.com"));
+        connLayout->addWidget(m_server);
+        connLayout->addWidget(makeHint(QStringLiteral("STUN 服务器（每行一个）"), connCard));
+        m_stun = new QPlainTextEdit(connCard);
+        m_stun->setFixedHeight(86);
+        m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
+        connLayout->addWidget(m_stun);
+
+        auto *saveRow = new QHBoxLayout();
+        m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
+        saveRow->addWidget(m_status, 1);
+        auto *saveButton = new QPushButton(QStringLiteral("保存"), connCard);
+        saveButton->setObjectName(QStringLiteral("primary"));
+        saveButton->setFixedSize(84, 32);
+        saveButton->setCursor(Qt::PointingHandCursor);
+        connect(saveButton, &QPushButton::clicked, this, &SettingsPage::save);
+        saveRow->addWidget(saveButton);
+        connLayout->addSpacing(4);
+        connLayout->addLayout(saveRow);
+        netLayout->addWidget(connCard);
+    }
+
+    {
+        auto *logCard = makeSettingsCard(m_tabs);
+        auto *logLayout = new QVBoxLayout(logCard);
+        logLayout->setContentsMargins(20, 16, 20, 16);
+        logLayout->setSpacing(8);
+        logLayout->addWidget(makeCardTitle(QStringLiteral("诊断日志"), logCard));
+        m_log = new QPlainTextEdit(logCard);
+        m_log->setReadOnly(true);
+        m_log->setMinimumHeight(140);
+        m_log->setPlaceholderText(QStringLiteral("事件日志"));
+        logLayout->addWidget(m_log);
+        netLayout->addWidget(logCard);
+    }
+    netLayout->addStretch();
+
+    selectTab(0);
+}
+
+void SettingsPage::selectTab(int index) {
+    if (!m_tabs || index < 0 || index >= m_tabs->count())
+        return;
+    m_tabs->setCurrentIndex(index);
+    for (int i = 0; i < m_tabButtons.size(); ++i) {
+        const bool active = (i == index);
+        m_tabButtons.at(i)->setChecked(active);
+        m_tabIndicators.at(i)->setVisible(active);
+    }
 }
 
 void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
                                int bitrateKbps, const QString &resolution,
                                const QString &codec, bool allowInsecureHttp) {
-    m_allowInsecureHttp->setChecked(allowInsecureHttp);
+    setSwitchCheckedSilent(m_allowInsecureHttp, allowInsecureHttp);
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
     const int fpsIndex = m_fps->findData(fps);
@@ -1185,18 +1778,176 @@ void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun
     m_codec->setCurrentIndex(codecIndex >= 0 ? codecIndex : 0);
 }
 
+void SettingsPage::setPolicy(bool autoAccept) {
+    setSwitchCheckedSilent(m_allowRemote, autoAccept);
+}
+
+void SettingsPage::setPairingPolicy(const QString &refresh, const QString &mode,
+                                    const QString &customCode) {
+    m_refresh = refresh.isEmpty() ? QStringLiteral("after_session") : refresh;
+    m_mode = mode.isEmpty() ? QStringLiteral("temporary") : mode;
+    m_customCodeValue = customCode.trimmed();
+    if (m_pairModeCombo) {
+        const QSignalBlocker block(m_pairModeCombo);
+        const int idx = m_pairModeCombo->findData(m_mode);
+        m_pairModeCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    if (m_customCodeState) {
+        m_customCodeState->setText(m_customCodeValue.isEmpty()
+                                       ? QStringLiteral("未设置")
+                                       : QStringLiteral("已设置（6 位数字）"));
+    }
+}
+
+void SettingsPage::openCustomCodeDialog() {
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("favDialog"));
+    dialog.setWindowTitle(QStringLiteral("修改自定义验证码"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(360);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(makeCardTitle(QStringLiteral("修改自定义验证码"), &dialog));
+    layout->addWidget(makeHint(QStringLiteral("请输入 6 位数字自定义验证码（留空则清除）"), &dialog));
+
+    auto *edit = new QLineEdit(&dialog);
+    edit->setPlaceholderText(QStringLiteral("6 位数字验证码"));
+    edit->setMaxLength(6);
+    edit->setFixedHeight(34);
+    edit->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9]{0,6}")), edit));
+    edit->setText(m_customCodeValue);
+    layout->addWidget(edit);
+
+    auto *errLbl = new QLabel(&dialog);
+    errLbl->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errLbl->hide();
+    layout->addWidget(errLbl);
+
+    layout->addSpacing(6);
+    auto *btnRow = new QHBoxLayout();
+    btnRow->addStretch();
+    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
+    cancelBtn->setFixedSize(76, 32);
+    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+    btnRow->addWidget(cancelBtn);
+    auto *okBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    okBtn->setObjectName(QStringLiteral("primary"));
+    okBtn->setFixedSize(76, 32);
+    okBtn->setDefault(true);
+    connect(okBtn, &QPushButton::clicked, &dialog, [&] {
+        const QString v = edit->text().trimmed();
+        if (!v.isEmpty() && v.size() != 6) {
+            errLbl->setText(QStringLiteral("自定义验证码需为 6 位数字"));
+            errLbl->show();
+            return;
+        }
+        m_customCodeValue = v;
+        if (m_customCodeState) {
+            m_customCodeState->setText(v.isEmpty() ? QStringLiteral("未设置")
+                                                   : QStringLiteral("已设置（6 位数字）"));
+        }
+        dialog.accept();
+    });
+    btnRow->addWidget(okBtn);
+    layout->addLayout(btnRow);
+
+    if (dialog.exec() == QDialog::Accepted)
+        emit pairingPolicyChanged(m_refresh, m_mode, m_customCodeValue);
+}
+
+void SettingsPage::openLockPasswordDialog() {
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("favDialog"));
+    dialog.setWindowTitle(QStringLiteral("设置安全密码"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(360);
+
+    auto *layout = new QVBoxLayout(&dialog);
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(makeCardTitle(QStringLiteral("设置安全密码"), &dialog));
+    layout->addWidget(makeHint(QStringLiteral("用于锁定与解锁 NyaDesk 客户端设置"), &dialog));
+
+    auto *pwd1 = new QLineEdit(&dialog);
+    pwd1->setPlaceholderText(QStringLiteral("输入新安全密码（至少 4 位）"));
+    pwd1->setEchoMode(QLineEdit::Password);
+    pwd1->setFixedHeight(34);
+    layout->addWidget(pwd1);
+
+    auto *pwd2 = new QLineEdit(&dialog);
+    pwd2->setPlaceholderText(QStringLiteral("再次确认安全密码"));
+    pwd2->setEchoMode(QLineEdit::Password);
+    pwd2->setFixedHeight(34);
+    layout->addWidget(pwd2);
+
+    auto *errLbl = new QLabel(&dialog);
+    errLbl->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errLbl->hide();
+    layout->addWidget(errLbl);
+
+    layout->addSpacing(6);
+    auto *btnRow = new QHBoxLayout();
+    btnRow->addStretch();
+    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
+    cancelBtn->setFixedSize(76, 32);
+    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+    btnRow->addWidget(cancelBtn);
+    auto *okBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    okBtn->setObjectName(QStringLiteral("primary"));
+    okBtn->setFixedSize(76, 32);
+    okBtn->setDefault(true);
+    connect(okBtn, &QPushButton::clicked, &dialog, [&] {
+        const QString a = pwd1->text();
+        const QString b = pwd2->text();
+        if (a.size() < 4) {
+            errLbl->setText(QStringLiteral("安全密码至少需要 4 位字符"));
+            errLbl->show();
+            return;
+        }
+        if (a != b) {
+            errLbl->setText(QStringLiteral("两次输入的密码不一致"));
+            errLbl->show();
+            return;
+        }
+        const QByteArray hash =
+            QCryptographicHash::hash(a.toUtf8(), QCryptographicHash::Sha256).toHex();
+        QSettings().setValue(QStringLiteral("security/lock_hash"), QString::fromLatin1(hash));
+        if (m_lockPwdBtn)
+            m_lockPwdBtn->setText(QStringLiteral("修改"));
+        dialog.accept();
+    });
+    btnRow->addWidget(okBtn);
+    layout->addLayout(btnRow);
+    dialog.exec();
+}
+
 void SettingsPage::setServiceStatus(const QString &text) {
-    m_service->setText(QStringLiteral("本机服务：") + text);
+    if (m_service)
+        m_service->setText(QStringLiteral("本机服务：") + text);
 }
 
 void SettingsPage::appendLog(const QString &text) {
-    m_log->appendPlainText(text);
+    if (m_log)
+        m_log->appendPlainText(text);
 }
 
 void SettingsPage::setSaveResult(bool ok, const QString &message) {
-    m_status->setText(ok ? QStringLiteral("已保存") : message);
-    m_status->setStyleSheet(ok ? QStringLiteral("color:#1a9c5b;")
-                               : QStringLiteral("color:#d64545;"));
+    const QString txt = ok ? QStringLiteral("已保存") : message;
+    const QString css = ok ? QStringLiteral("color:#1a9c5b;font-size:12px;")
+                           : QStringLiteral("color:#d64545;font-size:12px;");
+    if (m_status) {
+        m_status->setText(txt);
+        m_status->setStyleSheet(css);
+    }
+    if (m_qualityStatus) {
+        m_qualityStatus->setText(txt);
+        m_qualityStatus->setStyleSheet(css);
+    }
 }
 
 void SettingsPage::save() {
@@ -1210,5 +1961,5 @@ void SettingsPage::save() {
                        m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
                        m_resolution->currentData().toString(),
                        m_codec->currentData().toString(),
-                       m_allowInsecureHttp->isChecked());
+                       m_allowInsecureHttp ? m_allowInsecureHttp->isChecked() : false);
 }
