@@ -10,7 +10,7 @@ use std::ptr;
 
 use ffmpeg_sys_next as ffi;
 
-use crate::decode::h264::DecodedFrame;
+use crate::decode::h264::{DecodedFrame, DecodedYuvFrame, YuvFormat};
 
 const AVERROR_EAGAIN: c_int = -11;
 const AVERROR_EOF: c_int = -541_478_725;
@@ -23,6 +23,7 @@ pub struct FfmpegDecoder {
     hw_device: *mut ffi::AVBufferRef,
     hardware: bool,
     opened: bool,
+    is_hevc: bool,
     timestamp: i64,
     sws: *mut ffi::SwsContext,
     sws_key: Option<(i32, i32, i32)>,
@@ -81,10 +82,42 @@ impl FfmpegDecoder {
             hw_device: ptr::null_mut(),
             hardware: false,
             opened: false,
+            is_hevc: false,
             timestamp: 0,
             sws: ptr::null_mut(),
             sws_key: None,
         })
+    }
+
+    pub fn is_hevc(&self) -> bool {
+        self.is_hevc
+    }
+
+    fn reset_codec(&mut self) {
+        unsafe {
+            if !self.sws.is_null() {
+                ffi::sws_freeContext(self.sws);
+                self.sws = ptr::null_mut();
+                self.sws_key = None;
+            }
+            if !self.sw_frame.is_null() {
+                ffi::av_frame_free(&mut self.sw_frame);
+            }
+            if !self.frame.is_null() {
+                ffi::av_frame_free(&mut self.frame);
+            }
+            if !self.packet.is_null() {
+                ffi::av_packet_free(&mut self.packet);
+            }
+            if !self.ctx.is_null() {
+                ffi::avcodec_free_context(&mut self.ctx);
+            }
+            if !self.hw_device.is_null() {
+                ffi::av_buffer_unref(&mut self.hw_device);
+            }
+        }
+        self.opened = false;
+        self.hardware = false;
     }
 
     fn open(&mut self, codec: ffi::AVCodecID) -> Result<(), String> {
@@ -100,6 +133,7 @@ impl FfmpegDecoder {
 
             // Low latency: no frame threading, emit each access unit at once.
             (*ctx).flags |= ffi::AV_CODEC_FLAG_LOW_DELAY as i32;
+            (*ctx).flags2 |= ffi::AV_CODEC_FLAG2_FAST as i32;
             (*ctx).thread_type = 2; // FF_THREAD_SLICE
             let mut hw_device: *mut ffi::AVBufferRef = ptr::null_mut();
             let created = ffi::av_hwdevice_ctx_create(
@@ -139,6 +173,7 @@ impl FfmpegDecoder {
             self.sw_frame = sw_frame;
             self.hw_device = hw_device;
             self.opened = true;
+            self.is_hevc = codec == ffi::AVCodecID::AV_CODEC_ID_HEVC;
             Ok(())
         }
     }
@@ -147,18 +182,224 @@ impl FfmpegDecoder {
         self.hardware
     }
 
-    pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<DecodedFrame>, String> {
-        if annex_b.is_empty() || annex_b.len() > i32::MAX as usize {
-            return Err("invalid Annex-B packet length".into());
+    fn ensure_codec(&mut self, annex_b: &[u8]) -> Result<(), String> {
+        let detected = detect_codec_from_params(annex_b);
+        if self.opened {
+            if let Some(want_hevc) = detected {
+                if want_hevc != self.is_hevc {
+                    self.reset_codec();
+                }
+            }
         }
         if !self.opened {
-            let codec = if looks_like_hevc(annex_b) {
+            let want_hevc = detected.unwrap_or_else(|| looks_like_hevc(annex_b));
+            let codec = if want_hevc {
                 ffi::AVCodecID::AV_CODEC_ID_HEVC
             } else {
                 ffi::AVCodecID::AV_CODEC_ID_H264
             };
             self.open(codec)?;
         }
+        Ok(())
+    }
+
+    /// Decodes an Annex-B packet directly into packed NV12 or I420 with ZERO
+    /// CPU YUV->RGBA conversion (for GPU shader rendering).
+    pub fn decode_yuv(&mut self, annex_b: &[u8]) -> Result<Option<DecodedYuvFrame>, String> {
+        if annex_b.is_empty() || annex_b.len() > i32::MAX as usize {
+            return Err("invalid Annex-B packet length".into());
+        }
+        self.ensure_codec(annex_b)?;
+        unsafe {
+            let size = annex_b.len() as c_int;
+            if ffi::av_new_packet(self.packet, size) < 0 {
+                return Err("av_new_packet failed".into());
+            }
+            ptr::copy_nonoverlapping(annex_b.as_ptr(), (*self.packet).data, annex_b.len());
+            self.timestamp += 1;
+            (*self.packet).pts = self.timestamp;
+            (*self.packet).dts = self.timestamp;
+            let sent = ffi::avcodec_send_packet(self.ctx, self.packet);
+            ffi::av_packet_unref(self.packet);
+            if sent < 0 && sent != AVERROR_EAGAIN {
+                return Err(format!("avcodec_send_packet failed: {sent}"));
+            }
+
+            let mut latest: Option<DecodedYuvFrame> = None;
+            loop {
+                ffi::av_frame_unref(self.frame);
+                let received = ffi::avcodec_receive_frame(self.ctx, self.frame);
+                if received == AVERROR_EAGAIN || received == AVERROR_EOF {
+                    break;
+                }
+                if received < 0 {
+                    return Err(format!("avcodec_receive_frame failed: {received}"));
+                }
+                latest = Some(self.extract_yuv()?);
+            }
+            Ok(latest)
+        }
+    }
+
+    unsafe fn extract_yuv(&mut self) -> Result<DecodedYuvFrame, String> {
+        unsafe {
+            let format = (*self.frame).format;
+            let src_frame: &ffi::AVFrame =
+                if format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as c_int {
+                    ffi::av_frame_unref(self.sw_frame);
+                    let transferred = ffi::av_hwframe_transfer_data(self.sw_frame, self.frame, 0);
+                    if transferred < 0 {
+                        return Err(format!("av_hwframe_transfer_data failed: {transferred}"));
+                    }
+                    self.hardware = true;
+                    &*self.sw_frame
+                } else {
+                    self.hardware = false;
+                    &*self.frame
+                };
+            let width = src_frame.width.max(0) as usize;
+            let height = src_frame.height.max(0) as usize;
+            if width == 0 || height == 0 {
+                return Err("decoded frame has no size".into());
+            }
+            let fmt = src_frame.format;
+            if fmt == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
+                let y_pitch = usize::try_from(src_frame.linesize[0]).unwrap_or(0);
+                let uv_pitch = usize::try_from(src_frame.linesize[1]).unwrap_or(0);
+                let y_src = src_frame.data[0];
+                let uv_src = src_frame.data[1];
+                if y_src.is_null() || uv_src.is_null() || y_pitch < width || uv_pitch < width {
+                    return Err("invalid NV12 AVFrame planes".into());
+                }
+                let uv_h = height.div_ceil(2);
+                let y_bytes = width
+                    .checked_mul(height)
+                    .ok_or_else(|| "NV12 Y plane size overflows".to_string())?;
+                let uv_bytes = width
+                    .checked_mul(uv_h)
+                    .ok_or_else(|| "NV12 UV plane size overflows".to_string())?;
+                let total = y_bytes
+                    .checked_add(uv_bytes)
+                    .ok_or_else(|| "NV12 buffer size overflows".to_string())?;
+                let mut data = Vec::with_capacity(total);
+                let dst_ptr = data.as_mut_ptr();
+                if y_pitch == width {
+                    ptr::copy_nonoverlapping(y_src, dst_ptr, y_bytes);
+                } else {
+                    for row in 0..height {
+                        ptr::copy_nonoverlapping(
+                            y_src.add(row * y_pitch),
+                            dst_ptr.add(row * width),
+                            width,
+                        );
+                    }
+                }
+                let uv_dst = dst_ptr.add(y_bytes);
+                if uv_pitch == width {
+                    ptr::copy_nonoverlapping(uv_src, uv_dst, uv_bytes);
+                } else {
+                    for row in 0..uv_h {
+                        ptr::copy_nonoverlapping(
+                            uv_src.add(row * uv_pitch),
+                            uv_dst.add(row * width),
+                            width,
+                        );
+                    }
+                }
+                // SAFETY: Every byte in `[0..y_bytes)` (Y) and `[y_bytes..total)` (UV)
+                // has been initialized by `copy_nonoverlapping` above.
+                data.set_len(total);
+                Ok(DecodedYuvFrame {
+                    data,
+                    width: width as u32,
+                    height: height as u32,
+                    y_stride: width as u32,
+                    uv_stride: width as u32,
+                    format: YuvFormat::Nv12,
+                    uv_offset: y_bytes as u32,
+                    v_offset: 0,
+                })
+            } else if fmt == ffi::AVPixelFormat::AV_PIX_FMT_YUV420P as c_int {
+                let y_pitch = usize::try_from(src_frame.linesize[0]).unwrap_or(0);
+                let u_pitch = usize::try_from(src_frame.linesize[1]).unwrap_or(0);
+                let v_pitch = usize::try_from(src_frame.linesize[2]).unwrap_or(0);
+                let cw = width.div_ceil(2);
+                let ch = height.div_ceil(2);
+                if src_frame.data[0].is_null()
+                    || src_frame.data[1].is_null()
+                    || src_frame.data[2].is_null()
+                    || y_pitch < width
+                    || u_pitch < cw
+                    || v_pitch < cw
+                {
+                    return Err("invalid YUV420P AVFrame planes".into());
+                }
+                let y_bytes = width
+                    .checked_mul(height)
+                    .ok_or_else(|| "YUV420P Y plane size overflows".to_string())?;
+                let c_bytes = cw
+                    .checked_mul(ch)
+                    .ok_or_else(|| "YUV420P chroma plane size overflows".to_string())?;
+                let total = c_bytes
+                    .checked_mul(2)
+                    .and_then(|uv| y_bytes.checked_add(uv))
+                    .ok_or_else(|| "YUV420P buffer size overflows".to_string())?;
+                let mut data = Vec::with_capacity(total);
+                let dst_ptr = data.as_mut_ptr();
+                if y_pitch == width {
+                    ptr::copy_nonoverlapping(src_frame.data[0], dst_ptr, y_bytes);
+                } else {
+                    for row in 0..height {
+                        ptr::copy_nonoverlapping(
+                            src_frame.data[0].add(row * y_pitch),
+                            dst_ptr.add(row * width),
+                            width,
+                        );
+                    }
+                }
+                let u_dst = dst_ptr.add(y_bytes);
+                let v_dst = dst_ptr.add(y_bytes + c_bytes);
+                if u_pitch == cw && v_pitch == cw {
+                    ptr::copy_nonoverlapping(src_frame.data[1], u_dst, c_bytes);
+                    ptr::copy_nonoverlapping(src_frame.data[2], v_dst, c_bytes);
+                } else {
+                    for row in 0..ch {
+                        ptr::copy_nonoverlapping(
+                            src_frame.data[1].add(row * u_pitch),
+                            u_dst.add(row * cw),
+                            cw,
+                        );
+                        ptr::copy_nonoverlapping(
+                            src_frame.data[2].add(row * v_pitch),
+                            v_dst.add(row * cw),
+                            cw,
+                        );
+                    }
+                }
+                // SAFETY: Every byte in `[0..y_bytes)` (Y), `[y_bytes..y_bytes + c_bytes)` (U),
+                // and `[y_bytes + c_bytes..total)` (V) has been initialized above.
+                data.set_len(total);
+                Ok(DecodedYuvFrame {
+                    data,
+                    width: width as u32,
+                    height: height as u32,
+                    y_stride: width as u32,
+                    uv_stride: cw as u32,
+                    format: YuvFormat::I420,
+                    uv_offset: y_bytes as u32,
+                    v_offset: (y_bytes + c_bytes) as u32,
+                })
+            } else {
+                Err(format!("unsupported YUV pixel format {fmt}"))
+            }
+        }
+    }
+
+    pub fn decode(&mut self, annex_b: &[u8]) -> Result<Option<DecodedFrame>, String> {
+        if annex_b.is_empty() || annex_b.len() > i32::MAX as usize {
+            return Err("invalid Annex-B packet length".into());
+        }
+        self.ensure_codec(annex_b)?;
         unsafe {
             let size = annex_b.len() as c_int;
             if ffi::av_new_packet(self.packet, size) < 0 {
@@ -232,9 +473,14 @@ impl FfmpegDecoder {
             return Err("decoded frame has no size".into());
         }
         if width * height <= 1_200_000 {
-            if let Some(frame) = self.convert_small_sws(frame)? {
+            if let Some(frame) = unsafe { self.convert_small_sws(frame)? } {
                 return Ok(frame);
             }
+        }
+        // Always prefer FFmpeg's AVX2 SIMD sws_scale when available; only fall
+        // back to the Rust band converter if swscale rejects the format.
+        if let Some(frame) = unsafe { self.convert_small_sws(frame)? } {
+            return Ok(frame);
         }
         let format = frame.format;
         let nv12 = format == ffi::AVPixelFormat::AV_PIX_FMT_NV12 as i32;
@@ -275,7 +521,7 @@ impl FfmpegDecoder {
                         if pointer.is_null() || len == 0 {
                             &[]
                         } else {
-                            std::slice::from_raw_parts(pointer, len)
+                            unsafe { std::slice::from_raw_parts(pointer, len) }
                         }
                     }
                     let chroma_rows = (y0 + rows).div_ceil(2);
@@ -446,11 +692,9 @@ impl FfmpegDecoder {
     }
 }
 
-fn looks_like_hevc(annex_b: &[u8]) -> bool {
-    // Decide from the first parameter-set NAL: H.264 SPS/PPS headers are
-    // 0x67/0x68 (forbidden bit clear, type 7/8); an HEVC VPS/SPS/PPS starts
-    // with 0x40/0x42/0x44, whose low five bits are zero (invalid for H.264).
+fn detect_codec_from_params(annex_b: &[u8]) -> Option<bool> {
     let mut index = 0usize;
+    let mut hevc_param_mask = 0u8;
     while index + 3 < annex_b.len() {
         let start = if annex_b[index..].starts_with(&[0, 0, 0, 1]) {
             Some(index + 4)
@@ -460,19 +704,34 @@ fn looks_like_hevc(annex_b: &[u8]) -> bool {
             None
         };
         if let Some(header) = start {
-            if let Some(&byte) = annex_b.get(header) {
-                let h264_type = byte & 0x1f;
-                if matches!(h264_type, 7 | 8) {
-                    return false;
+            if let Some(&byte0) = annex_b.get(header) {
+                if (byte0 & 0x80) == 0 && matches!(byte0 & 0x1f, 7 | 8) {
+                    return Some(false);
                 }
-                if h264_type == 0 {
-                    return true;
+                if let Some(&byte1) = annex_b.get(header + 1) {
+                    let hevc_type = (byte0 >> 1) & 0x3f;
+                    if (byte0 & 0x81) == 0
+                        && (byte1 & 0xf8) == 0
+                        && (byte1 & 0x07) >= 1
+                        && matches!(hevc_type, 32 | 33 | 34)
+                    {
+                        hevc_param_mask |= 1u8 << (hevc_type - 32);
+                        if hevc_param_mask.count_ones() >= 2 {
+                            return Some(true);
+                        }
+                    }
                 }
             }
+            index = header;
+            continue;
         }
         index += 1;
     }
-    false
+    None
+}
+
+fn looks_like_hevc(annex_b: &[u8]) -> bool {
+    detect_codec_from_params(annex_b).unwrap_or(false)
 }
 
 fn yuv_to_rgb(yy: i32, u: i32, v: i32) -> (u8, u8, u8) {
@@ -505,3 +764,77 @@ impl Drop for FfmpegDecoder {
 const _: Option<*const c_char> = None;
 #[allow(dead_code)]
 const _: Option<*mut c_void> = None;
+
+#[cfg(test)]
+mod tests {
+    use super::detect_codec_from_params;
+
+    #[test]
+    fn detect_codec_ignores_h264_slices_including_amf_0x41_p_frames() {
+        // AMD AMF emits H.264 P-frame slices with NAL header 0x41 (nal_ref_idc=2, type=1).
+        // Previously `(0x41 >> 1) & 0x3f == 32` falsely triggered HEVC VPS detection.
+        let amf_p_frame = [0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c, 0x41, 0x01];
+        assert_eq!(detect_codec_from_params(&amf_p_frame), None);
+
+        // Even if the byte after 0x41 happens to be 0x01, bit 0 of 0x41 is set.
+        let amf_p_frame_with_01 = [0, 0, 0, 1, 0x41, 0x01, 0, 0, 0, 1, 0x43, 0x01];
+        assert_eq!(detect_codec_from_params(&amf_p_frame_with_01), None);
+
+        // H.264 IDR slice with nal_ref_idc=2 (0x45) or nal_ref_idc=3 (0x65).
+        let h264_idr_45 = [0, 0, 0, 1, 0x45, 0x88, 0x84, 0x21];
+        assert_eq!(detect_codec_from_params(&h264_idr_45), None);
+        let h264_idr_65 = [0, 0, 1, 0x65, 0x88, 0x84, 0x21];
+        assert_eq!(detect_codec_from_params(&h264_idr_65), None);
+    }
+
+    #[test]
+    fn detect_codec_identifies_h264_sps_and_pps() {
+        let h264_sps_pps = [
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, // SPS
+            0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, // PPS
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR
+        ];
+        assert_eq!(detect_codec_from_params(&h264_sps_pps), Some(false));
+
+        let h264_pps_only = [0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
+        assert_eq!(detect_codec_from_params(&h264_pps_only), Some(false));
+
+        // Forbidden zero bit set must not match H.264 SPS.
+        let invalid_forbidden = [0, 0, 0, 1, 0xe7, 0x42, 0x00, 0x1e];
+        assert_eq!(detect_codec_from_params(&invalid_forbidden), None);
+    }
+
+    #[test]
+    fn detect_codec_identifies_valid_hevc_param_sets() {
+        // Valid HEVC VPS (0x40 0x01) + SPS (0x42 0x01) + PPS (0x44 0x01).
+        let hevc_vps_sps_pps = [
+            0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01, // VPS
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01, // SPS
+            0, 0, 0, 1, 0x44, 0x01, 0xc1, 0x72, // PPS
+        ];
+        assert_eq!(detect_codec_from_params(&hevc_vps_sps_pps), Some(true));
+
+        // Two distinct HEVC param sets (SPS + PPS with 3-byte start codes) suffice.
+        let hevc_sps_pps = [
+            0, 0, 1, 0x42, 0x01, 0x01, // SPS
+            0, 0, 1, 0x44, 0x01, 0xc1, // PPS
+        ];
+        assert_eq!(detect_codec_from_params(&hevc_sps_pps), Some(true));
+
+        // A single HEVC parameter set type is not enough to trigger codec switch.
+        let single_hevc_vps = [0, 0, 0, 1, 0x40, 0x01, 0x0c, 0x01];
+        assert_eq!(detect_codec_from_params(&single_hevc_vps), None);
+
+        // Invalid temporal_id_plus1 == 0 or non-zero nuh_layer_id must not match.
+        let invalid_tid = [
+            0, 0, 0, 1, 0x40, 0x00, 0x0c,
+            0, 0, 0, 1, 0x42, 0x00, 0x01,
+        ];
+        assert_eq!(detect_codec_from_params(&invalid_tid), None);
+        let nonzero_layer = [
+            0, 0, 0, 1, 0x40, 0x09, 0x0c,
+            0, 0, 0, 1, 0x42, 0x09, 0x01,
+        ];
+        assert_eq!(detect_codec_from_params(&nonzero_layer), None);
+    }
+}

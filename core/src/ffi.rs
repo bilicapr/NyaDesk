@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int};
 use std::ptr;
 
-use crate::decode::h264::{DecodedFrame, H264Decoder};
+use crate::decode::h264::{DecodedFrame, DecodedYuvFrame, H264Decoder};
 
 enum DecoderImpl {
     #[cfg(windows)]
@@ -45,12 +45,18 @@ pub struct NyadeskDecoder {
 }
 
 impl NyadeskDecoder {
-    fn decode(&mut self, annex_b: &[u8], width: u32, height: u32) -> std::io::Result<Option<DecodedFrame>> {
+    fn decode(&mut self, annex_b: &[u8], _width: u32, _height: u32) -> std::io::Result<Option<DecodedFrame>> {
         let first = match &mut self.inner {
             #[cfg(windows)]
-            DecoderImpl::Hardware(decoder) => decoder.decode(annex_b).map_err(|error| {
-                std::io::Error::new(std::io::ErrorKind::Other, error)
-            }),
+            DecoderImpl::Hardware(decoder) => {
+                let res = decoder.decode(annex_b).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error)
+                });
+                if res.is_ok() {
+                    self.hardware = decoder.is_hardware();
+                }
+                res
+            }
             DecoderImpl::Software(decoder) => return decoder.decode(annex_b),
         };
         #[cfg(windows)]
@@ -58,8 +64,6 @@ impl NyadeskDecoder {
             match first {
                 Ok(frame) => Ok(frame),
                 Err(_) => {
-                    // The hardware MFT refused the stream; fall back to the
-                    // software decoder for this and all subsequent packets.
                     let decoder = H264Decoder::new().map_err(|error| {
                         std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
                     })?;
@@ -77,6 +81,82 @@ impl NyadeskDecoder {
         {
             let _ = first;
             Ok(None)
+        }
+    }
+
+    fn decode_yuv(&mut self, annex_b: &[u8]) -> std::io::Result<Option<DecodedYuvFrame>> {
+        let first = match &mut self.inner {
+            #[cfg(windows)]
+            DecoderImpl::Hardware(decoder) => {
+                let res = decoder.decode_yuv(annex_b).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::Other, error)
+                });
+                if res.is_ok() {
+                    self.hardware = decoder.is_hardware();
+                }
+                res
+            }
+            DecoderImpl::Software(decoder) => return decoder.decode_yuv(annex_b),
+        };
+        #[cfg(windows)]
+        {
+            match first {
+                Ok(frame) => Ok(frame),
+                Err(_) => {
+                    let decoder = H264Decoder::new().map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::Other, error.to_string())
+                    })?;
+                    self.inner = DecoderImpl::Software(decoder);
+                    self.hardware = false;
+                    match &mut self.inner {
+                        DecoderImpl::Software(decoder) => decoder.decode_yuv(annex_b),
+                        #[allow(unreachable_patterns)]
+                        _ => Ok(None),
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = first;
+            Ok(None)
+        }
+    }
+
+    fn codec_id(&self) -> c_int {
+        match &self.inner {
+            #[cfg(windows)]
+            DecoderImpl::Hardware(decoder) => if decoder.is_hevc() { 2 } else { 1 },
+            DecoderImpl::Software(_) => 1,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct NyadeskYuvFrame {
+    pub data: *mut u8,
+    pub len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub y_stride: u32,
+    pub uv_stride: u32,
+    pub format: u32,
+    pub uv_offset: u32,
+    pub v_offset: u32,
+}
+
+impl Default for NyadeskYuvFrame {
+    fn default() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            width: 0,
+            height: 0,
+            y_stride: 0,
+            uv_stride: 0,
+            format: 0,
+            uv_offset: 0,
+            v_offset: 0,
         }
     }
 }
@@ -128,7 +208,7 @@ pub extern "C" fn nyadesk_decoder_create() -> *mut NyadeskDecoder {
     }
 }
 
-/// Returns 1 when the decoder runs on the GPU (Media Foundation DXVA),
+/// Returns 1 when the decoder runs on the GPU (FFmpeg D3D11VA),
 /// 0 for the software decoder.
 #[unsafe(no_mangle)]
 pub extern "C" fn nyadesk_decoder_is_hardware(dec: *const NyadeskDecoder) -> c_int {
@@ -137,6 +217,64 @@ pub extern "C" fn nyadesk_decoder_is_hardware(dec: *const NyadeskDecoder) -> c_i
     }
     let decoder = unsafe { &*dec };
     c_int::from(decoder.hardware)
+}
+
+/// Returns 1 for H.264, 2 for HEVC/H.265, 0 if null.
+#[unsafe(no_mangle)]
+pub extern "C" fn nyadesk_decoder_codec(dec: *const NyadeskDecoder) -> c_int {
+    if dec.is_null() {
+        return 0;
+    }
+    let decoder = unsafe { &*dec };
+    decoder.codec_id()
+}
+
+/// Decodes an Annex-B access unit directly into packed NV12 or I420 planes
+/// with zero CPU color conversion (ideal for GPU shader upload).
+/// Returns 0 on produced frame, 1 for no frame, -1 on error.
+/// Free `out.data` via `nyadesk_free_rgba(out.data, out.len)`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nyadesk_decoder_decode_yuv(
+    dec: *mut NyadeskDecoder,
+    nal: *const u8,
+    len: usize,
+    out: *mut NyadeskYuvFrame,
+) -> c_int {
+    clear_error();
+    if !out.is_null() {
+        unsafe { out.write(NyadeskYuvFrame::default()) };
+    }
+    if dec.is_null() || nal.is_null() || out.is_null() || len == 0 || len > i32::MAX as usize {
+        set_error("invalid decoder, output pointer, or Annex-B packet");
+        return -1;
+    }
+    let decoder = unsafe { &mut *dec };
+    let annex_b = unsafe { std::slice::from_raw_parts(nal, len) };
+    match decoder.decode_yuv(annex_b) {
+        Ok(Some(frame)) => {
+            let total_len = frame.data.len();
+            let data = Box::into_raw(frame.data.into_boxed_slice()).cast::<u8>();
+            unsafe {
+                out.write(NyadeskYuvFrame {
+                    data,
+                    len: total_len,
+                    width: frame.width,
+                    height: frame.height,
+                    y_stride: frame.y_stride,
+                    uv_stride: frame.uv_stride,
+                    format: frame.format as u32,
+                    uv_offset: frame.uv_offset,
+                    v_offset: frame.v_offset,
+                });
+            }
+            0
+        }
+        Ok(None) => 1,
+        Err(error) => {
+            set_error(error);
+            -1
+        }
+    }
 }
 
 /// Decodes a complete Annex-B access unit or parameter-set packet. Returns 0
@@ -307,6 +445,74 @@ mod tests {
             );
             nyadesk_decoded_frame_free(&mut frame);
         }
+    }
+
+    #[test]
+    fn decoder_yuv_abi_roundtrips_nv12_and_reports_codec() {
+        use std::time::Instant;
+        use crate::convert::bgra_to_nv12_scaled;
+
+        let (w, h) = (1920u32, 1080u32);
+        let bgra = Frame {
+            width: w,
+            height: h,
+            screen: 0,
+            pts_us: 0,
+            seq: 0,
+            data: FrameData::Bgra {
+                stride: w as usize * 4,
+                pixels: vec![120u8; w as usize * h as usize * 4],
+            },
+        };
+        let t_conv = Instant::now();
+        let mut nv12 = bgra_to_nv12_scaled(&bgra, w, h).unwrap();
+        let conv_ms = t_conv.elapsed().as_secs_f64() * 1000.0;
+
+        let mut encoder = H264Encoder::new(8_000_000, 60).unwrap();
+        let dec = nyadesk_decoder_create();
+        assert!(!dec.is_null());
+
+        const N: u64 = 30;
+        let t_enc = Instant::now();
+        let mut units = Vec::with_capacity(N as usize);
+        encoder.force_intra_frame();
+        for i in 0..N {
+            nv12.seq = i;
+            nv12.pts_us = i * 16_666;
+            if let Some(u) = encoder.encode(&nv12).unwrap() {
+                if i == 0 {
+                    assert!(u.keyframe && u.has_config, "IDR must include SPS/PPS");
+                }
+                units.push(u.annex_b);
+            }
+        }
+        let enc_fps = N as f64 / t_enc.elapsed().as_secs_f64();
+
+        let t_dec = Instant::now();
+        let mut decoded_count = 0u32;
+        for unit in &units {
+            let mut yuv = NyadeskYuvFrame::default();
+            let rc = unsafe { nyadesk_decoder_decode_yuv(dec, unit.as_ptr(), unit.len(), &mut yuv) };
+            assert!(rc == 0 || rc == 1);
+            if rc == 0 {
+                assert!(!yuv.data.is_null());
+                assert_eq!((yuv.width, yuv.height), (w, h));
+                assert!(yuv.format == 1 || yuv.format == 2);
+                decoded_count += 1;
+                unsafe { nyadesk_free_rgba(yuv.data, yuv.len) };
+            }
+        }
+        let dec_fps = decoded_count as f64 / t_dec.elapsed().as_secs_f64();
+        let hw_enc = encoder.is_hardware();
+        let hw_dec = nyadesk_decoder_is_hardware(dec) != 0;
+        let codec_id = nyadesk_decoder_codec(dec);
+        unsafe { nyadesk_decoder_destroy(dec) };
+
+        assert!(decoded_count > 0);
+        assert_eq!(codec_id, 1);
+        eprintln!(
+            "[bench 1080p] bgra->nv12={conv_ms:.2}ms | enc={enc_fps:.1} fps (hw={hw_enc}) | dec_yuv={dec_fps:.1} fps (hw={hw_dec})"
+        );
     }
 
     #[test]
