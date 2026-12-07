@@ -42,6 +42,14 @@ type Settings struct {
 	// AllowInsecureHTTP permits plain http to non-loopback signaling servers.
 	// Testing only: device tokens would travel unencrypted.
 	AllowInsecureHTTP bool `json:"allow_insecure_http"`
+	// PairingRefresh decides when the temporary pairing code rotates:
+	// after_session (default), 1h, 12h, 24h or off.
+	PairingRefresh string `json:"pairing_refresh"`
+	// PairingMode picks which codes verify this device: temporary (default),
+	// custom or both.
+	PairingMode string `json:"pairing_mode"`
+	// PairingCustomCode is the six-digit code used by custom and both modes.
+	PairingCustomCode string `json:"pairing_custom_code"`
 	// EnableRelay allows falling back to end-to-end encrypted QUIC over WebSocket relay
 	// when direct UDP hole punching fails (e.g. symmetric NAT). Nil defaults to true.
 	EnableRelay *bool `json:"enable_relay,omitempty"`
@@ -85,7 +93,7 @@ var DefaultSTUN = []string{
 }
 
 func Load(dir string) (Settings, error) {
-	cfg := Settings{ServerURL: DefaultServer, STUN: append([]string(nil), DefaultSTUN...), AllowControl: true, FPS: 60, BitrateKbps: 8000, Resolution: "auto", Codec: "h264"}
+	cfg := Settings{ServerURL: DefaultServer, STUN: append([]string(nil), DefaultSTUN...), AllowControl: true, FPS: 60, BitrateKbps: 8000, Resolution: "auto", Codec: "h264", PairingRefresh: "after_session", PairingMode: "temporary"}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err == nil {
 		// Unmarshal keeps defaults (AllowControl, FPS, BitrateKbps) for fields
@@ -145,6 +153,19 @@ func (s Settings) Validate() error {
 	case "h264", "hevc":
 	default:
 		return errors.New("codec must be h264 or hevc")
+	}
+	switch s.PairingRefresh {
+	case "", "after_session", "1h", "12h", "24h", "off":
+	default:
+		return errors.New("pairing_refresh must be after_session, 1h, 12h, 24h or off")
+	}
+	switch s.PairingMode {
+	case "", "temporary", "custom", "both":
+	default:
+		return errors.New("pairing_mode must be temporary, custom or both")
+	}
+	if s.PairingCustomCode != "" && (len(s.PairingCustomCode) != 6 || strings.Trim(s.PairingCustomCode, "0123456789") != "") {
+		return errors.New("pairing_custom_code must be six digits")
 	}
 	for _, addr := range s.STUN {
 		host, port, err := net.SplitHostPort(addr)

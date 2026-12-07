@@ -237,9 +237,21 @@ func (c *Client) authorized(ctx context.Context, path string, body, response any
 	return c.post(ctx, path, token, body, response)
 }
 
+// PairingRequest carries the optional knobs the refresh policy needs: a longer
+// lifetime for slow rotation intervals and a fixed custom code.
+type PairingRequest struct {
+	TTLMs int64  `json:"ttl_ms,omitempty"`
+	Code  string `json:"code,omitempty"`
+	Renew bool   `json:"renew,omitempty"`
+}
+
 func (c *Client) CreatePairing(ctx context.Context) (Pairing, error) {
+	return c.CreatePairingOpts(ctx, PairingRequest{})
+}
+
+func (c *Client) CreatePairingOpts(ctx context.Context, req PairingRequest) (Pairing, error) {
 	var result Pairing
-	err := c.authorized(ctx, "/v1/pairings", struct{}{}, &result)
+	err := c.authorized(ctx, "/v1/pairings", req, &result)
 	return result, err
 }
 
