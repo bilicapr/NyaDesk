@@ -380,7 +380,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
     m_waitingLabel->setAlignment(Qt::AlignCenter);
     m_waitingLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_waitingLabel->setStyleSheet(QStringLiteral(
-        "background:transparent;color:#969eaa;font-family:'MiSans','Microsoft YaHei UI',sans-serif;font-size:14px;"));
+        "background:transparent;color:#969eaa;font-family:'HarmonyOS Sans SC','HarmonyOS Sans SC Medium','Microsoft YaHei UI',sans-serif;font-size:14px;"));
 
     m_hudLabel = new QLabel(this);
     m_hudLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -389,7 +389,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
         "background:rgba(14,17,22,205);color:#eef2f7;"
         "border:1px solid rgba(255,255,255,0.10);border-radius:8px;"
         "padding:8px 11px;"
-        "font-family:'MiSans','Microsoft YaHei UI',sans-serif;font-size:11px;"));
+        "font-family:'HarmonyOS Sans SC','HarmonyOS Sans SC Medium','Microsoft YaHei UI',sans-serif;font-size:11px;"));
     m_hudLabel->setVisible(m_overlayVisible);
 
     m_decodeThread = std::thread(&RemoteView::decodeLoop, this);

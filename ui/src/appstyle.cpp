@@ -3,7 +3,7 @@
 QString AppStyle::styleSheet() {
     return QStringLiteral(R"(
 * {
-    font-family: "MiSans", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-family: "HarmonyOS Sans SC", "HarmonyOS Sans SC Medium", "Microsoft YaHei UI", "Segoe UI", sans-serif;
     font-size: 13px;
     color: #1f2329;
 }
