@@ -60,7 +60,10 @@ target_link_libraries(nyadesk-ui PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGL Q
 add_dependencies(nyadesk-ui nyadesk_core)
 
 if (WIN32)
-    target_link_libraries(nyadesk-ui PRIVATE "${NYADESK_CORE_IMPLIB}")
+    # remoteview.cpp calls wglGetProcAddress directly for the WGL_NV_DX_interop2
+    # zero-copy path, so the system OpenGL import library has to be linked
+    # explicitly (Qt6::OpenGL does not guarantee it on every Qt build).
+    target_link_libraries(nyadesk-ui PRIVATE opengl32 "${NYADESK_CORE_IMPLIB}")
     add_custom_command(TARGET nyadesk-ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${NYADESK_CORE_DLL}"
