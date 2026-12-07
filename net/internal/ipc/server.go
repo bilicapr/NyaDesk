@@ -15,10 +15,21 @@ import (
 )
 
 const (
-	UI        = "ui"
-	Host      = "host"
-	ioTimeout = 5 * time.Second
+	UI           = "ui"
+	Host         = "host"
+	controlQueue = 256
+	mediaQueue   = 8
+	controlBufSz = 16 << 10
+	mediaBufSz   = 128 << 10
 )
+
+var ioTimeout = 5 * time.Second
+
+// VideoDropHandler is an optional interface implemented by Handler to receive
+// notifications when an outgoing IPC video frame is dropped due to a full queue.
+type VideoDropHandler interface {
+	VideoDropped(role string, data []byte)
+}
 
 type Fault struct {
 	Code    string `json:"code"`
@@ -52,12 +63,15 @@ type frame struct {
 }
 
 type peer struct {
-	conn  net.Conn
-	media bool
-	role  string // accessed under Server.mu
-	queue chan frame
-	done  chan struct{}
-	once  sync.Once
+	conn        net.Conn
+	media       bool
+	role        string // accessed under Server.mu
+	queue       chan frame
+	mouseMu     sync.Mutex
+	latestMouse []byte
+	mouseNotify chan struct{}
+	done        chan struct{}
+	once        sync.Once
 }
 
 func (p *peer) close() { p.once.Do(func() { close(p.done); p.conn.Close() }) }
@@ -69,24 +83,48 @@ func (p *peer) send(kind byte, data []byte) bool {
 	case p.queue <- frame{kind, data}:
 		return true
 	default:
-		// Video production can outrun IPC while the previous frame is being written.
-		// Control and input are lossless, so a stalled reader must reconnect.
-		if kind != Video {
-			p.close()
-		}
+		// Never instantaneously kill the control/host pipe on transient burst overload:
+		// truly dead pipes are already reaped by Server.write's 5s write deadline.
 		return false
 	}
 }
 
+func (p *peer) sendCoalesced(data []byte) bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+	}
+	p.mouseMu.Lock()
+	p.latestMouse = data
+	p.mouseMu.Unlock()
+	select {
+	case p.mouseNotify <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (p *peer) takeMouse() []byte {
+	p.mouseMu.Lock()
+	d := p.latestMouse
+	p.latestMouse = nil
+	p.mouseMu.Unlock()
+	return d
+}
+
 type Server struct {
-	profile   string
-	handler   Handler
-	listeners []net.Listener
-	mu        sync.Mutex
-	peers     map[*peer]struct{}
-	closed    bool
-	wg        sync.WaitGroup
-	Dropped   atomic.Uint64
+	profile      string
+	handler      Handler
+	dropHandler  VideoDropHandler
+	listeners    []net.Listener
+	mu           sync.Mutex
+	peers        map[*peer]struct{}
+	hostControls atomic.Int32
+	uiControls   atomic.Int32
+	closed       bool
+	wg           sync.WaitGroup
+	Dropped      atomic.Uint64
 }
 
 func Start(ctx context.Context, profile string, handler Handler) (*Server, error) {
@@ -94,16 +132,17 @@ func Start(ctx context.Context, profile string, handler Handler) (*Server, error
 		return nil, errors.New("invalid IPC profile")
 	}
 	control, media := endpoints(profile)
-	a, err := listen(control)
+	a, err := listen(control, false)
 	if err != nil {
 		return nil, err
 	}
-	b, err := listen(media)
+	b, err := listen(media, true)
 	if err != nil {
 		a.Close()
 		return nil, err
 	}
-	s := &Server{profile: profile, handler: handler, listeners: []net.Listener{a, b}, peers: make(map[*peer]struct{})}
+	dh, _ := handler.(VideoDropHandler)
+	s := &Server{profile: profile, handler: handler, dropHandler: dh, listeners: []net.Listener{a, b}, peers: make(map[*peer]struct{})}
 	s.wg.Add(2)
 	go s.accept(ctx, a, false)
 	go s.accept(ctx, b, true)
@@ -141,11 +180,17 @@ func (s *Server) accept(ctx context.Context, l net.Listener, media bool) {
 		if err != nil {
 			return
 		}
-		capacity := 32
+		capacity := controlQueue
 		if media {
-			capacity = 32
+			capacity = mediaQueue
 		}
-		p := &peer{conn: c, media: media, queue: make(chan frame, capacity), done: make(chan struct{})}
+		p := &peer{
+			conn:        c,
+			media:       media,
+			queue:       make(chan frame, capacity),
+			mouseNotify: make(chan struct{}, 1),
+			done:        make(chan struct{}),
+		}
 		slog.Debug("ipc peer accepted", "media", media, "remote", c.RemoteAddr())
 		s.mu.Lock()
 		if s.closed || len(s.peers) >= 32 {
@@ -164,14 +209,53 @@ func (s *Server) accept(ctx context.Context, l net.Listener, media bool) {
 func (s *Server) write(p *peer) {
 	defer s.wg.Done()
 	defer p.close()
+	bufSz := controlBufSz
+	if p.media {
+		bufSz = mediaBufSz
+	}
+	bw := bufio.NewWriterSize(p.conn, bufSz)
+	writeAndFlush := func(firstKind byte, firstData []byte) error {
+		if err := p.conn.SetWriteDeadline(time.Now().Add(ioTimeout)); err != nil {
+			return err
+		}
+		if err := WriteFrame(bw, firstKind, firstData); err != nil {
+			return err
+		}
+		// Coalesce immediately available queued frames into one buffered flush.
+		for i := 0; i < 15; i++ {
+			select {
+			case f := <-p.queue:
+				if err := WriteFrame(bw, f.kind, f.data); err != nil {
+					return err
+				}
+			default:
+				if !p.media {
+					if m := p.takeMouse(); m != nil {
+						if err := WriteFrame(bw, Input, m); err != nil {
+							return err
+						}
+					}
+				}
+				return bw.Flush()
+			}
+		}
+		return bw.Flush()
+	}
 	for {
 		select {
 		case <-p.done:
 			return
 		case f := <-p.queue:
-			if err := writeFrame(p.conn, f.kind, f.data); err != nil {
+			if err := writeAndFlush(f.kind, f.data); err != nil {
 				slog.Debug("ipc write failed", "media", p.media, "kind", f.kind, "error", err)
 				return
+			}
+		case <-p.mouseNotify:
+			if m := p.takeMouse(); m != nil {
+				if err := writeAndFlush(Input, m); err != nil {
+					slog.Debug("ipc mouse write failed", "error", err)
+					return
+				}
 			}
 		}
 	}
@@ -184,11 +268,24 @@ func writeFrame(conn net.Conn, kind byte, data []byte) error {
 	return WriteFrame(conn, kind, data)
 }
 
+func (s *Server) adjustControlCount(role string, delta int32) {
+	switch role {
+	case Host:
+		s.hostControls.Add(delta)
+	case UI:
+		s.uiControls.Add(delta)
+	}
+}
+
 func (s *Server) read(ctx context.Context, p *peer) {
 	defer s.wg.Done()
 	defer s.remove(p)
 	defer p.close()
-	r := bufio.NewReader(p.conn)
+	bufSz := controlBufSz
+	if p.media {
+		bufSz = mediaBufSz
+	}
+	r := bufio.NewReaderSize(p.conn, bufSz)
 	p.conn.SetReadDeadline(time.Now().Add(ioTimeout))
 	kind, data, err := ReadFrame(r)
 	if err != nil || kind != Control {
@@ -235,6 +332,9 @@ func (s *Server) read(ctx context.Context, p *peer) {
 	attached := p.send(Control, b)
 	if attached {
 		p.role = hello.Role
+		if !p.media {
+			s.adjustControlCount(hello.Role, 1)
+		}
 	}
 	s.mu.Unlock()
 	if !attached {
@@ -243,13 +343,22 @@ func (s *Server) read(ctx context.Context, p *peer) {
 	}
 	slog.Debug("ipc handshake ok", "media", p.media, "role", hello.Role)
 	slog.Debug("ipc read loop entered", "media", p.media, "role", p.role)
+	// Line 288 armed a handshake read deadline; mark deadlineSet=true so the
+	// first idle Peek(1) always clears it and read-only media pipes never time out.
+	deadlineSet := true
 	for {
-		p.conn.SetReadDeadline(time.Time{})
-		if _, err := r.Peek(1); err != nil {
-			slog.Debug("ipc peer closed", "media", p.media, "role", p.role, "error", err)
-			return
+		if r.Buffered() == 0 {
+			if deadlineSet {
+				p.conn.SetReadDeadline(time.Time{})
+				deadlineSet = false
+			}
+			if _, err := r.Peek(1); err != nil {
+				slog.Debug("ipc peer closed", "media", p.media, "role", p.role, "error", err)
+				return
+			}
 		}
 		p.conn.SetReadDeadline(time.Now().Add(ioTimeout))
+		deadlineSet = true
 		kind, data, err := ReadFrame(r)
 		if err != nil {
 			slog.Debug("ipc peer read failed", "media", p.media, "role", p.role, "error", err)
@@ -291,6 +400,9 @@ func (s *Server) read(ctx context.Context, p *peer) {
 func (s *Server) remove(p *peer) {
 	s.mu.Lock()
 	delete(s.peers, p)
+	if !p.media && p.role != "" {
+		s.adjustControlCount(p.role, -1)
+	}
 	last := !p.media && p.role != "" && !s.hasControlLocked(p.role)
 	s.mu.Unlock()
 	if last {
@@ -304,6 +416,12 @@ func (s *Server) HasRole(role string) bool {
 }
 
 func (s *Server) hasControl(role string) bool {
+	switch role {
+	case Host:
+		return s.hostControls.Load() > 0
+	case UI:
+		return s.uiControls.Load() > 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.hasControlLocked(role)
@@ -319,21 +437,47 @@ func (s *Server) hasControlLocked(role string) bool {
 }
 
 func (s *Server) Broadcast(role string, kind byte, data []byte) {
+	var videoDropped bool
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if kind == Video && !s.hasControlLocked(role) {
+		s.mu.Unlock()
 		return
 	}
 	for p := range s.peers {
 		if p.role != "" && (role == "" || p.role == role) && p.media == (kind == Video) {
 			if !p.send(kind, data) {
 				n := s.Dropped.Add(1)
-				if kind == Video && (n == 1 || n%10 == 0) {
-					slog.Warn("ipc video frame dropped (receiver queue full)", "role", p.role, "queue_cap", cap(p.queue), "total_dropped", n)
+				if kind == Video {
+					videoDropped = true
+					if n == 1 || n%10 == 0 {
+						slog.Warn("ipc video frame dropped (receiver queue full)", "role", p.role, "queue_cap", cap(p.queue), "total_dropped", n)
+					}
+				} else if n == 1 || n%20 == 0 {
+					slog.Warn("ipc frame dropped (control/input queue full)", "role", p.role, "kind", kind, "queue_cap", cap(p.queue), "total_dropped", n)
 				}
 			}
 		}
 	}
+	s.mu.Unlock()
+	if videoDropped && s.dropHandler != nil {
+		s.dropHandler.VideoDropped(role, data)
+	}
+}
+
+// BroadcastCoalesced delivers a latest-wins high-frequency input frame (such as mouse_move)
+// to control peers matching role without ever overflowing or closing the control queue.
+func (s *Server) BroadcastCoalesced(role string, kind byte, data []byte) {
+	if kind != Input {
+		s.Broadcast(role, kind, data)
+		return
+	}
+	s.mu.Lock()
+	for p := range s.peers {
+		if p.role != "" && (role == "" || p.role == role) && !p.media {
+			p.sendCoalesced(data)
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) Event(role, event string, data any) {

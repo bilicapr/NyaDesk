@@ -19,7 +19,7 @@ func endpoints(profile string) (string, string) {
 	return filepath.Join(dir, "net.sock"), filepath.Join(dir, "net-media.sock")
 }
 
-func listen(path string) (net.Listener, error) {
+func listen(path string, _ bool) (net.Listener, error) {
 	dir := filepath.Dir(path)
 	for _, part := range []string{filepath.Dir(dir), dir} {
 		if err := os.Mkdir(part, 0700); err != nil && !errors.Is(err, os.ErrExist) {

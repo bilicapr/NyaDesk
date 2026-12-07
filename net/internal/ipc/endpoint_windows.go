@@ -13,15 +13,19 @@ func endpoints(profile string) (string, string) {
 	return control, control + "-media"
 }
 
-func listen(path string) (net.Listener, error) {
+func listen(path string, media bool) (net.Listener, error) {
 	current, err := user.Current()
 	if err != nil {
 		return nil, err
 	}
+	bufSize := int32(64 << 10)
+	if media {
+		bufSize = 1 << 20
+	}
 	return winio.ListenPipe(path, &winio.PipeConfig{
 		SecurityDescriptor: "D:P(A;;GA;;;SY)(A;;GA;;;" + current.Uid + ")",
-		InputBufferSize:    65536,
-		OutputBufferSize:   65536,
+		InputBufferSize:    bufSize,
+		OutputBufferSize:   bufSize,
 	})
 }
 
