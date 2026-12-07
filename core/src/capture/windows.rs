@@ -1,41 +1,67 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ::windows::Win32::Foundation::{E_ACCESSDENIED, POINT, RECT};
 use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use ::windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_ROTATION,
+    D3D11_VIDEO_PROCESSOR_ROTATION_90, D3D11_VIDEO_PROCESSOR_ROTATION_180,
+    D3D11_VIDEO_PROCESSOR_ROTATION_270, D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorOutputView,
 };
 use ::windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION,
-    DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180,
-    DXGI_MODE_ROTATION_ROTATE270, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION, DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use ::windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST,
     DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_SESSION_DISCONNECTED,
     DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIOutput1, IDXGIOutput5, IDXGIOutputDuplication,
 };
-use ::windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use ::windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, MONITOR_DEFAULTTOPRIMARY,
+    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+};
 use ::windows::core::{Error as WinError, Interface, Result as WinResult};
 
-use crate::convert::bgra_to_nv12_scaled;
-use crate::frame::{Frame, FrameData};
+use crate::convert::{bgra_to_i420_scaled_into, bgra_to_nv12_scaled_into};
+use crate::frame::{ColorRange, ColorSpace, D3d11Texture, Frame, FrameData};
+
+const GPU_RING_SLOTS: usize = 3;
+const STAGING_RING_SLOTS: usize = 2;
+
+/// Desired output format for [`DesktopCapture::next_capture_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// Zero-copy D3D11 NV12 GPU texture when available; falls back to CPU NV12.
+    D3d11Nv12,
+    /// CPU-accessible NV12 planes (GPU VideoProcessor + staging ring, or CPU fallback).
+    CpuNv12,
+    /// CPU-accessible I420 planes directly (avoids double NV12→I420 for software encoders).
+    CpuI420,
+}
 
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
     pub index: u8,
     pub name: String,
+    pub left: i32,
+    pub top: i32,
     pub width: u32,
     pub height: u32,
     pub primary: bool,
@@ -47,7 +73,7 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
         return Vec::new();
     };
-    let mut entries: Vec<(bool, String, u32, u32)> = Vec::new();
+    let mut entries: Vec<(bool, String, i32, i32, u32, u32)> = Vec::new();
     for adapter_index in 0.. {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(adapter_index) }) else {
             break;
@@ -72,18 +98,20 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
                 .unwrap_or(desc.DeviceName.len());
             let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
             let is_primary = !primary.is_invalid() && desc.Monitor == primary;
-            entries.push((is_primary, name, width, height));
+            entries.push((is_primary, name, rect.left, rect.top, width, height));
         }
     }
     // Primary monitor always comes first as index 0.
-    entries.sort_by_key(|(is_primary, _, _, _)| u8::from(!*is_primary));
+    entries.sort_by_key(|(is_primary, _, _, _, _, _)| u8::from(!*is_primary));
     entries
         .into_iter()
         .enumerate()
         .take(16)
-        .map(|(i, (primary, name, width, height))| MonitorInfo {
+        .map(|(i, (primary, name, left, top, width, height))| MonitorInfo {
             index: i as u8,
             name,
+            left,
+            top,
             width,
             height,
             primary,
@@ -116,6 +144,30 @@ impl CaptureError {
         self.source
             .as_ref()
             .is_some_and(|error| error.code() == DXGI_ERROR_ACCESS_LOST)
+    }
+
+    /// True when capture failed due to a recoverable desktop transition such as
+    /// UAC elevation, lock screen, fast user switch, or temporary session disconnect.
+    pub fn is_transient_desktop_blocked(&self) -> bool {
+        self.source.as_ref().is_some_and(|error| {
+            matches!(
+                error.code(),
+                E_ACCESSDENIED
+                    | DXGI_ERROR_ACCESS_DENIED
+                    | DXGI_ERROR_ACCESS_LOST
+                    | DXGI_ERROR_SESSION_DISCONNECTED
+                    | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            )
+        })
+    }
+
+    fn is_duplication_unsupported(&self) -> bool {
+        self.source.as_ref().is_some_and(|error| {
+            matches!(
+                error.code(),
+                DXGI_ERROR_UNSUPPORTED | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            )
+        })
     }
 }
 
@@ -164,12 +216,24 @@ impl<T> WinContext<T> for WinResult<T> {
     }
 }
 
-/// DXGI Desktop Duplication for a selected monitor (default: primary, 0).
+/// DXGI Desktop Duplication (with HDR `DuplicateOutput1` and GDI fallback)
+/// for a selected monitor (default: primary, 0).
 pub struct DesktopCapture {
     pipeline: Option<Pipeline>,
+    gdi_fallback: Option<GdiFallback>,
     screen: u8,
     start: Instant,
     next_seq: u64,
+    scratch: ScratchPool,
+}
+
+#[derive(Default)]
+struct ScratchPool {
+    y: Vec<u8>,
+    uv: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+    bgra: Vec<u8>,
 }
 
 impl DesktopCapture {
@@ -178,12 +242,48 @@ impl DesktopCapture {
     }
 
     pub fn new_for_screen(screen: u8) -> Result<Self> {
+        let mut gdi_fallback = None;
+        let pipeline = match Pipeline::open(screen) {
+            Ok(p) => Some(p),
+            Err(err) if err.is_duplication_unsupported() => {
+                gdi_fallback = GdiFallback::open(screen).ok();
+                if gdi_fallback.is_none() {
+                    return Err(err);
+                }
+                None
+            }
+            Err(err) => return Err(err),
+        };
         Ok(Self {
-            pipeline: Some(Pipeline::open(screen)?),
+            pipeline,
+            gdi_fallback,
             screen,
             start: Instant::now(),
             next_seq: 0,
+            scratch: ScratchPool::default(),
         })
+    }
+
+    /// Returns a consumed CPU frame's buffers to the internal scratch pool so
+    /// subsequent CPU-fallback frames avoid multi-MB heap allocations.
+    pub fn recycle_frame(&mut self, frame: Frame) {
+        match frame.data {
+            FrameData::Nv12 { y, uv, .. } => {
+                self.scratch.y = y;
+                self.scratch.uv = uv;
+            }
+            FrameData::I420 {
+                planes: [y, u, v], ..
+            } => {
+                self.scratch.y = y;
+                self.scratch.u = u;
+                self.scratch.v = v;
+            }
+            FrameData::Bgra { pixels, .. } => {
+                self.scratch.bgra = pixels;
+            }
+            FrameData::D3d11Nv12 { .. } => {}
+        }
     }
 
     pub fn screen(&self) -> u8 {
@@ -191,10 +291,18 @@ impl DesktopCapture {
     }
 
     pub fn switch_screen(&mut self, screen: u8) -> Result<()> {
-        if self.screen == screen && self.pipeline.is_some() {
+        if self.screen == screen && (self.pipeline.is_some() || self.gdi_fallback.is_some()) {
             return Ok(());
         }
-        self.pipeline = Some(Pipeline::open(screen)?);
+        self.gdi_fallback = None;
+        match Pipeline::open(screen) {
+            Ok(p) => self.pipeline = Some(p),
+            Err(err) if err.is_duplication_unsupported() => {
+                self.pipeline = None;
+                self.gdi_fallback = Some(GdiFallback::open(screen)?);
+            }
+            Err(err) => return Err(err),
+        }
         self.screen = screen;
         Ok(())
     }
@@ -205,27 +313,65 @@ impl DesktopCapture {
         self.next_inner(timeout, None)
     }
 
-    /// Captures and converts directly to NV12 at `(max_width, max_height)` cap
-    /// using the GPU D3D11 VideoProcessor when available (5x less PCIe readback
-    /// and zero CPU scaling/color conversion), falling back to parallel CPU NV12.
+    /// Captures and converts to CPU NV12 at `(max_width, max_height)` cap
+    /// using the GPU D3D11 VideoProcessor when available.
     pub fn next_nv12_frame(
         &mut self,
         timeout: Duration,
         max_width: u32,
         max_height: u32,
     ) -> Result<Option<Frame>> {
-        self.next_inner(timeout, Some((max_width, max_height)))
+        self.next_inner(timeout, Some((max_width, max_height, CaptureTarget::CpuNv12)))
+    }
+
+    /// Captures directly into the requested [`CaptureTarget`], enabling zero-copy
+    /// `FrameData::D3d11Nv12` for GPU hardware encoders and direct BGRA→I420 for
+    /// software encoders.
+    pub fn next_capture_frame(
+        &mut self,
+        timeout: Duration,
+        max_width: u32,
+        max_height: u32,
+        target: CaptureTarget,
+    ) -> Result<Option<Frame>> {
+        self.next_inner(timeout, Some((max_width, max_height, target)))
     }
 
     fn next_inner(
         &mut self,
         timeout: Duration,
-        nv12_cap: Option<(u32, u32)>,
+        cap_target: Option<(u32, u32, CaptureTarget)>,
     ) -> Result<Option<Frame>> {
+        if let Some(gdi) = &mut self.gdi_fallback {
+            let pts_us = self.start.elapsed().as_micros() as u64;
+            let seq = self.next_seq;
+            let frame = gdi.grab(self.screen, pts_us, seq, cap_target, &mut self.scratch)?;
+            self.next_seq += 1;
+            return Ok(Some(frame));
+        }
+
         let started = Instant::now();
         for attempt in 0..=1 {
             if self.pipeline.is_none() {
-                self.pipeline = Some(Pipeline::open(self.screen)?);
+                match Pipeline::open(self.screen) {
+                    Ok(p) => self.pipeline = Some(p),
+                    Err(err) if err.is_duplication_unsupported() => {
+                        let gdi = GdiFallback::open(self.screen)?;
+                        self.gdi_fallback = Some(gdi);
+                        let pts_us = self.start.elapsed().as_micros() as u64;
+                        let seq = self.next_seq;
+                        let frame = self.gdi_fallback.as_mut().unwrap().grab(
+                            self.screen,
+                            pts_us,
+                            seq,
+                            cap_target,
+                            &mut self.scratch,
+                        )?;
+                        self.next_seq += 1;
+                        return Ok(Some(frame));
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             // UINT_MAX is INFINITE in DXGI. Keep all waits bounded.
             let wait_ms = timeout
@@ -238,7 +384,8 @@ impl DesktopCapture {
                 self.start,
                 self.next_seq,
                 self.screen,
-                nv12_cap,
+                cap_target,
+                &mut self.scratch,
             );
             match result {
                 Err(error) if error.is_access_lost() => {
@@ -259,19 +406,202 @@ impl DesktopCapture {
     }
 }
 
+struct GdiFallback {
+    left: i32,
+    top: i32,
+    width: u32,
+    height: u32,
+}
+
+impl GdiFallback {
+    fn open(screen: u8) -> Result<Self> {
+        let monitors = list_monitors();
+        let info = monitors
+            .get(screen as usize)
+            .or_else(|| monitors.first())
+            .ok_or_else(|| CaptureError::message("no monitor available for GDI fallback"))?;
+        if info.width == 0 || info.height == 0 {
+            return Err(CaptureError::message("empty monitor dimensions for GDI fallback"));
+        }
+        Ok(Self {
+            left: info.left,
+            top: info.top,
+            width: info.width,
+            height: info.height,
+        })
+    }
+
+    fn grab(
+        &mut self,
+        screen: u8,
+        pts_us: u64,
+        seq: u64,
+        cap_target: Option<(u32, u32, CaptureTarget)>,
+        scratch: &mut ScratchPool,
+    ) -> Result<Frame> {
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let stride = self.width as usize * 4;
+        let byte_len = stride * self.height as usize;
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err(CaptureError::message("GDI GetDC failed"));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(CaptureError::message("GDI CreateCompatibleDC failed"));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(CaptureError::message("GDI CreateCompatibleBitmap failed"));
+            }
+            let old = SelectObject(mem_dc, bmp.into());
+            let blt = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), self.left, self.top, SRCCOPY);
+            if blt.is_err() {
+                let _ = SelectObject(mem_dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(CaptureError::message("GDI BitBlt failed"));
+            }
+
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down BGRA
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+            scratch.bgra.resize(byte_len, 0);
+            let lines = GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                self.height,
+                Some(scratch.bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            if lines == 0 {
+                return Err(CaptureError::message("GDI GetDIBits failed"));
+            }
+        }
+
+        let bgra_frame = Frame {
+            width: self.width,
+            height: self.height,
+            screen,
+            pts_us,
+            seq,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Full,
+            data: FrameData::Bgra {
+                stride,
+                pixels: std::mem::take(&mut scratch.bgra),
+            },
+        };
+        let Some((max_w, max_h, target)) = cap_target else {
+            return Ok(bgra_frame);
+        };
+        let (dst_w, dst_h) = fit_even_size(bgra_frame.width, bgra_frame.height, max_w, max_h);
+        let cs = ColorSpace::for_dimensions(dst_w, dst_h);
+        let result = match target {
+            CaptureTarget::CpuI420 => {
+                bgra_to_i420_scaled_into(
+                    &bgra_frame,
+                    dst_w,
+                    dst_h,
+                    cs,
+                    &mut scratch.y,
+                    &mut scratch.u,
+                    &mut scratch.v,
+                )
+                .map_err(|_| CaptureError::message("BGRA to I420 conversion failed"))?;
+                let cw = dst_w as usize / 2;
+                Ok(Frame {
+                    width: dst_w,
+                    height: dst_h,
+                    screen,
+                    pts_us,
+                    seq,
+                    color_space: cs,
+                    color_range: ColorRange::Limited,
+                    data: FrameData::I420 {
+                        strides: [dst_w as usize, cw, cw],
+                        planes: [
+                            std::mem::take(&mut scratch.y),
+                            std::mem::take(&mut scratch.u),
+                            std::mem::take(&mut scratch.v),
+                        ],
+                    },
+                })
+            }
+            CaptureTarget::D3d11Nv12 | CaptureTarget::CpuNv12 => {
+                bgra_to_nv12_scaled_into(
+                    &bgra_frame,
+                    dst_w,
+                    dst_h,
+                    cs,
+                    &mut scratch.y,
+                    &mut scratch.uv,
+                )
+                .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))?;
+                Ok(Frame {
+                    width: dst_w,
+                    height: dst_h,
+                    screen,
+                    pts_us,
+                    seq,
+                    color_space: cs,
+                    color_range: ColorRange::Limited,
+                    data: FrameData::Nv12 {
+                        y_stride: dst_w as usize,
+                        uv_stride: dst_w as usize,
+                        y: std::mem::take(&mut scratch.y),
+                        uv: std::mem::take(&mut scratch.uv),
+                    },
+                })
+            }
+        };
+        if let FrameData::Bgra { pixels, .. } = bgra_frame.data {
+            scratch.bgra = pixels;
+        }
+        result
+    }
+}
+
 struct GpuNv12Converter {
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    nv12_gpu: ID3D11Texture2D,
-    nv12_staging: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    /// Multi-slot GPU NV12 texture ring for zero-copy hardware encoding.
+    gpu_ring: Vec<Arc<D3d11Texture>>,
+    output_views: Vec<ID3D11VideoProcessorOutputView>,
+    /// 2-slot staging ring for CPU readback fallback (reduces synchronous GPU stalls).
+    staging_ring: Vec<ID3D11Texture2D>,
+    next_slot: usize,
+    staging_slot: usize,
     src_size: (u32, u32),
     dst_size: (u32, u32),
+    rotation: DXGI_MODE_ROTATION,
+    color_space: ColorSpace,
 }
 
 impl GpuNv12Converter {
+    #[allow(clippy::too_many_arguments)]
     fn create(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -279,6 +609,8 @@ impl GpuNv12Converter {
         src_h: u32,
         dst_w: u32,
         dst_h: u32,
+        rotation: DXGI_MODE_ROTATION,
+        color_space: ColorSpace,
     ) -> Option<Self> {
         let video_device: ID3D11VideoDevice = device.cast().ok()?;
         let video_context: ID3D11VideoContext = context.cast().ok()?;
@@ -313,13 +645,41 @@ impl GpuNv12Converter {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut nv12_gpu = None;
-        unsafe { device.CreateTexture2D(&gpu_desc, None, Some(&mut nv12_gpu)) }.ok()?;
-        let nv12_gpu = nv12_gpu?;
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: ::windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+
+        let mut gpu_ring = Vec::with_capacity(GPU_RING_SLOTS);
+        let mut output_views = Vec::with_capacity(GPU_RING_SLOTS);
+        for _ in 0..GPU_RING_SLOTS {
+            let mut tex = None;
+            unsafe { device.CreateTexture2D(&gpu_desc, None, Some(&mut tex)) }.ok()?;
+            let tex = tex?;
+            let mut view = None;
+            unsafe {
+                video_device.CreateVideoProcessorOutputView(
+                    &tex,
+                    &enumerator,
+                    &out_desc,
+                    Some(&mut view),
+                )
+            }
+            .ok()?;
+            output_views.push(view?);
+            gpu_ring.push(Arc::new(D3d11Texture {
+                device: device.clone(),
+                context: context.clone(),
+                texture: tex,
+                subresource: 0,
+            }));
+        }
 
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
@@ -327,27 +687,12 @@ impl GpuNv12Converter {
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
             ..gpu_desc
         };
-        let mut nv12_staging = None;
-        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut nv12_staging)) }.ok()?;
-        let nv12_staging = nv12_staging?;
-
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                Texture2D: ::windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV { MipSlice: 0 },
-            },
-        };
-        let mut output_view = None;
-        unsafe {
-            video_device.CreateVideoProcessorOutputView(
-                &nv12_gpu,
-                &enumerator,
-                &out_desc,
-                Some(&mut output_view),
-            )
+        let mut staging_ring = Vec::with_capacity(STAGING_RING_SLOTS);
+        for _ in 0..STAGING_RING_SLOTS {
+            let mut stg = None;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut stg)) }.ok()?;
+            staging_ring.push(stg?);
         }
-        .ok()?;
-        let output_view = output_view?;
 
         let src_rect = RECT {
             left: 0,
@@ -361,10 +706,34 @@ impl GpuNv12Converter {
             right: dst_w as i32,
             bottom: dst_h as i32,
         };
+        let vp_rot: D3D11_VIDEO_PROCESSOR_ROTATION = match rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => D3D11_VIDEO_PROCESSOR_ROTATION_90,
+            DXGI_MODE_ROTATION_ROTATE180 => D3D11_VIDEO_PROCESSOR_ROTATION_180,
+            DXGI_MODE_ROTATION_ROTATE270 => D3D11_VIDEO_PROCESSOR_ROTATION_270,
+            _ => D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+        };
+        // Explicit color space configuration so GPU output matches encoder VUI
+        // and client shader flags (no driver-dependent BT.601 vs BT.709 mismatch).
+        let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            // Usage=0, RGB_Range=0 (full), Nominal_Range=2 (0..255)
+            _bitfield: 2 << 4,
+        };
+        let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+            // Usage=0, YCbCr_Matrix=(1 for BT.709, 0 for BT.601), Nominal_Range=1 (16..235)
+            _bitfield: ((u32::from(color_space == ColorSpace::Bt709)) << 2) | (1 << 4),
+        };
         unsafe {
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
             video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+            video_context.VideoProcessorSetStreamRotation(
+                &processor,
+                0,
+                vp_rot != D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY,
+                vp_rot,
+            );
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
         }
 
         Some(Self {
@@ -372,22 +741,32 @@ impl GpuNv12Converter {
             video_context,
             enumerator,
             processor,
-            nv12_gpu,
-            nv12_staging,
-            output_view,
+            gpu_ring,
+            output_views,
+            staging_ring,
+            next_slot: 0,
+            staging_slot: 0,
             src_size: (src_w, src_h),
             dst_size: (dst_w, dst_h),
+            rotation,
+            color_space,
         })
     }
 
-    fn convert(
-        &self,
-        context: &ID3D11DeviceContext,
-        src_texture: &ID3D11Texture2D,
-        screen: u8,
-        pts_us: u64,
-        seq: u64,
-    ) -> Option<Frame> {
+    fn pick_free_slot(&mut self) -> usize {
+        for offset in 0..self.gpu_ring.len() {
+            let idx = (self.next_slot + offset) % self.gpu_ring.len();
+            if Arc::strong_count(&self.gpu_ring[idx]) == 1 {
+                self.next_slot = (idx + 1) % self.gpu_ring.len();
+                return idx;
+            }
+        }
+        let idx = self.next_slot % self.gpu_ring.len();
+        self.next_slot = (idx + 1) % self.gpu_ring.len();
+        idx
+    }
+
+    fn blt_into_slot(&self, slot: usize, src_texture: &ID3D11Texture2D) -> Option<()> {
         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -418,7 +797,7 @@ impl GpuNv12Converter {
         let blt_res = unsafe {
             self.video_context.VideoProcessorBlt(
                 &self.processor,
-                &self.output_view,
+                &self.output_views[slot],
                 0,
                 std::slice::from_ref(&stream),
             )
@@ -428,21 +807,63 @@ impl GpuNv12Converter {
         unsafe {
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
         }
-        if blt_res.is_err() {
-            return None;
-        }
+        blt_res.ok()
+    }
+
+    /// Zero-copy GPU path: converts BGRA/HDR desktop texture to NV12 on GPU
+    /// and returns an `Arc<D3d11Texture>` without any PCIe readback or CPU copy.
+    fn convert_gpu(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        src_texture: &ID3D11Texture2D,
+        screen: u8,
+        pts_us: u64,
+        seq: u64,
+    ) -> Option<Frame> {
+        let slot = self.pick_free_slot();
+        self.blt_into_slot(slot, src_texture)?;
+        unsafe { context.Flush() };
+        Some(Frame {
+            width: self.dst_size.0,
+            height: self.dst_size.1,
+            screen,
+            pts_us,
+            seq,
+            color_space: self.color_space,
+            color_range: ColorRange::Limited,
+            data: FrameData::D3d11Nv12 {
+                surface: Arc::clone(&self.gpu_ring[slot]),
+            },
+        })
+    }
+
+    /// CPU readback path using the 2-slot staging ring and scratch buffers.
+    fn convert_cpu(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        src_texture: &ID3D11Texture2D,
+        screen: u8,
+        pts_us: u64,
+        seq: u64,
+        scratch: &mut ScratchPool,
+    ) -> Option<Frame> {
+        let slot = self.pick_free_slot();
+        self.blt_into_slot(slot, src_texture)?;
+        let stg_idx = self.staging_slot;
+        self.staging_slot = (self.staging_slot + 1) % self.staging_ring.len();
+        let staging = &self.staging_ring[stg_idx];
 
         let (dst_w, dst_h) = (self.dst_size.0 as usize, self.dst_size.1 as usize);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
-            context.CopyResource(&self.nv12_staging, &self.nv12_gpu);
+            context.CopyResource(staging, &self.gpu_ring[slot].texture);
             context
-                .Map(&self.nv12_staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
                 .ok()?;
         }
         let _mapped = MappedTexture {
             context,
-            texture: &self.nv12_staging,
+            texture: staging,
         };
         let pitch = map.RowPitch as usize;
         if map.pData.is_null() || pitch < dst_w {
@@ -452,7 +873,7 @@ impl GpuNv12Converter {
         let total_rows = dst_h + uv_rows;
         let bytes = pitch.checked_mul(total_rows)?;
         let raw = unsafe { std::slice::from_raw_parts(map.pData.cast::<u8>(), bytes) };
-        let (y, uv) = copy_nv12_planes(raw, pitch, dst_w, dst_h)?;
+        copy_nv12_planes_into(raw, pitch, dst_w, dst_h, &mut scratch.y, &mut scratch.uv)?;
 
         Some(Frame {
             width: self.dst_size.0,
@@ -460,11 +881,13 @@ impl GpuNv12Converter {
             screen,
             pts_us,
             seq,
+            color_space: self.color_space,
+            color_range: ColorRange::Limited,
             data: FrameData::Nv12 {
                 y_stride: dst_w,
                 uv_stride: dst_w,
-                y,
-                uv,
+                y: std::mem::take(&mut scratch.y),
+                uv: std::mem::take(&mut scratch.uv),
             },
         })
     }
@@ -474,7 +897,7 @@ struct Pipeline {
     duplication: IDXGIOutputDuplication,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    staging: Option<(u32, u32, ID3D11Texture2D)>,
+    staging: Option<(u32, u32, [ID3D11Texture2D; 2], usize)>,
     gpu_nv12: Option<GpuNv12Converter>,
     gpu_nv12_disabled: bool,
     rotation: DXGI_MODE_ROTATION,
@@ -516,9 +939,8 @@ impl Pipeline {
         }
         let target_idx = (screen as usize).min(candidates.len() - 1);
         let (_, adapter, output) = &candidates[target_idx];
-        let output: IDXGIOutput1 = output.cast().at("query IDXGIOutput1")?;
         let (mut device, mut context) = (None, None);
-        // Request VIDEO_SUPPORT first for hardware VideoProcessor BGRA->NV12;
+        // Request VIDEO_SUPPORT first for hardware VideoProcessor BGRA/HDR->NV12;
         // fall back to BGRA_SUPPORT alone if the adapter refuses video support.
         let created = unsafe {
             D3D11CreateDevice(
@@ -554,8 +976,31 @@ impl Pipeline {
         let device = device.ok_or_else(|| CaptureError::message("D3D11 returned no device"))?;
         let context =
             context.ok_or_else(|| CaptureError::message("D3D11 returned no immediate context"))?;
-        let duplication =
-            unsafe { output.DuplicateOutput(&device) }.at("DuplicateOutput for monitor")?;
+        // Enable D3D11 multithread protection so Capture and Encode threads can
+        // safely share GPU NV12 textures without race conditions.
+        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+            let _ = unsafe { mt.SetMultithreadProtected(true) };
+        }
+
+        // Prefer IDXGIOutput5::DuplicateOutput1 so Windows HDR / 10-bit desktops
+        // (R10G10B10A2 / R16G16B16A16_FLOAT) duplicate cleanly without failing.
+        let supported_formats: [DXGI_FORMAT; 3] = [
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ];
+        let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+            match unsafe { output5.DuplicateOutput1(&device, 0, &supported_formats) } {
+                Ok(dup) => dup,
+                Err(_) => {
+                    let output1: IDXGIOutput1 = output.cast().at("query IDXGIOutput1")?;
+                    unsafe { output1.DuplicateOutput(&device) }.at("DuplicateOutput for monitor")?
+                }
+            }
+        } else {
+            let output1: IDXGIOutput1 = output.cast().at("query IDXGIOutput1")?;
+            unsafe { output1.DuplicateOutput(&device) }.at("DuplicateOutput for monitor")?
+        };
         let rotation = unsafe { duplication.GetDesc() }.Rotation;
         Ok(Self {
             duplication,
@@ -568,13 +1013,15 @@ impl Pipeline {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn grab(
         &mut self,
         wait_ms: u32,
         start: Instant,
         seq: u64,
         screen: u8,
-        nv12_cap: Option<(u32, u32)>,
+        cap_target: Option<(u32, u32, CaptureTarget)>,
+        scratch: &mut ScratchPool,
     ) -> Result<Option<Frame>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
@@ -586,13 +1033,10 @@ impl Pipeline {
             result => result.at("AcquireNextFrame")?,
         }
         let acquired = AcquiredFrame(Some(self.duplication.clone()));
-        // After the initial frame, ignore empty wakeups with neither desktop
-        // presentation nor cursor movement.
-        if seq > 0
-            && info.LastPresentTime == 0
-            && info.LastMouseUpdateTime == 0
-            && info.AccumulatedFrames == 0
-        {
+        // After the initial frame, ignore empty wakeups where the desktop image
+        // itself did not update (including hardware-cursor-only updates when
+        // LastPresentTime == 0 && AccumulatedFrames == 0).
+        if seq > 0 && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
             acquired.release().at("ReleaseFrame")?;
             return Ok(None);
         }
@@ -603,10 +1047,10 @@ impl Pipeline {
             let texture = resource
                 .cast::<ID3D11Texture2D>()
                 .at("query desktop texture")?;
-            if let Some((max_w, max_h)) = nv12_cap {
-                self.copy_texture_nv12(&texture, screen, pts_us, seq, max_w, max_h)
+            if let Some((max_w, max_h, target)) = cap_target {
+                self.copy_texture_target(&texture, screen, pts_us, seq, max_w, max_h, target, scratch)
             } else {
-                self.copy_texture(&texture, screen, pts_us, seq)
+                self.copy_texture(&texture, screen, pts_us, seq, scratch)
             }
         })();
         // Unmap and drop the acquired texture before releasing the desktop frame,
@@ -615,7 +1059,8 @@ impl Pipeline {
         copied.map(Some)
     }
 
-    fn copy_texture_nv12(
+    #[allow(clippy::too_many_arguments)]
+    fn copy_texture_target(
         &mut self,
         texture: &ID3D11Texture2D,
         screen: u8,
@@ -623,22 +1068,36 @@ impl Pipeline {
         seq: u64,
         max_w: u32,
         max_h: u32,
+        target: CaptureTarget,
+        scratch: &mut ScratchPool,
     ) -> Result<Frame> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
+        let supported_gpu_fmt = matches!(
+            desc.Format,
+            DXGI_FORMAT_B8G8R8A8_UNORM
+                | DXGI_FORMAT_R10G10B10A2_UNORM
+                | DXGI_FORMAT_R16G16B16A16_FLOAT
+        );
+        if !supported_gpu_fmt || desc.Width == 0 || desc.Height == 0 {
             return Err(CaptureError::message(
-                "expected a nonempty BGRA8 desktop texture",
+                "expected a nonempty BGRA8 or HDR desktop texture",
             ));
         }
-        let unrotated = matches!(
-            self.rotation,
-            DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY
-        );
-        if unrotated && !self.gpu_nv12_disabled {
-            let (dst_w, dst_h) = fit_even_size(desc.Width, desc.Height, max_w, max_h);
+
+        // For CpuI420 (software encoder fallback) with BGRA8 input, go directly
+        // BGRA → I420 to avoid double NV12→I420 conversion.
+        let use_gpu_nv12 = target != CaptureTarget::CpuI420 && !self.gpu_nv12_disabled;
+        if use_gpu_nv12 {
+            let (logical_w, logical_h) =
+                rotated_dimensions((desc.Width as usize, desc.Height as usize), self.rotation)?;
+            let (dst_w, dst_h) = fit_even_size(logical_w as u32, logical_h as u32, max_w, max_h);
+            let color_space = ColorSpace::for_dimensions(dst_w, dst_h);
             let need_rebuild = self.gpu_nv12.as_ref().is_none_or(|c| {
-                c.src_size != (desc.Width, desc.Height) || c.dst_size != (dst_w, dst_h)
+                c.src_size != (desc.Width, desc.Height)
+                    || c.dst_size != (dst_w, dst_h)
+                    || c.rotation != self.rotation
+                    || c.color_space != color_space
             });
             if need_rebuild {
                 self.gpu_nv12 = GpuNv12Converter::create(
@@ -648,24 +1107,97 @@ impl Pipeline {
                     desc.Height,
                     dst_w,
                     dst_h,
+                    self.rotation,
+                    color_space,
                 );
                 if self.gpu_nv12.is_none() {
                     self.gpu_nv12_disabled = true;
                 }
             }
-            if let Some(conv) = &self.gpu_nv12 {
-                if let Some(frame) = conv.convert(&self.context, texture, screen, pts_us, seq) {
+            if let Some(conv) = &mut self.gpu_nv12 {
+                let maybe = match target {
+                    CaptureTarget::D3d11Nv12 => {
+                        conv.convert_gpu(&self.context, texture, screen, pts_us, seq)
+                    }
+                    CaptureTarget::CpuNv12 => {
+                        conv.convert_cpu(&self.context, texture, screen, pts_us, seq, scratch)
+                    }
+                    CaptureTarget::CpuI420 => None,
+                };
+                if let Some(frame) = maybe {
                     return Ok(frame);
                 }
                 self.gpu_nv12 = None;
                 self.gpu_nv12_disabled = true;
             }
         }
-        // Fallback: copy BGRA staging texture and convert+scale to NV12 on multi-core CPU.
-        let bgra = self.copy_texture(texture, screen, pts_us, seq)?;
+
+        // CPU fallback: copy BGRA staging texture and convert+scale on persistent pool.
+        let bgra = self.copy_texture(texture, screen, pts_us, seq, scratch)?;
         let (dst_w, dst_h) = fit_even_size(bgra.width, bgra.height, max_w, max_h);
-        bgra_to_nv12_scaled(&bgra, dst_w, dst_h)
-            .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))
+        let color_space = ColorSpace::for_dimensions(dst_w, dst_h);
+        let out = match target {
+            CaptureTarget::CpuI420 => {
+                bgra_to_i420_scaled_into(
+                    &bgra,
+                    dst_w,
+                    dst_h,
+                    color_space,
+                    &mut scratch.y,
+                    &mut scratch.u,
+                    &mut scratch.v,
+                )
+                .map_err(|_| CaptureError::message("BGRA to I420 conversion failed"))?;
+                let cw = dst_w as usize / 2;
+                Ok(Frame {
+                    width: dst_w,
+                    height: dst_h,
+                    screen,
+                    pts_us,
+                    seq,
+                    color_space,
+                    color_range: ColorRange::Limited,
+                    data: FrameData::I420 {
+                        strides: [dst_w as usize, cw, cw],
+                        planes: [
+                            std::mem::take(&mut scratch.y),
+                            std::mem::take(&mut scratch.u),
+                            std::mem::take(&mut scratch.v),
+                        ],
+                    },
+                })
+            }
+            CaptureTarget::D3d11Nv12 | CaptureTarget::CpuNv12 => {
+                bgra_to_nv12_scaled_into(
+                    &bgra,
+                    dst_w,
+                    dst_h,
+                    color_space,
+                    &mut scratch.y,
+                    &mut scratch.uv,
+                )
+                .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))?;
+                Ok(Frame {
+                    width: dst_w,
+                    height: dst_h,
+                    screen,
+                    pts_us,
+                    seq,
+                    color_space,
+                    color_range: ColorRange::Limited,
+                    data: FrameData::Nv12 {
+                        y_stride: dst_w as usize,
+                        uv_stride: dst_w as usize,
+                        y: std::mem::take(&mut scratch.y),
+                        uv: std::mem::take(&mut scratch.uv),
+                    },
+                })
+            }
+        };
+        if let FrameData::Bgra { pixels, .. } = bgra.data {
+            scratch.bgra = pixels;
+        }
+        out
     }
 
     fn copy_texture(
@@ -674,6 +1206,7 @@ impl Pipeline {
         screen: u8,
         pts_us: u64,
         seq: u64,
+        scratch: &mut ScratchPool,
     ) -> Result<Frame> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
@@ -687,7 +1220,7 @@ impl Pipeline {
         if self
             .staging
             .as_ref()
-            .is_none_or(|(w, h, _)| (*w, *h) != (desc.Width, desc.Height))
+            .is_none_or(|(w, h, _, _)| (*w, *h) != (desc.Width, desc.Height))
         {
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Usage: D3D11_USAGE_STAGING,
@@ -696,17 +1229,26 @@ impl Pipeline {
                 MiscFlags: 0,
                 ..desc
             };
-            let mut staging = None;
+            let mut s0 = None;
+            let mut s1 = None;
             unsafe {
                 self.device
-                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+                    .CreateTexture2D(&staging_desc, None, Some(&mut s0))
             }
-            .at("create desktop staging texture")?;
-            let staging = staging
-                .ok_or_else(|| CaptureError::message("D3D11 returned no staging texture"))?;
-            self.staging = Some((desc.Width, desc.Height, staging));
+            .at("create desktop staging texture 0")?;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut s1))
+            }
+            .at("create desktop staging texture 1")?;
+            let s0 = s0.ok_or_else(|| CaptureError::message("D3D11 returned no staging texture"))?;
+            let s1 = s1.ok_or_else(|| CaptureError::message("D3D11 returned no staging texture"))?;
+            self.staging = Some((desc.Width, desc.Height, [s0, s1], 0));
         }
-        let (_, _, staging) = self.staging.as_ref().unwrap();
+        let (_, _, pair, slot) = self.staging.as_mut().unwrap();
+        let idx = *slot;
+        *slot = (idx + 1) % 2;
+        let staging = &pair[idx];
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             self.context.CopyResource(staging, texture);
@@ -735,16 +1277,25 @@ impl Pipeline {
         // SAFETY: the staging texture remains mapped for this copy. The row
         // pitch comes from D3D11 and the slice ends at the final visible pixel.
         let source = unsafe { std::slice::from_raw_parts(map.pData.cast::<u8>(), bytes) };
-        let pixels = copy_bgra(source, pitch, source_size, (width, height), self.rotation);
+        copy_bgra_into(
+            source,
+            pitch,
+            source_size,
+            (width, height),
+            self.rotation,
+            &mut scratch.bgra,
+        );
         Ok(Frame {
             width: width as u32,
             height: height as u32,
             screen,
             pts_us,
             seq,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Full,
             data: FrameData::Bgra {
                 stride: width * 4,
-                pixels,
+                pixels: std::mem::take(&mut scratch.bgra),
             },
         })
     }
@@ -804,15 +1355,23 @@ fn rotated_dimensions(
     }
 }
 
-fn copy_bgra(
+fn copy_bgra_into(
     source: &[u8],
     pitch: usize,
     (src_width, src_height): (usize, usize),
     (width, height): (usize, usize),
     rotation: DXGI_MODE_ROTATION,
-) -> Vec<u8> {
+    pixels: &mut Vec<u8>,
+) {
     let stride = width * 4;
-    let mut pixels = vec![0; stride * height];
+    let total = stride * height;
+    if pixels.capacity() < total {
+        pixels.clear();
+        pixels.reserve_exact(total);
+    }
+    unsafe {
+        pixels.set_len(total);
+    }
     if matches!(
         rotation,
         DXGI_MODE_ROTATION_UNSPECIFIED | DXGI_MODE_ROTATION_IDENTITY
@@ -834,15 +1393,16 @@ fn copy_bgra(
             }
         }
     }
-    pixels
 }
 
-fn copy_nv12_planes(
+fn copy_nv12_planes_into(
     raw: &[u8],
     pitch: usize,
     dst_w: usize,
     dst_h: usize,
-) -> Option<(Vec<u8>, Vec<u8>)> {
+    y: &mut Vec<u8>,
+    uv: &mut Vec<u8>,
+) -> Option<()> {
     if pitch < dst_w {
         return None;
     }
@@ -856,7 +1416,10 @@ fn copy_nv12_planes(
     let uv_bytes = dst_w.checked_mul(uv_rows)?;
     let uv_offset = pitch.checked_mul(dst_h)?;
 
-    let mut y = Vec::with_capacity(y_bytes);
+    if y.capacity() < y_bytes {
+        y.clear();
+        y.reserve_exact(y_bytes);
+    }
     unsafe {
         let dst = y.as_mut_ptr();
         if pitch == dst_w {
@@ -874,7 +1437,10 @@ fn copy_nv12_planes(
         y.set_len(y_bytes);
     }
 
-    let mut uv = Vec::with_capacity(uv_bytes);
+    if uv.capacity() < uv_bytes {
+        uv.clear();
+        uv.reserve_exact(uv_bytes);
+    }
     unsafe {
         let src = raw.as_ptr().add(uv_offset);
         let dst = uv.as_mut_ptr();
@@ -893,7 +1459,7 @@ fn copy_nv12_planes(
         uv.set_len(uv_bytes);
     }
 
-    Some((y, uv))
+    Some(())
 }
 
 #[cfg(test)]
@@ -914,23 +1480,25 @@ mod tests {
                 raw[(4 + row) * 6 + col] = (100 + row * 10 + col) as u8;
             }
         }
-        let (y, uv) = copy_nv12_planes(&raw, 6, 4, 4).unwrap();
+        let (mut y, mut uv) = (Vec::new(), Vec::new());
+        copy_nv12_planes_into(&raw, 6, 4, 4, &mut y, &mut uv).unwrap();
         assert_eq!(
             y,
             vec![1, 2, 3, 4, 11, 12, 13, 14, 21, 22, 23, 24, 31, 32, 33, 34]
         );
         assert_eq!(uv, vec![100, 101, 102, 103, 110, 111, 112, 113]);
 
-        // Tight pitch == dst_w.
+        // Tight pitch == dst_w (reuses existing buffers).
         let mut tight = y.clone();
         tight.extend_from_slice(&uv);
-        let (y2, uv2) = copy_nv12_planes(&tight, 4, 4, 4).unwrap();
+        let (mut y2, mut uv2) = (Vec::new(), Vec::new());
+        copy_nv12_planes_into(&tight, 4, 4, 4, &mut y2, &mut uv2).unwrap();
         assert_eq!(y2, y);
         assert_eq!(uv2, uv);
 
         // Rejects truncated input or pitch < dst_w.
-        assert!(copy_nv12_planes(&tight[..tight.len() - 1], 4, 4, 4).is_none());
-        assert!(copy_nv12_planes(&tight, 3, 4, 4).is_none());
+        assert!(copy_nv12_planes_into(&tight[..tight.len() - 1], 4, 4, 4, &mut y2, &mut uv2).is_none());
+        assert!(copy_nv12_planes_into(&tight, 3, 4, 4, &mut y2, &mut uv2).is_none());
     }
 
     #[test]
@@ -946,7 +1514,8 @@ mod tests {
             (DXGI_MODE_ROTATION_ROTATE270, (2, 3), [3, 6, 2, 5, 1, 4]),
         ] {
             assert_eq!(rotated_dimensions((3, 2), rotation).unwrap(), dimensions);
-            let pixels = copy_bgra(&source, 16, (3, 2), dimensions, rotation);
+            let mut pixels = Vec::new();
+            copy_bgra_into(&source, 16, (3, 2), dimensions, rotation, &mut pixels);
             assert_eq!(
                 pixels.iter().step_by(4).copied().collect::<Vec<_>>(),
                 expected
