@@ -43,7 +43,7 @@ enum Mode {
     Control,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CaptureOptions {
     fps: u32,
     bitrate_bps: u32,
@@ -52,6 +52,8 @@ struct CaptureOptions {
     max_height: u32,
     /// Requested codec; NVENC HEVC falls back to H.264 software without it.
     codec: nyadesk_core::encode::h264::Codec,
+    /// Selected monitor index (0 = primary).
+    screen: u8,
 }
 
 fn parse_profile(profile: &str) -> std::result::Result<String, String> {
@@ -80,11 +82,12 @@ async fn main() -> Result<()> {
         .context("initialize logging")?;
 
     let options = CaptureOptions {
-        fps: cli.fps.unwrap_or(30),
-        bitrate_bps: cli.bitrate_kbps.unwrap_or(4000) * 1000,
+        fps: cli.fps.unwrap_or(60),
+        bitrate_bps: cli.bitrate_kbps.unwrap_or(8000) * 1000,
         max_width: nyadesk_core::encode::h264::MAX_WIDTH,
         max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
         codec: nyadesk_core::encode::h264::Codec::H264,
+        screen: 0,
     };
     #[cfg(windows)]
     input::init_platform();
