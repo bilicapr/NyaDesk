@@ -42,6 +42,24 @@ type Settings struct {
 	// AllowInsecureHTTP permits plain http to non-loopback signaling servers.
 	// Testing only: device tokens would travel unencrypted.
 	AllowInsecureHTTP bool `json:"allow_insecure_http"`
+	// EnableRelay allows falling back to end-to-end encrypted QUIC over WebSocket relay
+	// when direct UDP hole punching fails (e.g. symmetric NAT). Nil defaults to true.
+	EnableRelay *bool `json:"enable_relay,omitempty"`
+	// RelayURL optionally overrides the base URL used for /v1/relay (defaults to ServerURL).
+	RelayURL string `json:"relay_url,omitempty"`
+}
+
+// RelayEnabled reports whether relay fallback is enabled (defaults to true).
+func (s Settings) RelayEnabled() bool {
+	return s.EnableRelay == nil || *s.EnableRelay
+}
+
+// EffectiveRelayURL returns the base URL for relay fallback.
+func (s Settings) EffectiveRelayURL() string {
+	if s.RelayURL != "" {
+		return strings.TrimRight(s.RelayURL, "/")
+	}
+	return strings.TrimRight(s.ServerURL, "/")
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -60,8 +78,14 @@ func DefaultDataDir(profile string) (string, error) {
 	return base, nil
 }
 
+var DefaultSTUN = []string{
+	"stun.cloudflare.com:3478",
+	"stun.miwifi.com:3478",
+	"stun.l.google.com:19302",
+}
+
 func Load(dir string) (Settings, error) {
-	cfg := Settings{ServerURL: DefaultServer, STUN: []string{"stun.cloudflare.com:3478"}, AllowControl: true, FPS: 60, BitrateKbps: 8000, Resolution: "auto", Codec: "h264"}
+	cfg := Settings{ServerURL: DefaultServer, STUN: append([]string(nil), DefaultSTUN...), AllowControl: true, FPS: 60, BitrateKbps: 8000, Resolution: "auto", Codec: "h264"}
 	b, err := os.ReadFile(filepath.Join(dir, "settings.json"))
 	if err == nil {
 		// Unmarshal keeps defaults (AllowControl, FPS, BitrateKbps) for fields
@@ -86,6 +110,20 @@ func (s Settings) Validate() error {
 		if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
 			if !s.AllowInsecureHTTP {
 				return errors.New("server_url requires HTTPS outside loopback (or enable allow_insecure_http for testing)")
+			}
+		}
+	}
+	if s.RelayURL != "" {
+		ru, err := url.Parse(s.RelayURL)
+		if err != nil || ru.Hostname() == "" || (ru.Scheme != "https" && ru.Scheme != "http") || ru.User != nil || ru.RawQuery != "" || ru.Fragment != "" {
+			return errors.New("relay_url must be an HTTP(S) URL without credentials, query or fragment")
+		}
+		if ru.Scheme == "http" {
+			host := ru.Hostname()
+			if ip := net.ParseIP(host); !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+				if !s.AllowInsecureHTTP {
+					return errors.New("relay_url requires HTTPS outside loopback (or enable allow_insecure_http for testing)")
+				}
 			}
 		}
 	}

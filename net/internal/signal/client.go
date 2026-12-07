@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"nyadesk/net/internal/device"
+	"nyadesk/net/internal/relay"
 )
 
 const maxMessage = 64 << 10
@@ -82,11 +83,12 @@ type Peer struct {
 }
 
 type Client struct {
-	base     string
-	identity *device.Identity
-	http     *http.Client
-	mu       sync.RWMutex
-	conn     *websocket.Conn
+	base      string
+	identity  *device.Identity
+	http      *http.Client
+	mu        sync.RWMutex
+	conn      *websocket.Conn
+	reconnect chan struct{}
 }
 
 func New(server string, identity *device.Identity) *Client {
@@ -105,11 +107,34 @@ func New(server string, identity *device.Identity) *Client {
 	}
 	return &Client{
 		base: strings.TrimRight(server, "/"), identity: identity,
+		reconnect: make(chan struct{}, 1),
 		http: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+}
+
+// ReconnectNow forces the active WebSocket (if any) to reconnect immediately
+// (e.g. after detecting a local network interface change).
+func (c *Client) ReconnectNow() {
+	select {
+	case c.reconnect <- struct{}{}:
+	default:
+	}
+}
+
+// DialRelay opens an authenticated WebSocket binary relay PacketConn for symmetric NAT fallback.
+func (c *Client) DialRelay(ctx context.Context, relayBaseURL, sessionID, role, peerID string) (*relay.PacketConn, net.Addr, error) {
+	token := c.identity.Token(c.base)
+	if token == "" {
+		return nil, nil, &Fault{"TOKEN_INVALID", "device is not registered"}
+	}
+	base := strings.TrimRight(relayBaseURL, "/")
+	if base == "" {
+		base = c.base
+	}
+	return relay.Dial(ctx, c.http, base, token, sessionID, role, peerID)
 }
 
 func (c *Client) Connected() bool {
@@ -250,7 +275,14 @@ func (c *Client) Send(ctx context.Context, to string, payload Payload) error {
 	return writeWS(ctx, conn, Message{Type: "signal", To: to, Payload: &payload})
 }
 
-func writeWS(ctx context.Context, conn *websocket.Conn, m Message) error {
+// hibernationPing matches NyaDesk_SERVER's Cloudflare DO WebSocketRequestResponsePair
+// exact literal '{"type":"ping","t":0}' so heartbeats never wake a hibernated DeviceDO.
+type hibernationPing struct {
+	Type string `json:"type"`
+	Time int64  `json:"t"`
+}
+
+func writeWS(ctx context.Context, conn *websocket.Conn, m any) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return wsjson.Write(ctx, conn, m)
@@ -366,21 +398,35 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			}
 		}
 	}()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
-	var ping int64
+	var pongTimer *time.Timer
+	var pongTimeout <-chan time.Time
+	defer func() {
+		if pongTimer != nil {
+			pongTimer.Stop()
+		}
+	}()
+	pongPending := false
 	for {
 		select {
 		case <-ctx.Done():
 			return true, ctx.Err()
+		case <-c.reconnect:
+			return true, errors.New("network changed; reconnecting signaling")
+		case <-pongTimeout:
+			return true, errors.New("signaling pong timed out")
 		case <-ticker.C:
-			if ping != 0 {
+			if pongPending {
 				return true, errors.New("signaling pong timed out")
 			}
-			ping = time.Now().UnixMilli()
-			if err := writeWS(ctx, conn, Message{Type: "ping", Time: ping}); err != nil {
+			// Send exact '{"type":"ping","t":0}' so Cloudflare DO hibernation auto-responds.
+			if err := writeWS(ctx, conn, hibernationPing{Type: "ping", Time: 0}); err != nil {
 				return true, err
 			}
+			pongPending = true
+			pongTimer = time.NewTimer(5 * time.Second)
+			pongTimeout = pongTimer.C
 		case result := <-incoming:
 			if result.err != nil {
 				return true, result.err
@@ -390,8 +436,11 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 				return true, &Fault{msg.Code, msg.Message}
 			}
 			if msg.Type == "pong" {
-				if msg.Time == ping {
-					ping = 0
+				pongPending = false
+				if pongTimer != nil {
+					pongTimer.Stop()
+					pongTimer = nil
+					pongTimeout = nil
 				}
 				continue
 			}

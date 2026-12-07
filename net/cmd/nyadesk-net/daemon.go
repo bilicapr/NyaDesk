@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,6 +20,7 @@ import (
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/session"
 	"nyadesk/net/internal/signal"
@@ -84,30 +88,37 @@ func (a *daemon) triggerPairingRotate() {
 	}
 }
 
-// pairingLoop keeps an active pairing code ready whenever signaling is online,
-// rotates it immediately after a remote-control session ends, and renews it
-// just before the server's TTL expires so the user never needs to generate one manually.
+// pairingLoop keeps an active pairing code ready on demand (when UI or auto-accept
+// host is attached), rotates it after a remote-control session ends, and applies
+// exponential backoff with jitter on errors/RATE_LIMITED to prevent retry storms.
 func (a *daemon) pairingLoop() {
 	if !a.enableSignal {
 		return
 	}
 	var renewTimer *time.Timer
 	var renewC <-chan time.Time
-	resetRenew := func(expiresAtMs int64) {
+	resetRenew := func(wait time.Duration) {
 		if renewTimer != nil {
 			renewTimer.Stop()
 			renewTimer = nil
 			renewC = nil
 		}
+		if wait <= 0 {
+			return
+		}
+		renewTimer = time.NewTimer(wait)
+		renewC = renewTimer.C
+	}
+	scheduleBeforeExpiry := func(expiresAtMs int64) {
 		if expiresAtMs <= 0 {
+			resetRenew(0)
 			return
 		}
 		wait := time.Until(time.UnixMilli(expiresAtMs)) - 30*time.Second
 		if wait < 30*time.Second {
 			wait = 30 * time.Second
 		}
-		renewTimer = time.NewTimer(wait)
-		renewC = renewTimer.C
+		resetRenew(wait)
 	}
 	defer func() {
 		if renewTimer != nil {
@@ -115,6 +126,7 @@ func (a *daemon) pairingLoop() {
 		}
 	}()
 
+	failures := 0
 	for {
 		forced := false
 		select {
@@ -127,32 +139,47 @@ func (a *daemon) pairingLoop() {
 		a.mu.Lock()
 		client := a.client
 		curExp := a.pairingExpires
+		autoAccept := a.cfg.AutoAccept
 		a.mu.Unlock()
 		if client == nil || !client.Connected() {
 			continue
 		}
+		// Only auto-renew when a local UI or auto-accept Host actually needs a live code.
+		ep := a.endpoint.Load()
+		needCode := ep != nil && (ep.HasRole(ipc.UI) || (ep.HasRole(ipc.Host) && autoAccept))
+		if !forced && !needCode {
+			resetRenew(60 * time.Second)
+			continue
+		}
 		if !forced && curExp > 0 && time.Until(time.UnixMilli(curExp)) > 45*time.Second {
-			resetRenew(curExp)
+			scheduleBeforeExpiry(curExp)
 			continue
 		}
 		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
 		res, err := client.CreatePairing(reqCtx)
 		cancel()
 		if err != nil {
-			a.log.Warn("auto pairing refresh failed", "error", err)
-			// Retry shortly if signaling is still up.
-			if renewTimer != nil {
-				renewTimer.Stop()
+			failures++
+			baseWait := 5 * time.Second
+			if signal.ErrorCode(err) == "RATE_LIMITED" {
+				baseWait = 30 * time.Second
 			}
-			renewTimer = time.NewTimer(5 * time.Second)
-			renewC = renewTimer.C
+			wait := baseWait << min(failures-1, 4)
+			if wait > 120*time.Second {
+				wait = 120 * time.Second
+			}
+			// Add 0-25% jitter so clients behind a shared corporate NAT desynchronize.
+			jitter := time.Duration(rand.Int64N(int64(wait/4) + 1))
+			a.log.Warn("auto pairing refresh failed", "error", err, "retry_in", (wait + jitter).Round(time.Millisecond))
+			resetRenew(wait + jitter)
 			continue
 		}
+		failures = 0
 		a.mu.Lock()
 		a.pairingCode = res.Code
 		a.pairingExpires = res.ExpiresAt
 		a.mu.Unlock()
-		resetRenew(res.ExpiresAt)
+		scheduleBeforeExpiry(res.ExpiresAt)
 		a.Event(ipc.UI, "pairing.updated", map[string]any{
 			"code":       res.Code,
 			"expires_at": res.ExpiresAt,
@@ -163,6 +190,64 @@ func (a *daemon) pairingLoop() {
 func (a *daemon) Broadcast(role string, kind byte, data []byte) {
 	if s := a.endpoint.Load(); s != nil {
 		s.Broadcast(role, kind, data)
+	}
+}
+
+func (a *daemon) BroadcastCoalesced(role string, kind byte, data []byte) {
+	if s := a.endpoint.Load(); s != nil {
+		s.BroadcastCoalesced(role, kind, data)
+	}
+}
+
+func (a *daemon) VideoDropped(role string, data []byte) {
+	if s := a.sessions.Load(); s != nil {
+		s.VideoDropped(role, data)
+	}
+}
+
+// watchNetwork periodically snapshots local interface IPs so a Wi-Fi/Ethernet/VPN
+// switch immediately invalidates stale STUN mappings and kicks signaling reconnect.
+func (a *daemon) watchNetwork(sockets punch.Sockets) {
+	snapshot := func() string {
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return ""
+		}
+		out := make([]string, 0, len(addrs))
+		for _, addr := range addrs {
+			s := addr.String()
+			if strings.HasPrefix(s, "127.") || strings.HasPrefix(s, "::1/") || strings.HasPrefix(s, "fe80:") {
+				continue
+			}
+			out = append(out, s)
+		}
+		slices.Sort(out)
+		return strings.Join(out, ",")
+	}
+	prev := snapshot()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-ticker.C:
+			cur := snapshot()
+			if cur != "" && cur != prev {
+				prev = cur
+				a.log.Info("local network interfaces changed; refreshing STUN and signaling")
+				sockets.InvalidateSTUNCache()
+				a.mu.Lock()
+				stunServers := a.cfg.STUN
+				client := a.client
+				a.mu.Unlock()
+				sockets.WarmSTUN(a.ctx, stunServers)
+				if client != nil {
+					client.ReconnectNow()
+				}
+				a.Event("", "network.changed", map[string]any{"ok": true})
+			}
+		}
 	}
 }
 
@@ -269,6 +354,8 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 						Codec:             cfg.Codec,
 						ActivePairingCode: pairCode,
 						UIOnline:          uiOnline,
+						RelayEnabled:      cfg.RelayEnabled(),
+						RelayURL:          cfg.EffectiveRelayURL(),
 					})
 			}
 		}
@@ -320,9 +407,11 @@ func (a *daemon) update(params json.RawMessage) error {
 		AllowControl *bool     `json:"allow_control"`
 		FPS          *int      `json:"fps"`
 		BitrateKbps  *int      `json:"bitrate_kbps"`
-		Resolution   *string   `json:"resolution"`
-		Codec        *string   `json:"codec"`
-		AllowInsecureHTTP *bool `json:"allow_insecure_http"`
+		Resolution        *string   `json:"resolution"`
+		Codec             *string   `json:"codec"`
+		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
+		EnableRelay       *bool     `json:"enable_relay"`
+		RelayURL          *string   `json:"relay_url"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
@@ -357,6 +446,13 @@ func (a *daemon) update(params json.RawMessage) error {
 	if p.AllowInsecureHTTP != nil {
 		next.AllowInsecureHTTP = *p.AllowInsecureHTTP
 	}
+	if p.EnableRelay != nil {
+		v := *p.EnableRelay
+		next.EnableRelay = &v
+	}
+	if p.RelayURL != nil {
+		next.RelayURL = strings.TrimRight(*p.RelayURL, "/")
+	}
 	if err := next.Save(a.dir); err != nil {
 		return err
 	}
@@ -385,6 +481,9 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 	success := struct{}{}
 	switch req.Method {
 	case "hello", "device.info":
+		if req.Method == "hello" && (role == ipc.UI || (role == ipc.Host && cfg.AutoAccept)) && pairCode == "" && client != nil && client.Connected() {
+			a.triggerPairingRotate()
+		}
 		result := map[string]any{"device_id": a.id.ID, "name": a.name, "platform": runtime.GOOS, "version": version, "server_connected": client != nil && client.Connected()}
 		if req.Method == "device.info" {
 			result["server_url"] = cfg.ServerURL
@@ -396,6 +495,8 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["resolution"] = cfg.Resolution
 			result["codec"] = cfg.Codec
 			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
+			result["enable_relay"] = cfg.RelayEnabled()
+			result["relay_url"] = cfg.RelayURL
 			result["pairing_code"] = pairCode
 			result["pairing_expires_at"] = pairExp
 		}
@@ -462,7 +563,10 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 		if sm == nil {
 			return fail("SIGNAL_REJECTED", "session manager is starting")
 		}
-		id, err := sm.Start(client, p.ID, a.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, a.name, friendlyPlatform(), cfg.STUN)
+		id, err := sm.Start(client, p.ID, a.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, a.name, friendlyPlatform(), cfg.STUN, session.StartOption{
+			RelayEnabled: cfg.RelayEnabled(),
+			RelayURL:     cfg.EffectiveRelayURL(),
+		})
 		if err != nil {
 			return f("SIGNAL_REJECTED", err)
 		}

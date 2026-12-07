@@ -66,7 +66,26 @@ func Query(ctx context.Context, socket Socket, family, server string) (netip.Add
 	if len(ips) == 0 {
 		return netip.AddrPort{}, errors.New("no STUN server address for " + family)
 	}
-	remote := netip.AddrPortFrom(ips[0].Unmap(), uint16(port))
+	maxIPs := len(ips)
+	if maxIPs > 2 {
+		maxIPs = 2
+	}
+	var lastErr error
+	for _, rawIP := range ips[:maxIPs] {
+		remote := netip.AddrPortFrom(rawIP.Unmap(), uint16(port))
+		mapped, err := queryAddr(ctx, socket, family, remote)
+		if err == nil {
+			return mapped, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return netip.AddrPort{}, lastErr
+}
+
+func queryAddr(ctx context.Context, socket Socket, family string, remote netip.AddrPort) (netip.AddrPort, error) {
 	msg, err := pion.Build(pion.TransactionID, pion.BindingRequest)
 	if err != nil {
 		return netip.AddrPort{}, err
@@ -74,7 +93,7 @@ func Query(ctx context.Context, socket Socket, family, server string) (netip.Add
 	replies, stop := socket.WatchSTUN(msg.TransactionID, remote)
 	defer stop()
 	// Retransmit the same Binding transaction if a datagram was lost.
-	for _, timeout := range []time.Duration{400 * time.Millisecond, 800 * time.Millisecond, 1600 * time.Millisecond} {
+	for _, timeout := range []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, 1000 * time.Millisecond} {
 		if err := ctx.Err(); err != nil {
 			return netip.AddrPort{}, err
 		}
@@ -100,4 +119,43 @@ func Query(ctx context.Context, socket Socket, family, server string) (netip.Add
 		}
 	}
 	return netip.AddrPort{}, fmt.Errorf("STUN Binding response timed out from %s", remote)
+}
+
+// QueryAny queries all STUN servers concurrently and returns the first valid mapping.
+func QueryAny(ctx context.Context, socket Socket, family string, servers []string) (netip.AddrPort, error) {
+	if len(servers) == 0 {
+		return netip.AddrPort{}, errors.New("no STUN servers configured")
+	}
+	if len(servers) == 1 {
+		return Query(ctx, socket, family, servers[0])
+	}
+	qctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type res struct {
+		addr netip.AddrPort
+		err  error
+	}
+	ch := make(chan res, len(servers))
+	for _, srv := range servers {
+		go func(server string) {
+			a, err := Query(qctx, socket, family, server)
+			ch <- res{a, err}
+		}(srv)
+	}
+	var lastErr error
+	for range servers {
+		select {
+		case <-ctx.Done():
+			return netip.AddrPort{}, ctx.Err()
+		case r := <-ch:
+			if r.err == nil && r.addr.IsValid() {
+				return r.addr, nil
+			}
+			lastErr = r.err
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("all STUN queries failed")
+	}
+	return netip.AddrPort{}, lastErr
 }

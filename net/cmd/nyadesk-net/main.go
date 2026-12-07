@@ -96,6 +96,9 @@ func run() error {
 		return fmt.Errorf("open UDP sockets: %w", err)
 	}
 	defer sockets.Close()
+	// Pre-warm STUN mappings asynchronously so the first connection does not stall on STUN.
+	sockets.WarmSTUN(ctx, cfg.STUN)
+	go app.watchNetwork(sockets)
 	transport, err := quicx.New(ctx, sockets, id)
 	if err != nil {
 		return fmt.Errorf("start QUIC listeners: %w", err)

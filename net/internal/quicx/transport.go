@@ -30,6 +30,9 @@ const streamTimeout = 5 * time.Second
 var ErrPeerIdentity = errors.New("TLS certificate does not match the signaled peer identity")
 var ErrAuth = errors.New("QUIC session authorization failed")
 
+type Handshake = handshake
+type Expected = expected
+
 type handshake struct {
 	conn    *quic.Conn
 	stream  *quic.Stream
@@ -113,7 +116,7 @@ func (t *Transport) Close() {
 func quicConfig(server bool) *quic.Config {
 	streams := int64(-1)
 	if server {
-		streams = 3
+		streams = 16
 	}
 	return &quic.Config{
 		HandshakeIdleTimeout:           3 * time.Second,
@@ -122,10 +125,10 @@ func quicConfig(server bool) *quic.Config {
 		MaxIncomingStreams:             streams,
 		MaxIncomingUniStreams:          -1,
 		Allow0RTT:                      false,
-		InitialStreamReceiveWindow:     4 << 20,
-		MaxStreamReceiveWindow:         16 << 20,
-		InitialConnectionReceiveWindow: 8 << 20,
-		MaxConnectionReceiveWindow:     32 << 20,
+		InitialStreamReceiveWindow:     512 << 10,
+		MaxStreamReceiveWindow:         2 << 20,
+		InitialConnectionReceiveWindow: 1 << 20,
+		MaxConnectionReceiveWindow:     4 << 20,
 	}
 }
 
@@ -216,6 +219,89 @@ func (t *Transport) Dial(ctx context.Context, addr netip.AddrPort, id string, pe
 	cfg.InsecureSkipVerify = true
 	cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error { return checkPin(raw, peer) }
 	return t.sockets.For(addr).Transport.Dial(ctx, net.UDPAddrFromAddrPort(addr), cfg, quicConfig(false))
+}
+
+// DialPacketConn dials a peer over a custom net.PacketConn (e.g. WebSocket UDP relay)
+// using the exact same TLS 1.3 + SPKI pinning and QUIC configuration as direct UDP.
+func (t *Transport) DialPacketConn(ctx context.Context, pc net.PacketConn, remote net.Addr, id string, peer PeerIdentity) (*quic.Conn, func(), error) {
+	cfg := t.tlsConfig(false)
+	cfg.ServerName = id + sniSuffix
+	cfg.InsecureSkipVerify = true
+	cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error { return checkPin(raw, peer) }
+	tr := &quic.Transport{Conn: pc}
+	conn, err := tr.Dial(ctx, remote, cfg, quicConfig(false))
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		return nil, nil, err
+	}
+	cleanup := func() {
+		_ = tr.Close()
+		_ = pc.Close()
+	}
+	return conn, cleanup, nil
+}
+
+// AcceptPacketConn accepts a single expected session over a custom net.PacketConn
+// (e.g. WebSocket UDP relay) with full TLS 1.3 + SPKI identity pinning and stream 0 auth read.
+func (t *Transport) AcceptPacketConn(ctx context.Context, pc net.PacketConn, id string, peer PeerIdentity) (handshake, func(), error) {
+	cfg := t.tlsConfig(true)
+	cfg.VerifyPeerCertificate = func(raw [][]byte, _ [][]*x509.Certificate) error {
+		return checkPin(raw, peer)
+	}
+	tr := &quic.Transport{Conn: pc}
+	l, err := tr.Listen(cfg, quicConfig(true))
+	if err != nil {
+		_ = tr.Close()
+		_ = pc.Close()
+		return handshake{}, nil, err
+	}
+	cleanup := func() {
+		_ = l.Close()
+		_ = tr.Close()
+		_ = pc.Close()
+	}
+	c, err := l.Accept(ctx)
+	if err != nil {
+		cleanup()
+		return handshake{}, nil, err
+	}
+	// Stop accepting any additional connections on this single-session relay listener.
+	_ = l.Close()
+	streamCtx, cancel := context.WithTimeout(ctx, streamTimeout)
+	defer cancel()
+	stream, err := c.AcceptStream(streamCtx)
+	if err != nil {
+		c.CloseWithError(1, "authorization failed")
+		cleanup()
+		return handshake{}, nil, err
+	}
+	if stream.StreamID() != 0 {
+		c.CloseWithError(1, "authorization failed")
+		cleanup()
+		return handshake{}, nil, ErrAuth
+	}
+	stream.SetReadDeadline(time.Now().Add(streamTimeout))
+	r := lineReader(stream)
+	var req controlMessage
+	if err := readJSON(r, &req); err != nil {
+		c.CloseWithError(1, "authorization failed")
+		cleanup()
+		return handshake{}, nil, err
+	}
+	stream.SetReadDeadline(time.Time{})
+	if req.Type != "auth" || req.SessionID != id {
+		c.CloseWithError(1, "authorization failed")
+		cleanup()
+		return handshake{}, nil, ErrAuth
+	}
+	state := c.ConnectionState().TLS
+	if len(state.PeerCertificates) != 1 || verifyIdentity(state.PeerCertificates[0], peer) != nil {
+		c.CloseWithError(1, "authorization failed")
+		cleanup()
+		return handshake{}, nil, ErrPeerIdentity
+	}
+	return handshake{conn: c, stream: stream, reader: r, request: req}, cleanup, nil
 }
 
 func (t *Transport) Expect(id string, peer PeerIdentity) (*expected, func()) {

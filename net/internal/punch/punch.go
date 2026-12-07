@@ -15,7 +15,11 @@ import (
 	"nyadesk/net/internal/stun"
 )
 
-const MaxCandidates = 16
+const (
+	MaxCandidates = 24
+	stunCacheTTL  = 60 * time.Second
+	probeGrace    = 60 * time.Millisecond
+)
 
 var (
 	magic      = [4]byte{0x0e, 0x59, 0, 0}
@@ -52,6 +56,31 @@ type Socket struct {
 	mu           sync.Mutex
 	transactions map[[12]byte]watchSTUN
 	probes       map[uint64]chan netip.AddrPort
+	cachedSTUN   netip.AddrPort
+	cachedAt     time.Time
+}
+
+func (s *Socket) getCachedSTUN() (netip.AddrPort, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cachedSTUN.IsValid() && time.Since(s.cachedAt) < stunCacheTTL {
+		return s.cachedSTUN, true
+	}
+	return netip.AddrPort{}, false
+}
+
+func (s *Socket) setCachedSTUN(addr netip.AddrPort) {
+	s.mu.Lock()
+	s.cachedSTUN = addr
+	s.cachedAt = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *Socket) invalidateSTUN() {
+	s.mu.Lock()
+	s.cachedSTUN = netip.AddrPort{}
+	s.cachedAt = time.Time{}
+	s.mu.Unlock()
 }
 
 func Listen(family string, port int) (*Socket, error) {
@@ -190,57 +219,62 @@ func (s Sockets) For(addr netip.AddrPort) *Socket {
 	return s.IPv6
 }
 
-func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidate {
-	var result []signal.Candidate
-	seen := make(map[string]bool)
-	add := func(addr netip.AddrPort, family, kind string) {
-		if seen[addr.String()] || len(result) >= MaxCandidates {
-			return
-		}
-		seen[addr.String()] = true
-		result = append(result, signal.Candidate{Addr: addr.String(), Family: family, Type: kind})
+// WarmSTUN queries STUN servers concurrently in the background to populate the
+// socket mapping cache before the first session starts.
+func (s Sockets) WarmSTUN(ctx context.Context, servers []string) {
+	if len(servers) == 0 {
+		return
 	}
-	// Query both families concurrently on their QUIC sockets. Reserve candidate slots for mappings.
-	type mapping struct {
-		addr   netip.AddrPort
-		family string
-	}
-	all := s.all()
-	mappings := make(chan mapping, len(all))
-	for _, socket := range all {
+	for _, socket := range s.all() {
 		go func(socket *Socket) {
+			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
 			family := "ip4"
 			if socket.Family == "ipv6" {
 				family = "ip6"
 			}
-			m := mapping{family: socket.Family}
-			for _, server := range servers {
-				if ctx.Err() != nil {
-					break
-				}
-				if addr, err := stun.Query(ctx, socket, family, server); err == nil {
-					m.addr = addr
-					break
-				}
+			if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
+				socket.setCachedSTUN(addr)
 			}
-			mappings <- m
 		}(socket)
 	}
-	for range all {
-		m := <-mappings
-		if m.addr.IsValid() {
-			add(m.addr, m.family, "srflx")
+}
+
+// InvalidateSTUNCache clears cached STUN mappings (e.g. after a local network change).
+func (s Sockets) InvalidateSTUNCache() {
+	for _, socket := range s.all() {
+		socket.invalidateSTUN()
+	}
+}
+
+func isVirtualOrDeprioritizedIP(ip netip.Addr) bool {
+	// Deprioritize carrier-grade NAT (100.64.0.0/10), Docker/WSL/Hyper-V typical private ranges,
+	// or ULA IPv6 (fc00::/7) relative to globally routable addresses, without rejecting them outright.
+	if ip.Is6() {
+		b := ip.As16()
+		return (b[0] & 0xfe) == 0xfc // fc00::/7 ULA
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		// 172.16.0.0/12 (Docker/WSL2/Hyper-V default vSwitch) or 100.64.0.0/10 (Tailscale/CGNAT)
+		if b[0] == 172 && b[1] >= 16 && b[1] <= 31 {
+			return true
+		}
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return true
 		}
 	}
+	return false
+}
+
+func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 	addrs, _ := net.InterfaceAddrs()
-	for _, socket := range all {
-		port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
-		loop := netip.IPv6Loopback()
-		if socket.Family == "ipv4" {
-			loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
-		}
-		add(netip.AddrPortFrom(loop, port), socket.Family, "host")
+	all := s.all()
+	var deprioritized []struct {
+		addr   netip.AddrPort
+		family string
 	}
+	// First pass: globally routable & primary LAN host addresses.
 	for _, socket := range all {
 		port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
 		for _, a := range addrs {
@@ -252,9 +286,122 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 			if !ip.IsGlobalUnicast() || (socket.Family == "ipv4") != ip.Is4() {
 				continue
 			}
-			add(netip.AddrPortFrom(ip, port), socket.Family, "host")
+			ap := netip.AddrPortFrom(ip, port)
+			if isVirtualOrDeprioritizedIP(ip) {
+				deprioritized = append(deprioritized, struct {
+					addr   netip.AddrPort
+					family string
+				}{ap, socket.Family})
+				continue
+			}
+			add(ap, socket.Family, "host")
 		}
 	}
+	// Second pass: virtual/VPN/ULA host addresses.
+	for _, d := range deprioritized {
+		add(d.addr, d.family, "host")
+	}
+	// Last pass: loopback (kept for local selftest/E2E, never crowding out real LAN/srflx).
+	for _, socket := range all {
+		port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
+		loop := netip.IPv6Loopback()
+		if socket.Family == "ipv4" {
+			loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		}
+		add(netip.AddrPortFrom(loop, port), socket.Family, "host")
+	}
+}
+
+// GatherStream immediately returns cached srflx + local host candidates (non-blocking)
+// and concurrently refreshes STUN mappings in the background, invoking onCandidate
+// for any newly discovered srflx candidate (Trickle ICE).
+func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate func(signal.Candidate)) []signal.Candidate {
+	var result []signal.Candidate
+	seen := make(map[string]bool)
+	add := func(addr netip.AddrPort, family, kind string) {
+		if seen[addr.String()] || len(result) >= MaxCandidates {
+			return
+		}
+		seen[addr.String()] = true
+		result = append(result, signal.Candidate{Addr: addr.String(), Family: family, Type: kind})
+	}
+	all := s.all()
+	var needSTUN []*Socket
+	for _, socket := range all {
+		if cached, ok := socket.getCachedSTUN(); ok {
+			add(cached, socket.Family, "srflx")
+		} else if len(servers) > 0 {
+			needSTUN = append(needSTUN, socket)
+		}
+	}
+	s.localHostCandidates(add)
+
+	if len(needSTUN) > 0 && onCandidate != nil {
+		for _, socket := range needSTUN {
+			go func(socket *Socket) {
+				qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+				defer cancel()
+				family := "ip4"
+				if socket.Family == "ipv6" {
+					family = "ip6"
+				}
+				if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
+					socket.setCachedSTUN(addr)
+					onCandidate(signal.Candidate{Addr: addr.String(), Family: socket.Family, Type: "srflx"})
+				}
+			}(socket)
+		}
+	}
+	return result
+}
+
+func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidate {
+	var result []signal.Candidate
+	seen := make(map[string]bool)
+	add := func(addr netip.AddrPort, family, kind string) {
+		if seen[addr.String()] || len(result) >= MaxCandidates {
+			return
+		}
+		seen[addr.String()] = true
+		result = append(result, signal.Candidate{Addr: addr.String(), Family: family, Type: kind})
+	}
+	// Query both families concurrently on their QUIC sockets (using cache when fresh).
+	type mapping struct {
+		addr   netip.AddrPort
+		family string
+	}
+	all := s.all()
+	var pending int
+	mappings := make(chan mapping, len(all))
+	for _, socket := range all {
+		if cached, ok := socket.getCachedSTUN(); ok {
+			add(cached, socket.Family, "srflx")
+			continue
+		}
+		if len(servers) == 0 {
+			continue
+		}
+		pending++
+		go func(socket *Socket) {
+			family := "ip4"
+			if socket.Family == "ipv6" {
+				family = "ip6"
+			}
+			m := mapping{family: socket.Family}
+			if addr, err := stun.QueryAny(ctx, socket, family, servers); err == nil && addr.IsValid() {
+				socket.setCachedSTUN(addr)
+				m.addr = addr
+			}
+			mappings <- m
+		}(socket)
+	}
+	for range pending {
+		m := <-mappings
+		if m.addr.IsValid() {
+			add(m.addr, m.family, "srflx")
+		}
+	}
+	s.localHostCandidates(add)
 	return result
 }
 
@@ -272,8 +419,24 @@ func CandidateAddr(candidate signal.Candidate) (netip.AddrPort, error) {
 	return a, nil
 }
 
-// Probe exchanges bounded datagrams on every compatible candidate. A short grace
-// period lets both peers receive a probe and gives IPv6 priority for QUIC dialing.
+func orderEndpoints(received []netip.AddrPort) []netip.AddrPort {
+	ordered := make([]netip.AddrPort, 0, len(received))
+	for _, a := range received {
+		if a.Addr().Is6() {
+			ordered = append(ordered, a)
+		}
+	}
+	for _, a := range received {
+		if a.Addr().Is4() {
+			ordered = append(ordered, a)
+		}
+	}
+	return ordered
+}
+
+// Probe exchanges bounded datagrams on every compatible candidate. Returns
+// immediately once an IPv6 candidate responds (or when no IPv6 targets exist),
+// and otherwise waits a short grace period (60ms) to give IPv6 priority.
 func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candidate, updates <-chan signal.Candidate) ([]netip.AddrPort, error) {
 	incoming := make(chan netip.AddrPort, 32)
 	for _, socket := range s.all() {
@@ -281,11 +444,15 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 	}
 	var targets []netip.AddrPort
 	seen := make(map[netip.AddrPort]bool)
+	hasIPv6Target := false
 	add := func(c signal.Candidate) {
 		a, err := CandidateAddr(c)
 		if err == nil && s.For(a) != nil && !seen[a] && len(targets) < MaxCandidates {
 			seen[a] = true
 			targets = append(targets, a)
+			if a.Addr().Is6() {
+				hasIPv6Target = true
+			}
 		}
 	}
 	for _, c := range candidates {
@@ -299,13 +466,23 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 		}
 	}
 	round()
-	ticker := time.NewTicker(120 * time.Millisecond)
+	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	var grace <-chan time.Time
+	var graceTimer *time.Timer
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
 	var received []netip.AddrPort
 	for {
 		select {
 		case <-ctx.Done():
+			// Preserve any working endpoints already discovered before the deadline expired.
+			if len(received) > 0 {
+				return orderEndpoints(received), nil
+			}
 			if len(targets) == 0 {
 				return nil, ErrEmpty
 			}
@@ -345,25 +522,19 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 			}
 			received = append(received, from)
 			send(from)
+			// Return immediately if we already got an IPv6 probe or if no IPv6 targets exist;
+			// wait at most 60ms otherwise to let an IPv6 probe catch up.
+			if from.Addr().Is6() || !hasIPv6Target {
+				round()
+				return orderEndpoints(received), nil
+			}
 			if grace == nil {
-				timer := time.NewTimer(250 * time.Millisecond)
-				defer timer.Stop()
-				grace = timer.C
+				graceTimer = time.NewTimer(probeGrace)
+				grace = graceTimer.C
 			}
 		case <-grace:
 			round()
-			var ordered []netip.AddrPort
-			for _, a := range received {
-				if a.Addr().Is6() {
-					ordered = append(ordered, a)
-				}
-			}
-			for _, a := range received {
-				if a.Addr().Is4() {
-					ordered = append(ordered, a)
-				}
-			}
-			return ordered, nil
+			return orderEndpoints(received), nil
 		}
 	}
 }

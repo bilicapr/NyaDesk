@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"strconv"
 	"sync"
 	"time"
@@ -36,6 +37,15 @@ const (
 
 var supportedCaps = []string{capBinInput, capDeflateCtrl}
 
+var ErrVideoWriteTimeout = errors.New("QUIC video write timed out")
+
+var flateWriterPool = sync.Pool{
+	New: func() any {
+		fw, _ := flate.NewWriter(io.Discard, flate.BestSpeed)
+		return fw
+	},
+}
+
 type Permission struct {
 	View    bool `json:"view"`
 	Control bool `json:"control"`
@@ -48,6 +58,7 @@ type controlMessage struct {
 	Permission *Permission     `json:"permission,omitempty"`
 	Reason     string          `json:"reason,omitempty"`
 	Time       int64           `json:"t,omitempty"`
+	RTTMs      float64         `json:"rtt_ms,omitempty"`
 	Data       json.RawMessage `json:"data,omitempty"`
 	Caps       []string        `json:"caps,omitempty"`
 	Compressed string          `json:"z,omitempty"`
@@ -65,7 +76,13 @@ type Session struct {
 	videoWriteBuf []byte
 	input         *quic.Stream
 	controlMu     sync.Mutex
+	onClose       func()
+	closeOnce     sync.Once
 }
+
+// SetCleanup registers an optional callback invoked when the session is closed
+// (e.g. to release a per-session relay quic.Transport and PacketConn).
+func (s *Session) SetCleanup(fn func()) { s.onClose = fn }
 
 func intersectCaps(offered []string) []string {
 	if len(offered) == 0 {
@@ -203,9 +220,23 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 	}, nil
 }
 
-func (s *Session) Close() { s.Conn.CloseWithError(0, "session closed") }
+func (s *Session) Close() {
+	s.closeOnce.Do(func() {
+		s.Conn.CloseWithError(0, "session closed")
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
+}
 
-func (s *Session) CloseFailure(reason string) { s.Conn.CloseWithError(1, reason) }
+func (s *Session) CloseFailure(reason string) {
+	s.closeOnce.Do(func() {
+		s.Conn.CloseWithError(1, reason)
+		if s.onClose != nil {
+			s.onClose()
+		}
+	})
+}
 
 func (s *Session) WriteVideo(data []byte) error {
 	if s.client || len(data) < ipc.VideoHeader || len(data) >= ipc.MaxFrame {
@@ -213,14 +244,21 @@ func (s *Session) WriteVideo(data []byte) error {
 	}
 	s.video.SetWriteDeadline(time.Now().Add(streamTimeout))
 	need := 4 + len(data)
-	if cap(s.videoWriteBuf) < need {
+	if cap(s.videoWriteBuf) < need || (cap(s.videoWriteBuf) > 2<<20 && need < 256<<10) {
 		s.videoWriteBuf = make([]byte, need)
 	} else {
 		s.videoWriteBuf = s.videoWriteBuf[:need]
 	}
 	binary.LittleEndian.PutUint32(s.videoWriteBuf[:4], uint32(len(data)))
 	copy(s.videoWriteBuf[4:], data)
-	return ipc.WriteAll(s.video, s.videoWriteBuf)
+	if err := ipc.WriteAll(s.video, s.videoWriteBuf); err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return fmt.Errorf("%w: %v", ErrVideoWriteTimeout, err)
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *Session) ReadVideo(deliver func([]byte)) error {
@@ -246,7 +284,7 @@ type inputMessage struct {
 	Event json.RawMessage `json:"event"`
 }
 
-type wireInputEvent struct {
+type InputEvent struct {
 	Kind   string   `json:"kind"`
 	Code   *uint16  `json:"code,omitempty"`
 	Button *uint8   `json:"button,omitempty"`
@@ -256,13 +294,18 @@ type wireInputEvent struct {
 	Screen *uint8   `json:"screen,omitempty"`
 	DX     *float64 `json:"dx,omitempty"`
 	DY     *float64 `json:"dy,omitempty"`
+	Text   *string  `json:"text,omitempty"`
 }
 
 func encodeBinaryInput(event json.RawMessage, buf *[6]byte) ([]byte, bool) {
-	var in wireInputEvent
+	var in InputEvent
 	if json.Unmarshal(event, &in) != nil {
 		return nil, false
 	}
+	return encodeBinaryInputStruct(&in, buf)
+}
+
+func encodeBinaryInputStruct(in *InputEvent, buf *[6]byte) ([]byte, bool) {
 	switch in.Kind {
 	case "mouse_move":
 		if in.Screen == nil || in.X == nil || in.Y == nil {
@@ -396,6 +439,29 @@ func (s *Session) WriteInput(event json.RawMessage) error {
 	return writeJSON(s.input, inputMessage{event})
 }
 
+// WriteInputEvent avoids redundant JSON unmarshaling when the caller has already
+// parsed and validated the InputEvent struct.
+func (s *Session) WriteInputEvent(in *InputEvent, raw json.RawMessage) error {
+	if !s.client || !s.Permission.Control || s.input == nil {
+		return ErrAuth
+	}
+	s.input.SetWriteDeadline(time.Now().Add(streamTimeout))
+	if s.binInput && in != nil {
+		var buf [6]byte
+		if frame, ok := encodeBinaryInputStruct(in, &buf); ok {
+			return ipc.WriteAll(s.input, frame)
+		}
+	}
+	if len(raw) == 0 && in != nil {
+		var err error
+		raw, err = json.Marshal(in)
+		if err != nil {
+			return err
+		}
+	}
+	return writeJSON(s.input, inputMessage{raw})
+}
+
 func (s *Session) ReadInput(ctx context.Context, deliver func(json.RawMessage)) error {
 	stream, err := s.Conn.AcceptStream(ctx)
 	if err != nil {
@@ -431,17 +497,21 @@ func compressControl(data []byte) (string, bool) {
 		return "", false
 	}
 	var buf bytes.Buffer
-	fw, err := flate.NewWriter(&buf, flate.BestSpeed)
-	if err != nil {
-		return "", false
-	}
+	fw := flateWriterPool.Get().(*flate.Writer)
+	fw.Reset(&buf)
 	if _, err := fw.Write(data); err != nil {
 		_ = fw.Close()
+		fw.Reset(io.Discard)
+		flateWriterPool.Put(fw)
 		return "", false
 	}
 	if err := fw.Close(); err != nil {
+		fw.Reset(io.Discard)
+		flateWriterPool.Put(fw)
 		return "", false
 	}
+	fw.Reset(io.Discard)
+	flateWriterPool.Put(fw)
 	b64 := base64.StdEncoding.EncodeToString(buf.Bytes())
 	if len(b64) >= len(data) {
 		return "", false
@@ -486,23 +556,35 @@ func (s *Session) SendControl(data json.RawMessage) error {
 
 // ServeControl responds to application heartbeats and forwards control messages
 // on stream 0. On the client side it also sends periodic pings every second so
-// live RTT measurements stay fresh throughout the session.
+// live RTT measurements stay fresh throughout the session (including when RTT > 1s),
+// and piggybacks the measured RTT to the host so the host can drive ABR.
 func (s *Session) ServeControl(onPong func(time.Duration), onControl func(json.RawMessage)) error {
 	var (
-		pingMu sync.Mutex
-		sent   time.Time
-		sentMs int64
-		stop   = make(chan struct{})
+		pingMu     sync.Mutex
+		sentPings  = make(map[int64]time.Time, 8)
+		lastSentMs int64
+		lastRTTMs  float64
+		stop       = make(chan struct{})
 	)
 	defer close(stop)
 	sendPing := func() error {
 		now := time.Now()
 		ms := now.UnixMilli()
 		pingMu.Lock()
-		sent = now
-		sentMs = ms
+		if ms <= lastSentMs {
+			ms = lastSentMs + 1
+		}
+		lastSentMs = ms
+		// Prune stale unacked pings (>15s) to keep map bounded.
+		for k, t := range sentPings {
+			if now.Sub(t) > 15*time.Second {
+				delete(sentPings, k)
+			}
+		}
+		sentPings[ms] = now
+		rtt := lastRTTMs
 		pingMu.Unlock()
-		return s.writeControl(controlMessage{Type: "ping", Time: ms})
+		return s.writeControl(controlMessage{Type: "ping", Time: ms, RTTMs: rtt})
 	}
 	if s.client {
 		if err := sendPing(); err != nil {
@@ -532,14 +614,19 @@ func (s *Session) ServeControl(onPong func(time.Duration), onControl func(json.R
 		}
 		switch msg.Type {
 		case "ping":
+			if !s.client && msg.RTTMs > 0 && onPong != nil {
+				onPong(time.Duration(msg.RTTMs * float64(time.Millisecond)))
+			}
 			if err := s.writeControl(controlMessage{Type: "pong", Time: msg.Time}); err != nil {
 				return err
 			}
 		case "pong":
 			pingMu.Lock()
-			if !sent.IsZero() && msg.Time == sentMs {
-				d := time.Since(sent)
-				sent = time.Time{}
+			sentAt, ok := sentPings[msg.Time]
+			if ok {
+				delete(sentPings, msg.Time)
+				d := time.Since(sentAt)
+				lastRTTMs = float64(d.Microseconds()) / 1000.0
 				pingMu.Unlock()
 				if onPong != nil {
 					onPong(d)
