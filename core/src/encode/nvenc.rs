@@ -120,6 +120,12 @@ impl NvencEncoder {
         self.force_idr = true;
     }
 
+    /// Bitrate programmed into the NVENC session. `reconfigure` applies live
+    /// through `nvEncReconfigureEncoder`, so this tracks the latest target.
+    pub fn applied_bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
     pub fn reconfigure(&mut self, bitrate_bps: u32, fps: u32) {
         if self.bitrate_bps == bitrate_bps && self.fps == fps {
             return;

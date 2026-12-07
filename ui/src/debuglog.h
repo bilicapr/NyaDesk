@@ -43,6 +43,7 @@ struct UiPerfSnapshot {
     int queueLen = 0;
     quint64 dropKfCount = 0;
     quint64 dropOvfCount = 0;
+    quint64 dropIdrCount = 0; // 等 IDR 期间丢弃（参考链已断，非真实溢出）
     bool hwDecode = false;
     QString codec;
     QString resolution;

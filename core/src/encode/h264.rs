@@ -201,6 +201,20 @@ impl H264Encoder {
     pub fn prefers_i420(&self) -> bool {
         !self.hardware
     }
+
+    /// Bitrate the backend is actually running with. NVENC reconfigures its
+    /// session live and software OpenH264 is reported as `bitrate_bps`, while
+    /// AMF/MF report the value their context was opened with: they ignore
+    /// in-place rate-control writes and only catch up on the next rebuild.
+    pub fn applied_bitrate_bps(&self) -> u32 {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::Nvenc(encoder) => encoder.applied_bitrate_bps(),
+            #[cfg(windows)]
+            Backend::FfmpegHw(encoder) => encoder.applied_bitrate_bps(),
+            Backend::Software(_) => self.bitrate_bps,
+        }
+    }
 }
 
 fn open_software(bitrate_bps: u32, fps: u32) -> Result<Encoder> {

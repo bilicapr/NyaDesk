@@ -17,6 +17,19 @@ use crate::media::{self, Queue};
 use crate::session::{Permission, RemoteState, Session, parse_id};
 use crate::{CaptureOptions, Cli, Mode};
 
+/// Initial quality cap for sessions carried by the QUIC relay (`transport ==
+/// "relay"`): measured relay throughput is ~1 Mbps, and starting at the UI's
+/// 8 Mbps made the first keyframe take a second to write while ABR needed
+/// ~30 s to crawl down.
+#[cfg(windows)]
+const RELAY_INITIAL_FPS: u32 = 30;
+#[cfg(windows)]
+const RELAY_INITIAL_BITRATE_BPS: u32 = 1_200_000;
+#[cfg(windows)]
+const RELAY_INITIAL_WIDTH: u32 = 1280;
+#[cfg(windows)]
+const RELAY_INITIAL_HEIGHT: u32 = 720;
+
 pub async fn run(cli: &Cli, options: CaptureOptions) -> Result<()> {
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -145,6 +158,10 @@ struct ActiveSession {
     net_feedback: watch::Sender<crate::capture::NetFeedback>,
     #[cfg(windows)]
     net_feedback_seq: u64,
+    /// True once the initial quality cap for a relay transport has been
+    /// applied. Never reset: later UI/CLI quality choices must win.
+    #[cfg(windows)]
+    relay_quality_applied: bool,
     lock_on_disconnect: bool,
     #[cfg(windows)]
     last_clipboard_hash: Option<u64>,
@@ -155,6 +172,33 @@ struct ActiveSession {
 struct CaptureWorker {
     queue: Arc<Queue>,
     task: JoinHandle<Result<()>>,
+}
+
+#[cfg(windows)]
+impl ActiveSession {
+    /// Caps the **initial** capture quality once when the session runs over the
+    /// relay. Only lowers values: an explicit lower user setting is kept, and
+    /// later UI quality commands still apply because this never runs again.
+    fn apply_relay_quality(&mut self) {
+        if self.relay_quality_applied {
+            return;
+        }
+        self.relay_quality_applied = true;
+        let mut next = *self.live_options.borrow();
+        next.fps = next.fps.min(RELAY_INITIAL_FPS);
+        next.bitrate_bps = next.bitrate_bps.min(RELAY_INITIAL_BITRATE_BPS);
+        next.max_width = next.max_width.min(RELAY_INITIAL_WIDTH);
+        next.max_height = next.max_height.min(RELAY_INITIAL_HEIGHT);
+        tracing::info!(
+            session_id = self.state.id,
+            fps = next.fps,
+            bitrate_bps = next.bitrate_bps,
+            resolution = %format!("{}x{}", next.max_width, next.max_height),
+            "relay transport detected; capping initial capture quality"
+        );
+        self.options = next;
+        self.live_options.send_replace(next);
+    }
 }
 
 impl Drop for CaptureWorker {
@@ -216,6 +260,11 @@ fn allow_control_by_default() -> bool {
 struct SessionState {
     session_id: String,
     state: RemoteState,
+    /// Link type reported by `nyadesk-net` ("quic" or "relay"). Relay tunnels
+    /// measured ~1 Mbps, so a relay session's initial capture config is capped
+    /// once before the encoder starts.
+    #[serde(default)]
+    transport: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -412,7 +461,20 @@ impl Host<'_> {
                 "session.state" => {
                     if let Ok(state) = serde_json::from_value::<SessionState>(data) {
                         if let Some(session) = self.matching_session(&state.session_id) {
-                            tracing::info!(session_id = session.state.id, state = ?state.state, "session state changed");
+                            tracing::info!(
+                                session_id = session.state.id,
+                                state = ?state.state,
+                                transport = ?state.transport,
+                                "session state changed"
+                            );
+                            // Cap the very first encoder config on relay links,
+                            // before apply_permission() starts the capture worker.
+                            #[cfg(windows)]
+                            if matches!(state.state, RemoteState::Connected)
+                                && state.transport.as_deref() == Some("relay")
+                            {
+                                session.apply_relay_quality();
+                            }
                             if session.state.state(state.state) {
                                 self.apply_permission().await;
                             } else {
@@ -576,6 +638,8 @@ impl Host<'_> {
             net_feedback,
             #[cfg(windows)]
             net_feedback_seq: 0,
+            #[cfg(windows)]
+            relay_quality_applied: false,
             lock_on_disconnect: false,
             #[cfg(windows)]
             last_clipboard_hash: None,
@@ -1399,6 +1463,58 @@ mod approval_tests {
         // Hash distinguishes different texts and is deterministic.
         assert_eq!(hash_clipboard_text(sample), hash_clipboard_text(sample));
         assert_ne!(hash_clipboard_text("abc"), hash_clipboard_text("abd"));
+    }
+
+    #[tokio::test]
+    async fn relay_session_caps_initial_capture_quality_only_once() {
+        let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+
+        let offer = offer_event("600", true, false);
+        host.control_message(&mut writer, &offer).await.unwrap();
+        let active = host.session.as_ref().expect("session active");
+        assert_eq!(active.options.fps, 60);
+        assert_eq!(active.options.bitrate_bps, 8_000_000);
+        assert_eq!((active.options.max_width, active.options.max_height), (1920, 1200));
+
+        let connected = serde_json::to_vec(&json!({
+            "event": "session.state",
+            "data": {"session_id": "600", "state": "connected", "transport": "relay"}
+        }))
+        .unwrap();
+        host.control_message(&mut writer, &connected).await.unwrap();
+
+        let active = host.session.as_ref().expect("session active");
+        assert_eq!(active.options.fps, 30);
+        assert_eq!(active.options.bitrate_bps, 1_200_000);
+        assert_eq!((active.options.max_width, active.options.max_height), (1280, 720));
+        assert_eq!(active.live_options.borrow().bitrate_bps, 1_200_000);
+
+        // A later UI quality choice must not be clobbered by repeated state.
+        let mut chosen = *active.live_options.borrow();
+        chosen.fps = 60;
+        chosen.bitrate_bps = 4_000_000;
+        active.live_options.send_replace(chosen);
+        host.control_message(&mut writer, &connected).await.unwrap();
+        let active = host.session.as_ref().expect("session active");
+        assert_eq!(active.live_options.borrow().fps, 60);
+        assert_eq!(active.live_options.borrow().bitrate_bps, 4_000_000);
+
+        // Direct QUIC sessions keep the user's quality untouched.
+        let (mut writer2, _reader2) = tokio::io::duplex(4096);
+        let mut host2 = test_host(&cli);
+        let offer2 = offer_event("601", true, false);
+        host2.control_message(&mut writer2, &offer2).await.unwrap();
+        let quic = serde_json::to_vec(&json!({
+            "event": "session.state",
+            "data": {"session_id": "601", "state": "connected", "transport": "quic"}
+        }))
+        .unwrap();
+        host2.control_message(&mut writer2, &quic).await.unwrap();
+        let active = host2.session.as_ref().expect("session active");
+        assert_eq!(active.options.fps, 60);
+        assert_eq!(active.options.bitrate_bps, 8_000_000);
     }
 
     #[tokio::test]

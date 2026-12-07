@@ -89,8 +89,11 @@ struct RemoteView::WglDxFns {
 namespace {
 
 constexpr int kFrameHeader = 30;
-// Tight queue cap (3 frames = ~50ms @ 60fps) prevents stale latency buildup.
-constexpr size_t kMaxPendingPackets = 3;
+// 队列按"时间预算"限流，而不是固定帧数：3 帧在 60fps 下是 50ms，240fps 下只剩
+// 12.5ms，连首帧解码初始化（实测 ~83ms）都撑不过，必然触发溢出。
+// 100ms 预算覆盖初始化/长帧抖动，32 帧硬上限只做安全阀（正常由时间预算先触发）。
+constexpr qint64 kMaxQueueLatencyUs = 100'000;
+constexpr size_t kMaxPendingPackets = 32;
 // Fast IDR recovery cooldown (400ms instead of 2000ms).
 constexpr qint64 kIdrCooldownUs = 400'000;
 
@@ -407,6 +410,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
         const quint64 decMaxUs = m_decodeUsMaxWindow.exchange(0, std::memory_order_relaxed);
         const quint64 dropKf = m_dropKfWindow.exchange(0, std::memory_order_relaxed);
         const quint64 dropOvf = m_dropOvfWindow.exchange(0, std::memory_order_relaxed);
+        const quint64 dropIdr = m_dropIdrWindow.exchange(0, std::memory_order_relaxed);
         const quint64 rxBytes = m_rxBytesWindow.exchange(0, std::memory_order_relaxed);
         const quint64 rxFrames = m_rxFramesWindow.exchange(0, std::memory_order_relaxed);
         const quint64 idrFrames = m_idrFramesWindow.exchange(0, std::memory_order_relaxed);
@@ -448,6 +452,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
             snap.queueLen = qLen;
             snap.dropKfCount = dropKf;
             snap.dropOvfCount = dropOvf;
+            snap.dropIdrCount = dropIdr;
             snap.hwDecode = m_hwDecode.load(std::memory_order_relaxed);
             snap.codec = codecLabel(m_codecId.load(std::memory_order_relaxed));
             snap.resolution = m_sourceSize.isValid()
@@ -1464,6 +1469,9 @@ void RemoteView::enqueueVideoPacket(VideoPacket &&pkt) {
         return;
 
     const qint64 nowUs = steadyNowUs();
+    // Media IO 线程建包时已打点；旧路径若漏打则在此补一个，保证队列始终有时间基准。
+    if (pkt.rxSteadyUs <= 0)
+        pkt.rxSteadyUs = nowUs;
     qint64 expectedStart = 0;
     m_sessionStartUs.compare_exchange_strong(expectedStart, nowUs, std::memory_order_acq_rel);
 
@@ -1497,8 +1505,9 @@ void RemoteView::enqueueVideoPacket(VideoPacket &&pkt) {
             }
         }
 
-        if (m_awaitingIdr) {
-            m_dropOvfWindow.fetch_add(1, std::memory_order_relaxed);
+        if (m_awaitingIdr && !keyframe) {
+            // 参考链已断，非关键帧解了也是花屏/报错，丢弃但单独计数，不污染溢出读数。
+            m_dropIdrWindow.fetch_add(1, std::memory_order_relaxed);
             requestIdr = true;
         } else if (keyframe && !m_packetQueue.empty()) {
             // Fresh IDR supersedes all queued older frames immediately.
@@ -1507,8 +1516,11 @@ void RemoteView::enqueueVideoPacket(VideoPacket &&pkt) {
             m_packetQueue.clear();
             m_packetQueue.push_back(std::move(pkt));
             notifyDecode = true;
-        } else if (m_packetQueue.size() >= kMaxPendingPackets) {
-            // Tight 3-frame cap: discard backlog and request recovery IDR.
+        } else if (m_packetQueue.size() >= kMaxPendingPackets ||
+                   (!m_packetQueue.empty() &&
+                    nowUs - m_packetQueue.front().rxSteadyUs > kMaxQueueLatencyUs)) {
+            // 积压超过 100ms（或撞到 32 帧硬上限）：画面已经"过期"，继续解只会越拖越久。
+            // 整队丢弃并请求 IDR，用一次关键帧换回低延迟。
             m_dropOvfWindow.fetch_add(static_cast<quint64>(m_packetQueue.size()) + 1,
                                       std::memory_order_relaxed);
             m_packetQueue.clear();

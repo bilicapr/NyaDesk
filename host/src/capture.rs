@@ -21,6 +21,13 @@ const IDLE_DXGI_TIMEOUT: Duration = Duration::from_millis(50);
 const BLACK_FRAME_GRACE: Duration = Duration::from_millis(1500);
 const ABR_MIN_BITRATE_BPS: u32 = 400_000;
 const ABR_COOLDOWN: Duration = Duration::from_secs(3);
+/// Consecutive 1 s samples reporting congestion before ABR steps down. A single
+/// sample used to trigger a ×0.75 step, which the next clean second immediately
+/// fought with a ×1.15 step (the 4064→3048→3505 log sawtooth).
+const ABR_DOWN_STREAK: u32 = 2;
+/// After a step-down, recovery is parked this long so ABR cannot bounce back
+/// on the first clean second.
+const ABR_UP_HOLD: Duration = Duration::from_secs(10);
 
 /// Network congestion telemetry sent by `nyadesk-net` via `session.net_feedback`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -62,6 +69,11 @@ struct AbrController {
     current_bitrate_bps: u32,
     clean_secs: u32,
     last_change: Instant,
+    /// Consecutive 1 s samples reporting local or network congestion; a
+    /// non-congested sample clears it.
+    congested_streak: u32,
+    /// When the last step-down happened; step-ups wait out [`ABR_UP_HOLD`].
+    last_down: Option<Instant>,
 }
 
 impl AbrController {
@@ -71,6 +83,8 @@ impl AbrController {
             current_bitrate_bps: user_max_bitrate_bps,
             clean_secs: 0,
             last_change: now,
+            congested_streak: 0,
+            last_down: None,
         }
     }
 
@@ -79,6 +93,8 @@ impl AbrController {
         self.current_bitrate_bps = user_max_bitrate_bps;
         self.clean_secs = 0;
         self.last_change = now;
+        self.congested_streak = 0;
+        self.last_down = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -100,6 +116,13 @@ impl AbrController {
             || net.rtt_ms >= 250.0;
         if local_congested || net_congested {
             self.clean_secs = 0;
+            self.congested_streak = self.congested_streak.saturating_add(1);
+            // Require sustained congestion: one 1 s sample is too noisy to
+            // justify a ×0.75 cut, and a transient spike would otherwise keep
+            // restarting the down/up oscillation.
+            if self.congested_streak < ABR_DOWN_STREAK {
+                return None;
+            }
             if now.saturating_duration_since(self.last_change) < ABR_COOLDOWN {
                 return None;
             }
@@ -116,10 +139,15 @@ impl AbrController {
             if next.saturating_add(self.current_bitrate_bps / 12) < self.current_bitrate_bps {
                 self.current_bitrate_bps = next;
                 self.last_change = now;
+                self.last_down = Some(now);
+                self.congested_streak = 0;
                 return Some(next);
             }
             return None;
         }
+
+        // Only a non-congested sample breaks the streak.
+        self.congested_streak = 0;
 
         // Allow bitrate recovery both during active motion (3 clean seconds) and
         // on mostly-static desktops (6 clean seconds) so ABR never gets stuck low.
@@ -129,6 +157,20 @@ impl AbrController {
                 return None;
             }
             if self.current_bitrate_bps < self.user_max_bitrate_bps {
+                // Do not step back up while the step-down is still fresh.
+                if self
+                    .last_down
+                    .is_some_and(|at| now.saturating_duration_since(at) < ABR_UP_HOLD)
+                {
+                    return None;
+                }
+                // If the wire still carries far more than the current target,
+                // the encoder has not followed the last step (AMF/MF only pick
+                // up a new bitrate on their next context rebuild). Never raise
+                // the target from that stale observation.
+                if tx_kbps * 1000.0 > f64::from(self.current_bitrate_bps) * 1.5 {
+                    return None;
+                }
                 self.clean_secs += 1;
                 let required_clean = if enc_ok >= 10 { 3 } else { 6 };
                 if self.clean_secs >= required_clean {
@@ -661,6 +703,13 @@ fn run_encode_loop(
                 .map(|e| (e.is_hardware(), format!("{:?}/{}", e.codec(), e.backend_name())))
                 .unwrap_or((false, "none".to_string()));
             let (w, h) = enc_state.dimensions.unwrap_or((0, 0));
+            // Bitrate the backend actually opened at: AMF/MF lag the ABR
+            // target until the next context rebuild, so this exposes whether
+            // a step has landed yet.
+            let applied_kbps = enc_state
+                .encoder
+                .as_ref()
+                .map_or(0, |e| e.applied_bitrate_bps() / 1000);
             let total_q_drops = qstats.drop_full + qstats.drop_age + qstats.drop_need_idr;
             let q_wait_ms = q_wait_us_sum / 1000;
             let net_sample =
@@ -705,6 +754,7 @@ fn run_encode_loop(
                 enc_codec = %enc_codec,
                 res = format!("{w}x{h}"),
                 abr_kbps = abr.current_bitrate_bps / 1000,
+                applied_kbps,
                 tx_fps = format!("{:.1}", qstats.tx_frames as f64 / elapsed_s),
                 tx_kbps = format!("{:.0}", tx_kbps),
                 q_wait_ms,
@@ -741,6 +791,7 @@ fn run_encode_loop(
                     "target_fps": enc_state.options.fps,
                     "target_kbps": enc_state.options.bitrate_bps / 1000,
                     "abr_kbps": abr.current_bitrate_bps / 1000,
+                    "applied_kbps": applied_kbps,
                     "tx_fps": (qstats.tx_frames as f64 / elapsed_s * 10.0).round() / 10.0,
                     "tx_kbps": tx_kbps.round(),
                     "q_wait_ms": q_wait_ms,
@@ -1124,19 +1175,39 @@ mod tests {
     }
 
     #[test]
-    fn abr_steps_down_on_local_or_net_congestion_and_recovers_even_when_static() {
+    fn abr_requires_sustained_congestion_and_holds_after_step_down() {
+        // Rewritten for the hysteresis model. The old test asserted that one
+        // congested sample immediately cut ×0.75; in production the next clean
+        // second then raised ×1.15, producing the 4064→3048→3505 sawtooth. ABR
+        // now needs two consecutive congested samples, parks step-ups for 10 s
+        // after a cut, and refuses to raise while tx is far above the target.
         let t0 = Instant::now();
         let mut abr = AbrController::new(8_000_000, t0);
         let clean_net = NetFeedback::default();
 
-        // Cooldown prevents adjustment in the first 3 seconds.
+        // One congested sample inside the initial cooldown only arms the streak.
         assert_eq!(
             abr.evaluate(t0 + Duration::from_secs(2), 500, 0, 0, 2700.0, 35, clean_net),
             None
         );
+        assert_eq!(abr.congested_streak, 1);
 
-        // Network congestion feedback alone triggers step-down after cooldown.
-        let t1 = t0 + Duration::from_secs(3);
+        // A clean sample clears the streak: isolated spikes never step down.
+        assert_eq!(
+            abr.evaluate(
+                t0 + Duration::from_millis(2500),
+                0,
+                0,
+                0,
+                2700.0,
+                35,
+                clean_net
+            ),
+            None
+        );
+        assert_eq!(abr.congested_streak, 0);
+
+        // One sample of network congestion alone must not step down either.
         let congested_net = NetFeedback {
             rtt_ms: 120.5,
             write_ms: 95.2,
@@ -1149,14 +1220,31 @@ mod tests {
         let mut last_dropped = 0u64;
         let sample1 = compute_net_feedback_sample(congested_net, &mut last_seq, &mut last_dropped);
         assert_eq!(sample1.dropped, 1);
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(abr.evaluate(t1, 0, 0, 0, 2700.0, 35, sample1), None);
+        assert_eq!(abr.congested_streak, 1);
+
+        // The second consecutive congested sample (past the 3 s cooldown) is
+        // what finally steps down by 25%; observed tx also caps the target.
         let dropped = abr
-            .evaluate(t1, 0, 0, 0, 2700.0, 35, sample1)
-            .expect("should step down on network congestion");
+            .evaluate(
+                t1 + Duration::from_secs(1),
+                0,
+                0,
+                0,
+                2700.0,
+                35,
+                sample1,
+            )
+            .expect("sustained congestion must step down");
         assert_eq!(dropped, 2_295_000);
         assert_eq!(abr.current_bitrate_bps, 2_295_000);
+        assert_eq!(abr.congested_streak, 0);
+        let down_at = t1 + Duration::from_secs(1);
 
-        // Subsequent feedback carrying the same cumulative dropped=1 (delta=0) and
-        // sub-ms float write_ms=0.4 must NOT keep ABR stuck in congestion.
+        // A cumulative dropped counter that does not advance (delta=0) and a
+        // sub-ms write_ms must decode as clean; resets below the previous
+        // total must not underflow.
         let clean_cumulative = NetFeedback {
             rtt_ms: 0.0,
             write_ms: 0.4,
@@ -1165,10 +1253,8 @@ mod tests {
             congested: false,
             seq: 2,
         };
-        let sample2 =
-            compute_net_feedback_sample(clean_cumulative, &mut last_seq, &mut last_dropped);
+        let sample2 = compute_net_feedback_sample(clean_cumulative, &mut last_seq, &mut last_dropped);
         assert_eq!(sample2.dropped, 0);
-        // Counter reset below previous total must not underflow.
         let reset_fb = NetFeedback {
             dropped: 0,
             seq: 3,
@@ -1179,51 +1265,99 @@ mod tests {
             0
         );
 
-        // Low throughput steps down by 25% down to 400 kbps floor.
-        let t2 = t1 + Duration::from_secs(3);
-        let stepped = abr
-            .evaluate(t2, 0, 1, 0, 200.0, 10, sample2)
-            .expect("should step down by 25%");
-        assert_eq!(stepped, 1_721_250);
-
-        // Clean active recovery after 3 seconds even while cumulative dropped stays non-zero.
-        let t3 = t2 + Duration::from_secs(3);
-        assert_eq!(abr.evaluate(t3, 0, 0, 0, 1200.0, 30, sample2), None);
-        assert_eq!(
-            abr.evaluate(t3 + Duration::from_secs(1), 0, 0, 0, 1200.0, 30, sample2),
-            None
-        );
-        let up = abr
-            .evaluate(t3 + Duration::from_secs(2), 0, 0, 0, 1200.0, 30, sample2)
-            .expect("should step up by 15% after 3 clean active seconds");
-        assert!(up > stepped);
-
-        // Static desktop (enc_ok == 0) still recovers after 6 clean seconds.
-        let t4 = t3 + Duration::from_secs(5);
-        for s in 0..5 {
+        // Recovery is parked for 10 s after the cut even on clean samples.
+        for s in 1..10u64 {
             assert_eq!(
-                abr.evaluate(t4 + Duration::from_secs(s), 0, 0, 0, 0.0, 0, clean_net),
+                abr.evaluate(
+                    down_at + Duration::from_secs(s),
+                    0,
+                    0,
+                    0,
+                    300.0,
+                    30,
+                    sample2
+                ),
                 None
             );
         }
-        let static_up = abr
-            .evaluate(t4 + Duration::from_secs(5), 0, 0, 0, 0.0, 0, clean_net)
-            .expect("should recover on static desktop after 6 clean seconds");
-        assert!(static_up > up);
+        assert_eq!(abr.current_bitrate_bps, 2_295_000);
 
-        // User setting bitrate below floor never panics.
-        abr.reset(300_000, t4 + Duration::from_secs(6));
+        // Hold expires at 10 s; three clean samples then step back up ×1.15.
+        let mut up = None;
+        for s in 10..13u64 {
+            up = abr.evaluate(
+                down_at + Duration::from_secs(s),
+                0,
+                0,
+                0,
+                800.0,
+                30,
+                sample2,
+            );
+        }
+        let up = up.expect("should step up after the 10 s hold and 3 clean samples");
+        assert_eq!(up, 2_639_250);
+        assert!(up > dropped);
+
+        // Step-up is refused while tx is far above the target: the executor has
+        // not followed the last bitrate yet (e.g. AMF/MF mid-rebuild).
+        let up_at = down_at + Duration::from_secs(12);
+        let over_tx = f64::from(abr.current_bitrate_bps) * 2.0 / 1000.0;
         assert_eq!(
             abr.evaluate(
-                t4 + Duration::from_secs(10),
+                up_at + Duration::from_secs(4),
+                0,
+                0,
+                0,
+                over_tx,
+                30,
+                sample2
+            ),
+            None
+        );
+
+        // Once tx tracks the target again, three clean samples resume stepping up.
+        let mut resumed = None;
+        for s in 5..8u64 {
+            resumed = abr.evaluate(
+                up_at + Duration::from_secs(s),
+                0,
+                0,
+                0,
+                800.0,
+                30,
+                sample2,
+            );
+        }
+        let resumed = resumed.expect("should resume stepping up once tx tracks the target");
+        assert!(resumed > up);
+
+        // A user setting below the floor never panics and never steps below it.
+        abr.reset(300_000, up_at + Duration::from_secs(8));
+        assert_eq!(
+            abr.evaluate(
+                up_at + Duration::from_secs(12),
+                500,
+                0,
+                0,
+                100.0,
+                10,
+                sample2
+            ),
+            None
+        );
+        assert_eq!(
+            abr.evaluate(
+                up_at + Duration::from_secs(13),
                 500,
                 1,
                 1,
                 100.0,
                 10,
-                congested_net
+                sample2
             ),
             None
         );
+        assert_eq!(abr.current_bitrate_bps, 300_000);
     }
 }
