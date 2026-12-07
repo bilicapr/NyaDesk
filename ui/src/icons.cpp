@@ -183,6 +183,20 @@ const QHash<QString, const char *> &svgBodies() {
         {QStringLiteral("star-filled"),
          "<polygon fill=\"currentColor\" points=\"12 2.5 14.95 8.48 21.55 9.44 16.77 14.09 17.9 20.66 12 17.56 6.1 20.66 7.23 14.09 2.45 9.44 9.05 8.48 12 2.5\"/>"},
 
+        {QStringLiteral("bookmark-star"),
+         "<path d=\"M5 3.5A1.5 1.5 0 0 1 6.5 2h11A1.5 1.5 0 0 1 19 3.5V21l-7-4-7 4V3.5z\"/>"
+         "<polygon fill=\"currentColor\" stroke=\"none\" points=\"12 6.4 13.3 9.1 16.2 9.5 14.1 11.5 14.6 14.4 12 13 9.4 14.4 9.9 11.5 7.8 9.5 10.7 9.1 12 6.4\"/>"},
+
+        {QStringLiteral("edit"),
+         "<path d=\"M12 20h9\"/>"
+         "<path d=\"M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z\"/>"},
+
+        {QStringLiteral("win-grid"),
+         "<rect x=\"3\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<rect x=\"13\" y=\"3\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<rect x=\"3\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"
+         "<rect x=\"13\" y=\"13\" width=\"8\" height=\"8\" rx=\"1.2\" fill=\"currentColor\" stroke=\"none\"/>"},
+
         {QStringLiteral("keyboard"),
          "<rect x=\"2\" y=\"4\" width=\"20\" height=\"16\" rx=\"2\"/>"
          "<circle cx=\"6.5\" cy=\"8.5\" r=\"1\" fill=\"currentColor\" stroke=\"none\"/>"

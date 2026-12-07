@@ -71,10 +71,9 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         item->setIcon(Icons::icon(iconName, QColor(0x3c, 0x40, 0x48), 16));
         item->setSizeHint(QSize(0, 38));
     };
-    addHeader(QStringLiteral("我的设备"));
-    addPage(QStringLiteral("monitor"), QStringLiteral("本机"), 0);
     addHeader(QStringLiteral("远程协助"));
-    addPage(QStringLiteral("link"), QStringLiteral("开始协助"), 1);
+    addPage(QStringLiteral("link"), QStringLiteral("开始协助"), 0);
+    addPage(QStringLiteral("bookmark-star"), QStringLiteral("收藏设备"), 1);
     sideLayout->addWidget(m_nav);
 
     m_signalRow = new QWidget(sidebar);
@@ -148,12 +147,12 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     rightLayout->addWidget(m_controlledBar);
 
     m_pages = new QStackedWidget(rightPane);
-    m_device = new DevicePage(m_pages);
     m_assist = new AssistPage(m_pages);
+    m_favorites = new FavoritesPage(m_pages);
     m_settings = new SettingsPage(m_pages);
-    m_pages->addWidget(m_device);   // 0
-    m_pages->addWidget(m_assist);   // 1
-    m_pages->addWidget(m_settings); // 2
+    m_pages->addWidget(m_assist);    // 0
+    m_pages->addWidget(m_favorites); // 1
+    m_pages->addWidget(m_settings);  // 2
     rightLayout->addWidget(m_pages, 1);
     rootLayout->addWidget(rightPane, 1);
 
@@ -211,6 +210,16 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     connect(m_assist, &AssistPage::connectRequested, this, &MainWindow::onConnectRequested);
     connect(m_assist, &AssistPage::cancelRequested, this, &MainWindow::onCancelConnectRequested);
     connect(m_assist, &AssistPage::policyChanged, this, &MainWindow::onPolicyChanged);
+    connect(m_assist, &AssistPage::favoritesChanged, m_favorites, &FavoritesPage::reload);
+    connect(m_assist, &AssistPage::busyChanged, m_favorites, &FavoritesPage::setBusy);
+    connect(m_favorites, &FavoritesPage::favoritesChanged, m_assist, &AssistPage::refreshRecents);
+    connect(m_favorites, &FavoritesPage::connectRequested, this,
+            [this](const QString &deviceId, const QString &pairingCode) {
+                // 发起连接时自动切回开始协助页，方便查看连接进度或取消。
+                m_settingsButton->setChecked(false);
+                m_nav->setCurrentRow(1);
+                onConnectRequested(deviceId, pairingCode);
+            });
     connect(m_assist, &AssistPage::pairingRequested, this, [this] {
         if (!m_net->isConnected()) {
             appendLog(QStringLiteral("守护进程未连接，操作已忽略。"));
@@ -254,7 +263,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
                 m_pending.insert(id, QStringLiteral("settings.update"));
             });
 
-    m_nav->setCurrentRow(3);
+    m_nav->setCurrentRow(1);
     setupTrayIcon();
 
     m_profile = qEnvironmentVariable("NYADESK_PROFILE", QStringLiteral("default"));
@@ -574,7 +583,6 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
             return;
         m_deviceId = result.value(QStringLiteral("device_id")).toString();
         const QString name = result.value(QStringLiteral("name")).toString();
-        const QString platform = result.value(QStringLiteral("platform")).toString();
         const bool online =
             result.value(QStringLiteral("server_connected")).toBool();
         const bool autoAccept = result.value(QStringLiteral("auto_accept")).toBool();
@@ -602,7 +610,6 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
             m_pairCode = pairCode;
             m_assist->setPairingCode(pairCode);
         }
-        m_device->setInfo(name, m_deviceId, platform, online, autoAccept, allowControl);
         setSignalingBadge(online, !online);
         QStringList stun;
         for (const auto &value : result.value(QStringLiteral("stun")).toArray())
@@ -762,7 +769,6 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
     if (event == QLatin1String("device.status")) {
         const bool online = data.value(QStringLiteral("online")).toBool();
         const QString error = data.value(QStringLiteral("error")).toString();
-        m_device->setSignaling(online, error);
         setSignalingBadge(online, false, error);
         appendLog(online ? QStringLiteral("信令服务器已连接")
                          : QStringLiteral("信令服务器断开：%1").arg(

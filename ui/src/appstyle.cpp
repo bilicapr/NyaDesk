@@ -383,5 +383,33 @@ QPushButton#recentId {
 }
 QPushButton#recentId:hover { color: #3370ff; }
 QPushButton#recentRemove:hover { background: #f2f4f7; border-radius: 3px; }
+QScrollArea#favScroll {
+    background: transparent;
+    border: none;
+}
+QScrollArea#favScroll > QWidget > QWidget {
+    background: transparent;
+}
+QFrame#favCard {
+    background: #ffffff;
+    border: 1px solid #e6e8ec;
+    border-radius: 6px;
+}
+QFrame#favCard:hover {
+    border-color: #d0d5dd;
+}
+QLabel#favBadge {
+    background: #2e7dff;
+    border-radius: 7px;
+}
+QLabel#favName {
+    font-size: 14px;
+    font-weight: 400;
+    color: #1f2329;
+    background: transparent;
+}
+QDialog#favDialog {
+    background: #ffffff;
+}
 )");
 }

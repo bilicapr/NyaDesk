@@ -10,7 +10,7 @@
 
 class ApprovalPopup;
 class AssistPage;
-class DevicePage;
+class FavoritesPage;
 class NetClient;
 class ProcessManager;
 class QCloseEvent;
@@ -77,7 +77,7 @@ private:
     bool m_attachInFlight = false;
     QString m_profile;
     AssistPage *m_assist = nullptr;
-    DevicePage *m_device = nullptr;
+    FavoritesPage *m_favorites = nullptr;
     SettingsPage *m_settings = nullptr;
     QHash<QString, QString> m_pending;
     RemoteViewWindow *m_remoteWindow = nullptr;

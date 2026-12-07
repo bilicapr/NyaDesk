@@ -14,7 +14,9 @@ class QMenu;
 class QActionGroup;
 class QPushButton;
 class QPlainTextEdit;
+class QScrollArea;
 class QTimer;
+class QVBoxLayout;
 class SwitchButton;
 
 // 「远程协助」页：本设备卡片（策略开关、设备 ID、配对码）+ 伙伴连接卡片。
@@ -29,6 +31,7 @@ public:
     void setPairingCode(const QString &code);
     void setBusy(bool busy, const QString &status = {});
     void setConnectingStatus(const QString &status, bool isError = false);
+    void refreshRecents();
 
 signals:
     void connectRequested(const QString &input, const QString &password);
@@ -36,6 +39,8 @@ signals:
     void pairingRequested();
     void policyChanged(bool autoAccept);
     void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
+    void favoritesChanged();
+    void busyChanged(bool busy);
 
 private:
     void submit();
@@ -73,22 +78,26 @@ private:
     bool m_busy = false;
 };
 
-// 「本机」页：设备信息概览。
-class DevicePage : public QWidget {
+// 「收藏设备」页：常用远程设备列表（添加、编辑备注/验证码、删除、一键连接）。
+class FavoritesPage : public QWidget {
     Q_OBJECT
 
 public:
-    explicit DevicePage(QWidget *parent = nullptr);
-    void setInfo(const QString &name, const QString &deviceId, const QString &platform,
-                 bool serverConnected, bool autoAccept, bool allowControl);
-    void setSignaling(bool online, const QString &error);
+    explicit FavoritesPage(QWidget *parent = nullptr);
+    void reload();
+    void setBusy(bool busy);
+
+signals:
+    void connectRequested(const QString &deviceId, const QString &pairingCode);
+    void favoritesChanged();
 
 private:
-    QLabel *m_name = nullptr;
-    QLabel *m_id = nullptr;
-    QLabel *m_platform = nullptr;
-    QLabel *m_status = nullptr;
-    QLabel *m_policy = nullptr;
+    void openEditor(const QString &existingId = {});
+    void rebuildList();
+
+    QVBoxLayout *m_listLayout = nullptr;
+    QWidget *m_listHost = nullptr;
+    bool m_busy = false;
 };
 
 // 「设置」页：信令/STUN + 画质（帧率、码率）+ 诊断日志。
