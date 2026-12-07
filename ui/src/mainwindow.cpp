@@ -297,28 +297,6 @@ void MainWindow::setupTrayIcon() {
         activateWindow();
     });
 
-    auto *actCopyId = trayMenu->addAction(
-        Icons::icon(QStringLiteral("copy"), iconColor, 15), QStringLiteral("复制本机设备 ID"));
-    connect(actCopyId, &QAction::triggered, this, [this] {
-        if (!m_deviceId.isEmpty())
-            QGuiApplication::clipboard()->setText(m_deviceId);
-    });
-
-    auto *actCopyCode = trayMenu->addAction(
-        Icons::icon(QStringLiteral("copy"), iconColor, 15), QStringLiteral("复制当前配对码"));
-    connect(actCopyCode, &QAction::triggered, this, [this] {
-        if (!m_pairCode.isEmpty())
-            QGuiApplication::clipboard()->setText(m_pairCode);
-    });
-
-    trayMenu->addSeparator();
-
-    auto *actDebug = trayMenu->addAction(
-        Icons::icon(QStringLiteral("bug"), iconColor, 15), QStringLiteral("调试日志"));
-    connect(actDebug, &QAction::triggered, this, [this] {
-        DebugLog::showDialog(this);
-    });
-
     trayMenu->addSeparator();
 
     auto *actQuit = trayMenu->addAction(
@@ -552,18 +530,19 @@ void MainWindow::onCancelConnectRequested() {
     m_assist->setBusy(false, QStringLiteral("已取消连接"));
 }
 
-void MainWindow::onPolicyChanged(bool autoAccept, bool allowControl) {
+void MainWindow::onPolicyChanged(bool autoAccept) {
     if (!m_net->isConnected()) {
         appendLog(QStringLiteral("守护进程未连接，策略未保存。"));
         return;
     }
+    // The assist page no longer offers a view-only mode, so control is always
+    // granted alongside an accepted session.
     QJsonObject params{{QStringLiteral("auto_accept"), autoAccept},
-                       {QStringLiteral("allow_control"), allowControl}};
+                       {QStringLiteral("allow_control"), true}};
     const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
     m_pending.insert(id, QStringLiteral("policy.update"));
-    appendLog(QStringLiteral("本机被控策略已更新：%1 / %2")
-                  .arg(autoAccept ? QStringLiteral("自动接受") : QStringLiteral("需确认"),
-                       allowControl ? QStringLiteral("允许键鼠") : QStringLiteral("仅观看")));
+    appendLog(QStringLiteral("本机被控策略已更新：%1")
+                  .arg(autoAccept ? QStringLiteral("自动接受") : QStringLiteral("需确认")));
 }
 
 void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &result,
@@ -599,9 +578,21 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         const bool online =
             result.value(QStringLiteral("server_connected")).toBool();
         const bool autoAccept = result.value(QStringLiteral("auto_accept")).toBool();
-        const bool allowControl = result.value(QStringLiteral("allow_control")).toBool();
+        bool allowControl = result.value(QStringLiteral("allow_control")).toBool();
+        // The assist page dropped the view-only switch, so an older settings
+        // file that still says false would leave the daemon in a mode the UI
+        // can no longer change back.
+        if (!allowControl) {
+            allowControl = true;
+            if (m_net->isConnected()) {
+                const QString id = m_net->sendRequest(
+                    QStringLiteral("settings.update"),
+                    QJsonObject{{QStringLiteral("allow_control"), true}});
+                m_pending.insert(id, QStringLiteral("policy.update"));
+            }
+        }
         m_assist->setDeviceId(m_deviceId, name);
-        m_assist->setPolicy(autoAccept, allowControl);
+        m_assist->setPolicy(autoAccept);
         m_assist->setPairingPolicy(
             result.value(QStringLiteral("pairing_refresh")).toString(),
             result.value(QStringLiteral("pairing_mode")).toString(),

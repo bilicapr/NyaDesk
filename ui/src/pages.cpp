@@ -89,18 +89,6 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_autoAccept = new SwitchButton(selfCard);
     selfHead->addWidget(m_autoAccept);
     selfLayout->addLayout(selfHead);
-    selfLayout->addWidget(makeHint(
-        QStringLiteral("开启后，持有本设备配对码的人无需确认即可连接；未使用配对码或关闭开关时将弹窗确认。"),
-        selfCard));
-
-    auto *controlRow = new QHBoxLayout();
-    controlRow->addWidget(new QLabel(QStringLiteral("允许远程键鼠控制"), selfCard));
-    controlRow->addSpacing(8);
-    controlRow->addWidget(makeHint(QStringLiteral("关闭时只共享画面"), selfCard));
-    controlRow->addStretch();
-    m_allowControl = new SwitchButton(selfCard);
-    controlRow->addWidget(m_allowControl);
-    selfLayout->addLayout(controlRow);
 
     selfLayout->addWidget(makeSeparator(selfCard));
 
@@ -116,7 +104,6 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_deviceId->setFont(idFont);
     m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
     idCol->addWidget(m_deviceId);
-    idCol->addWidget(makeHint(QStringLiteral("把它发给需要连过来的伙伴"), selfCard));
     idRow->addLayout(idCol);
     idRow->addStretch();
 
@@ -333,10 +320,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
             submit();
     });
     connect(m_autoAccept, &QAbstractButton::toggled, this, [this] {
-        emit policyChanged(m_autoAccept->isChecked(), m_allowControl->isChecked());
-    });
-    connect(m_allowControl, &QAbstractButton::toggled, this, [this] {
-        emit policyChanged(m_autoAccept->isChecked(), m_allowControl->isChecked());
+        emit policyChanged(m_autoAccept->isChecked());
     });
 
     rebuildRecents();
@@ -348,11 +332,9 @@ void AssistPage::setDeviceId(const QString &deviceId, const QString &name) {
     m_deviceId->setText(formatDeviceId(deviceId));
 }
 
-void AssistPage::setPolicy(bool autoAccept, bool allowControl) {
+void AssistPage::setPolicy(bool autoAccept) {
     const QSignalBlocker blockAuto(m_autoAccept);
-    const QSignalBlocker blockControl(m_allowControl);
     m_autoAccept->setChecked(autoAccept);
-    m_allowControl->setChecked(allowControl);
 }
 
 void AssistPage::setPairingCode(const QString &code) {

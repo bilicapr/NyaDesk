@@ -43,7 +43,7 @@ private slots:
     void onError(const QString &message);
     void onConnectRequested(const QString &input, const QString &pairingCode);
     void onCancelConnectRequested();
-    void onPolicyChanged(bool autoAccept, bool allowControl);
+    void onPolicyChanged(bool autoAccept);
 
 private:
     void setupTrayIcon();

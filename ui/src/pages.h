@@ -23,7 +23,7 @@ class AssistPage : public QWidget {
 public:
     explicit AssistPage(QWidget *parent = nullptr);
     void setDeviceId(const QString &deviceId, const QString &name);
-    void setPolicy(bool autoAccept, bool allowControl);
+    void setPolicy(bool autoAccept);
     void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void setPairingCode(const QString &code);
     void setBusy(bool busy, const QString &status = {});
@@ -33,7 +33,7 @@ signals:
     void connectRequested(const QString &input, const QString &password);
     void cancelRequested();
     void pairingRequested();
-    void policyChanged(bool autoAccept, bool allowControl);
+    void policyChanged(bool autoAccept);
     void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
 private:
@@ -63,7 +63,6 @@ private:
     QTimer *m_copyIdTimer = nullptr;
     bool m_pairVisible = false;
     SwitchButton *m_autoAccept = nullptr;
-    SwitchButton *m_allowControl = nullptr;
     QHBoxLayout *m_recentLayout = nullptr;
     QString m_deviceIdRaw;
     QString m_pairCodeRaw;
