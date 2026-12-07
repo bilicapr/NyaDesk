@@ -3,6 +3,6 @@
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{CaptureError, DesktopCapture};
+pub use windows::{CaptureError, DesktopCapture, MonitorInfo, list_monitors};
 
 // TODO(Linux): add X11 and Wayland capture backends.

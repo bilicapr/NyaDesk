@@ -23,4 +23,11 @@ pub enum FrameData {
         strides: [usize; 3],
         planes: [Vec<u8>; 3],
     },
+    /// Y plane + interleaved UV plane (4:2:0), NVENC / D3D11 native format.
+    Nv12 {
+        y_stride: usize,
+        uv_stride: usize,
+        y: Vec<u8>,
+        uv: Vec<u8>,
+    },
 }

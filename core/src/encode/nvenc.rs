@@ -27,7 +27,7 @@ const BITSTREAM_BUFFER_BYTES: u32 = 16 << 20;
 pub struct NvencEncoder {
     _library: libloading::Library,
     api: NV_ENCODE_API_FUNCTION_LIST,
-    device: ID3D11Device,
+    _device: ID3D11Device,
     encoder: *mut c_void,
     input: *mut c_void,
     bitstream: *mut c_void,
@@ -38,6 +38,7 @@ pub struct NvencEncoder {
     codec: Codec,
     frame_index: u32,
     force_idr: bool,
+    needs_reinit: bool,
 }
 
 unsafe impl Send for NvencEncoder {}
@@ -134,7 +135,7 @@ impl NvencEncoder {
         Ok(Self {
             _library: library,
             api,
-            device,
+            _device: device,
             encoder,
             input: ptr::null_mut(),
             bitstream: ptr::null_mut(),
@@ -145,11 +146,109 @@ impl NvencEncoder {
             codec,
             frame_index: 0,
             force_idr: false,
+            needs_reinit: false,
         })
     }
 
     pub fn force_intra_frame(&mut self) {
         self.force_idr = true;
+    }
+
+    pub fn reconfigure(&mut self, bitrate_bps: u32, fps: u32) {
+        if self.bitrate_bps == bitrate_bps && self.fps == fps {
+            return;
+        }
+        self.bitrate_bps = bitrate_bps;
+        self.fps = fps;
+        if self.width > 0 && self.height > 0 {
+            if self.try_reconfigure_live().is_err() {
+                self.needs_reinit = true;
+            }
+        }
+        self.force_idr = true;
+    }
+
+    fn build_config(&self, width: u32, height: u32) -> (NV_ENC_CONFIG, NV_ENC_INITIALIZE_PARAMS) {
+        let (encode_guid, profile_guid) = match self.codec {
+            Codec::H264 => (NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID),
+            Codec::Hevc => (NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID),
+        };
+        let mut config = NV_ENC_CONFIG {
+            version: NV_ENC_CONFIG_VER,
+            ..Default::default()
+        };
+        config.profileGUID = profile_guid;
+        // Long GOP on reliable QUIC transport (like RustDesk/Sunshine): avoid
+        // periodic 2s IDR bursts that saturate WAN links and trigger frame drops.
+        // Recovery IDRs are still issued immediately via force_intra_frame().
+        config.gopLength = self.fps.saturating_mul(60).max(300);
+        config.frameIntervalP = 1; // no B-frames, ultra-low latency
+        config.rcParams.version = NV_ENC_RC_PARAMS_VER;
+        config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
+        config.rcParams.averageBitRate = self.bitrate_bps;
+        config.rcParams.maxBitRate = self
+            .bitrate_bps
+            .saturating_add(self.bitrate_bps / 4);
+        // Tight low-latency VBV keeps frame sizes smooth over WAN P2P.
+        let frame_bits = (self.bitrate_bps / self.fps.max(1)).max(self.bitrate_bps / 60);
+        config.rcParams.vbvBufferSize = frame_bits.saturating_mul(3).max(131_072);
+        config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+        config.rcParams.lowDelayKeyFrameScale = 1;
+        config.rcParams.set_zeroReorderDelay(1);
+        unsafe {
+            // 4:2:0 + always prepend SPS/PPS (and VPS for HEVC) on every IDR so
+            // recovery frames are always self-contained.
+            match self.codec {
+                Codec::H264 => {
+                    config.encodeCodecConfig.h264Config.chromaFormatIDC = 1;
+                    config.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
+                    config.encodeCodecConfig.h264Config.set_disableSPSPPS(0);
+                    config.encodeCodecConfig.h264Config.idrPeriod = config.gopLength;
+                }
+                Codec::Hevc => {
+                    config.encodeCodecConfig.hevcConfig.set_chromaFormatIDC(1);
+                    config.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
+                    config.encodeCodecConfig.hevcConfig.set_disableSPSPPS(0);
+                    config.encodeCodecConfig.hevcConfig.idrPeriod = config.gopLength;
+                }
+            }
+        }
+
+        let params = NV_ENC_INITIALIZE_PARAMS {
+            version: NV_ENC_INITIALIZE_PARAMS_VER,
+            encodeGUID: encode_guid,
+            // P1 + ULTRA_LOW_LATENCY gives minimum encode latency (<2 ms at 1080p)
+            // matching RustDesk / Sunshine high-FPS streaming.
+            presetGUID: NV_ENC_PRESET_P1_GUID,
+            encodeWidth: width,
+            encodeHeight: height,
+            darWidth: width,
+            darHeight: height,
+            frameRateNum: self.fps,
+            frameRateDen: 1,
+            enableEncodeAsync: 0,
+            enablePTD: 1,
+            tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+            bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
+            ..Default::default()
+        };
+        (config, params)
+    }
+
+    fn try_reconfigure_live(&mut self) -> Result<()> {
+        let Some(reconfigure) = self.api.nvEncReconfigureEncoder else {
+            return Err(other("nvEncReconfigureEncoder missing"));
+        };
+        let (mut config, mut params) = self.build_config(self.width, self.height);
+        params.encodeConfig = &mut config;
+        let mut reinit = NV_ENC_RECONFIGURE_PARAMS {
+            version: NV_ENC_RECONFIGURE_PARAMS_VER,
+            reInitEncodeParams: params,
+            ..Default::default()
+        };
+        reinit.set_forceIDR(1);
+        let status = unsafe { reconfigure(self.encoder, &mut reinit) };
+        self.check(status, "nvEncReconfigureEncoder")
     }
 
     fn last_error(&self) -> String {
@@ -180,54 +279,8 @@ impl NvencEncoder {
     }
 
     fn initialize(&mut self, width: u32, height: u32) -> Result<()> {
-        // Build the encoder configuration ourselves instead of asking the
-        // driver for a preset: on this driver generation the preset query
-        // rejects every GUID with NV_ENC_ERR_UNSUPPORTED_PARAM.
-        let (encode_guid, profile_guid) = match self.codec {
-            Codec::H264 => (NV_ENC_CODEC_H264_GUID, NV_ENC_H264_PROFILE_HIGH_GUID),
-            Codec::Hevc => (NV_ENC_CODEC_HEVC_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID),
-        };
-        let mut config = NV_ENC_CONFIG {
-            version: NV_ENC_CONFIG_VER,
-            ..Default::default()
-        };
-        config.profileGUID = profile_guid;
-        config.gopLength = self.fps.saturating_mul(2).max(2);
-        config.frameIntervalP = 1; // no B-frames, low latency
-        config.rcParams.version = NV_ENC_RC_PARAMS_VER;
-        config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
-        config.rcParams.averageBitRate = self.bitrate_bps;
-        config.rcParams.maxBitRate = self
-            .bitrate_bps
-            .saturating_add(self.bitrate_bps / 2);
-        config.rcParams.vbvBufferSize = self.bitrate_bps / 2;
-        config.rcParams.lowDelayKeyFrameScale = 1;
-        unsafe {
-            // 4:2:0; a zeroed codec config means chromaFormatIDC = 0, which
-            // NVENC rejects as an unsupported color format.
-            match self.codec {
-                Codec::H264 => config.encodeCodecConfig.h264Config.chromaFormatIDC = 1,
-                Codec::Hevc => config.encodeCodecConfig.hevcConfig.set_chromaFormatIDC(1),
-            }
-        }
-
-        let mut params = NV_ENC_INITIALIZE_PARAMS {
-            version: NV_ENC_INITIALIZE_PARAMS_VER,
-            encodeGUID: encode_guid,
-            presetGUID: NV_ENC_PRESET_P4_GUID,
-            encodeWidth: width,
-            encodeHeight: height,
-            darWidth: width,
-            darHeight: height,
-            frameRateNum: self.fps,
-            frameRateDen: 1,
-            enableEncodeAsync: 0,
-            enablePTD: 1,
-            tuningInfo: NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-            bufferFormat: NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12,
-            encodeConfig: &mut config,
-            ..Default::default()
-        };
+        let (mut config, mut params) = self.build_config(width, height);
+        params.encodeConfig = &mut config;
         let init = self
             .api
             .nvEncInitializeEncoder
@@ -274,6 +327,7 @@ impl NvencEncoder {
         self.width = width;
         self.height = height;
         self.frame_index = 0;
+        self.needs_reinit = false;
         Ok(())
     }
 
@@ -296,17 +350,13 @@ impl NvencEncoder {
         self.height = 0;
     }
 
-    /// Encodes one I420 frame and returns the Annex-B access unit.
+    /// Encodes one NV12 or I420 frame and returns the Annex-B access unit.
     pub fn encode(&mut self, frame: &Frame) -> Result<NvencUnit> {
-        let FrameData::I420 { strides, planes } = &frame.data else {
-            return Err(other("NVENC input must be I420"));
-        };
         let (width, height) = (frame.width, frame.height);
         if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
             return Err(other("NVENC requires positive, even dimensions"));
         }
-        if self.width != width || self.height != height {
-            // Size changes rebuild the session buffers (rare: display switch).
+        if self.width != width || self.height != height || self.needs_reinit {
             self.release_buffers();
             self.initialize(width, height)?;
         }
@@ -327,26 +377,70 @@ impl NvencEncoder {
             let _ = self.unlock_input();
             return Err(other("NVENC input buffer is unusable"));
         }
-        unsafe {
-            let base = locked.bufferDataPtr.cast::<u8>();
-            for row in 0..height as usize {
-                let src = &planes[0][row * strides[0]..row * strides[0] + width as usize];
-                ptr::copy_nonoverlapping(src.as_ptr(), base.add(row * pitch), width as usize);
-            }
-            let uv = base.add(pitch * height as usize);
-            for row in 0..(height as usize) / 2 {
-                let src = &planes[1][row * strides[1]..row * strides[1] + (width as usize) / 2];
-                let src2 = &planes[2][row * strides[2]..row * strides[2] + (width as usize) / 2];
-                for col in 0..(width as usize) / 2 {
-                    *uv.add(row * pitch + col * 2) = src[col];
-                    *uv.add(row * pitch + col * 2 + 1) = src2[col];
+        let copy_res = match &frame.data {
+            FrameData::Nv12 {
+                y_stride,
+                uv_stride,
+                y,
+                uv,
+            } => {
+                unsafe {
+                    let base = locked.bufferDataPtr.cast::<u8>();
+                    let w = width as usize;
+                    let h = height as usize;
+                    if *y_stride == pitch && pitch == w {
+                        ptr::copy_nonoverlapping(y.as_ptr(), base, w * h);
+                    } else {
+                        for row in 0..h {
+                            ptr::copy_nonoverlapping(
+                                y.as_ptr().add(row * *y_stride),
+                                base.add(row * pitch),
+                                w,
+                            );
+                        }
+                    }
+                    let uv_dst = base.add(pitch * h);
+                    if *uv_stride == pitch && pitch == w {
+                        ptr::copy_nonoverlapping(uv.as_ptr(), uv_dst, w * (h / 2));
+                    } else {
+                        for row in 0..(h / 2) {
+                            ptr::copy_nonoverlapping(
+                                uv.as_ptr().add(row * *uv_stride),
+                                uv_dst.add(row * pitch),
+                                w,
+                            );
+                        }
+                    }
                 }
+                Ok(())
             }
-        }
+            FrameData::I420 { strides, planes } => {
+                unsafe {
+                    let base = locked.bufferDataPtr.cast::<u8>();
+                    for row in 0..height as usize {
+                        let src = &planes[0][row * strides[0]..row * strides[0] + width as usize];
+                        ptr::copy_nonoverlapping(src.as_ptr(), base.add(row * pitch), width as usize);
+                    }
+                    let uv = base.add(pitch * height as usize);
+                    for row in 0..(height as usize) / 2 {
+                        let src = &planes[1][row * strides[1]..row * strides[1] + (width as usize) / 2];
+                        let src2 = &planes[2][row * strides[2]..row * strides[2] + (width as usize) / 2];
+                        for col in 0..(width as usize) / 2 {
+                            *uv.add(row * pitch + col * 2) = src[col];
+                            *uv.add(row * pitch + col * 2 + 1) = src2[col];
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Err(other("NVENC input must be NV12 or I420")),
+        };
         self.unlock_input()?;
+        copy_res?;
 
         let flags = if self.force_idr {
-            NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32
+            (NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32)
+                | (NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32)
         } else {
             0
         };
