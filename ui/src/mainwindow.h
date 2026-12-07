@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonObject>
 #include <QPointer>
@@ -56,6 +57,9 @@ private:
     void handleIncoming(const QJsonObject &data);
     void closeApprovalPopup(const QString &sessionId);
     void closeAllApprovalPopups();
+    void showControlledBanner(const QString &sessionId);
+    void hideControlledBanner();
+    void updateControlledBanner();
 
     NetClient *m_net = nullptr;
     ProcessManager *m_procs = nullptr;
@@ -78,6 +82,13 @@ private:
     QHash<QString, QString> m_pending;
     RemoteViewWindow *m_remoteWindow = nullptr;
     QHash<QString, QPointer<ApprovalPopup>> m_approvalPopups;
+    QWidget *m_controlledBar = nullptr;
+    QLabel *m_controlledText = nullptr;
+    QPushButton *m_controlledDisconnect = nullptr;
+    QTimer *m_controlledTimer = nullptr;
+    QElapsedTimer m_controlledSince;
+    QString m_controlledSessionId;
+    QHash<QString, QString> m_incomingPeers;
     QString m_pendingDeviceId;
     QString m_pendingPairingCode;
     QString m_connectingSessionId;

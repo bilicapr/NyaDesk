@@ -397,6 +397,10 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
 
     m_statsTimer.setInterval(1000);
     connect(&m_statsTimer, &QTimer::timeout, this, [this] {
+        // QTimer 在 GUI 线程被渲染/上传阻塞时会把窗口拉长到 1.4s 以上，
+        // 若把计数直接当成"每秒帧数"，rx/dec/kbps 都会被等比例放大。
+        // 用真实耗时归一，窗口再抖动读数也不会虚高。
+        const double statsSecs = qMax(0.001, double(m_statsClock.restart()) / 1000.0);
         const quint64 decoded = m_decodedFramesWindow.exchange(0, std::memory_order_relaxed);
         const quint64 rendered = m_renderedFramesWindow.exchange(0, std::memory_order_relaxed);
         const quint64 decFail = m_decodeFailWindow.exchange(0, std::memory_order_relaxed);
@@ -413,15 +417,15 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
             std::lock_guard<std::mutex> lock(m_queueMutex);
             qLen = static_cast<int>(m_packetQueue.size());
         }
-        m_fps = double(decoded);
-        m_renderFps = double(rendered);
+        m_fps = double(decoded) / statsSecs;
+        m_renderFps = double(rendered) / statsSecs;
         if (decoded == 0) {
             if (++m_idleDecodeSecs >= 2)
                 m_decodeMs.store(0.0, std::memory_order_relaxed);
         } else {
             m_idleDecodeSecs = 0;
         }
-        m_kbps = double(rxBytes) * 8.0 / 1000.0;
+        m_kbps = double(rxBytes) * 8.0 / 1000.0 / statsSecs;
         const quint64 totalExpected = rxFrames + lostFrames;
         m_lossPct = totalExpected > 0
                         ? (double(lostFrames) * 100.0 / double(totalExpected))
@@ -429,7 +433,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
 
         if (rxFrames > 0 || lostFrames > 0 || decoded > 0 || decFail > 0) {
             UiPerfSnapshot snap;
-            snap.rxFps = double(rxFrames);
+            snap.rxFps = double(rxFrames) / statsSecs;
             snap.decFps = m_fps;
             snap.lossPct = m_lossPct;
             snap.lostFrames = lostFrames;
@@ -457,6 +461,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
 
         refreshHudOverlay();
     });
+    m_statsClock.start();
     m_statsTimer.start();
     refreshHudOverlay();
 }
