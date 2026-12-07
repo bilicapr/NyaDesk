@@ -135,13 +135,16 @@ ControlCenterMenu::ControlCenterMenu(QWidget *parent) : QMenu(parent) {
 
 void ControlCenterMenu::setState(const ControlCenterState &state) {
     m_state = state;
-    rebuild();
+    m_dirty = true;
+    if (isVisible())
+        rebuild();
 }
 
 void ControlCenterMenu::popupBelow(QWidget *anchor) {
     if (!anchor)
         return;
-    rebuild();
+    if (m_dirty)
+        rebuild();
     adjustSize();
     const QPoint bottomRight = anchor->mapToGlobal(QPoint(anchor->width(), anchor->height() + 4));
     int x = bottomRight.x() - width();
@@ -186,6 +189,7 @@ void ControlCenterMenu::addSectionHeader(QMenu *menu, const QString &text) {
 }
 
 void ControlCenterMenu::rebuild() {
+    m_dirty = false;
     clear();
 
     // 1. 当前屏幕 submenu
@@ -309,6 +313,13 @@ void ControlCenterMenu::rebuild() {
                                 QStringLiteral("实际大小 1:1"), QString(), QString(), !fit);
         connect(a11, &QAction::triggered, this, [this] {
             emit scaleModeChanged(RemoteView::ScaleMode::ActualSize);
+        });
+        auto *aVsync = addRichItem(winMenu, m_state.vsync ? QStringLiteral("check") : QString(),
+                                   QStringLiteral("垂直同步 (VSync)"),
+                                   QStringLiteral("关闭可解锁 90/144fps 并降低显示延迟"),
+                                   QString(), m_state.vsync);
+        connect(aVsync, &QAction::triggered, this, [this] {
+            emit vsyncToggled(!m_state.vsync);
         });
         auto *aMini = addRichItem(winMenu, m_state.miniWindow ? QStringLiteral("check") : QString(),
                                   QStringLiteral("小窗模式"), QString(), QStringLiteral("Ctrl+Alt+U"),

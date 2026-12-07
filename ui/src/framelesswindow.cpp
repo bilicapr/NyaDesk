@@ -146,7 +146,7 @@ bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
     if (eventType == "windows_generic_MSG") {
         auto *msg = static_cast<MSG *>(message);
         if (msg->message == WM_NCHITTEST && !isMaximized()) {
-            const int border = 6;
+            const int border = qMax(6, qRound(6.0 * devicePixelRatioF()));
             RECT rect{};
             GetWindowRect(HWND(winId()), &rect);
             const int x = GET_X_LPARAM(msg->lParam);

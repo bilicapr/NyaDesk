@@ -28,6 +28,7 @@ struct ControlCenterState {
 
     // Window
     RemoteView::ScaleMode scaleMode = RemoteView::ScaleMode::Fit;
+    bool vsync = false;
     bool miniWindow = false;
     int miniOpacity = 100; // 100, 90, 80, 70, 50
     bool fullscreen = false;
@@ -68,6 +69,7 @@ signals:
     void qualityChanged(const QString &preset, const QString &resolution,
                         int fps, int bitrateKbps, const QString &codec);
     void scaleModeChanged(RemoteView::ScaleMode mode);
+    void vsyncToggled(bool enabled);
     void miniWindowToggled(bool enabled);
     void miniOpacityChanged(int percent);
     void volumeChanged(int volume, bool muted);
@@ -97,4 +99,5 @@ private:
     void addSectionHeader(QMenu *menu, const QString &text);
 
     ControlCenterState m_state;
+    bool m_dirty = true;
 };

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <memory>
+#include <mutex>
+
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QJsonObject>
@@ -58,8 +61,14 @@ private:
     void onLocalClipboardChanged();
     void positionDisconnectBanner();
 
+    struct VideoSinkGate {
+        std::mutex mu;
+        RemoteView *view = nullptr;
+    };
+
     QPointer<NetClient> m_net;
     RemoteView *m_view = nullptr;
+    std::shared_ptr<VideoSinkGate> m_videoGate;
     ControlCenterMenu *m_menu = nullptr;
     ControlCenterState m_state;
 

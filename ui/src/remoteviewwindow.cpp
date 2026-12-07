@@ -84,6 +84,18 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     m_view->setSessionId(sessionId.toLongLong());
     setCentralWidget(m_view);
 
+    // Wire zero-GUI-hop direct video packet delivery from NetClient's Media IO thread.
+    m_videoGate = std::make_shared<VideoSinkGate>();
+    m_videoGate->view = m_view;
+    if (m_net) {
+        auto gate = m_videoGate;
+        m_net->setVideoPacketSink([gate](VideoPacket &&pkt) {
+            std::lock_guard<std::mutex> lock(gate->mu);
+            if (gate->view)
+                gate->view->enqueueVideoPacket(std::move(pkt));
+        });
+    }
+
     // --- UU-style left tab bar: active white screen tab + '+' button + signal bars + timer ---
     auto *leftBar = new QWidget(this);
     auto *leftRow = new QHBoxLayout(leftBar);
@@ -255,6 +267,13 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                 showToast(mode == RemoteView::ScaleMode::Fit ? QStringLiteral("窗口：自适应")
                                                              : QStringLiteral("窗口：实际大小 1:1"));
             });
+    connect(m_menu, &ControlCenterMenu::vsyncToggled, this, [this](bool enabled) {
+        m_state.vsync = enabled;
+        m_view->setVsyncEnabled(enabled);
+        m_menu->setState(m_state);
+        showToast(enabled ? QStringLiteral("已开启垂直同步 (VSync)")
+                          : QStringLiteral("已关闭垂直同步 (低延迟高帧率)"));
+    });
     connect(m_menu, &ControlCenterMenu::miniWindowToggled, this,
             &RemoteViewWindow::toggleMiniWindow);
     connect(m_menu, &ControlCenterMenu::miniOpacityChanged, this,
@@ -329,10 +348,13 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         const QString file =
             QDir(dir).filePath(QStringLiteral("NyaDesk_%1.png")
                                    .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
-        const bool ok = m_view->saveScreenshot(file);
-        showToast(ok ? QStringLiteral("截屏已保存：%1").arg(file)
-                     : QStringLiteral("截屏失败"));
+        m_view->saveScreenshotAsync(file);
     });
+    connect(m_view, &RemoteView::screenshotSaved, this,
+            [this](const QString &file, bool ok) {
+                showToast(ok ? QStringLiteral("截屏已保存：%1").arg(file)
+                             : QStringLiteral("截屏失败"));
+            });
     connect(m_menu, &ControlCenterMenu::viewOnlyToggled, this, [this](bool enabled) {
         m_state.viewOnly = enabled;
         m_view->setControlEnabled(!enabled && m_controlAllowed);
@@ -527,7 +549,6 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         m_duration->setText(text);
         m_floatDuration->setText(text);
         updatePerfPill();
-        m_view->setStatistics(m_rttMs, m_state.showStats);
     });
     m_clock.start();
 
@@ -548,7 +569,14 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
 }
 
-RemoteViewWindow::~RemoteViewWindow() = default;
+RemoteViewWindow::~RemoteViewWindow() {
+    if (m_net)
+        m_net->setVideoPacketSink(nullptr);
+    if (m_videoGate) {
+        std::lock_guard<std::mutex> lock(m_videoGate->mu);
+        m_videoGate->view = nullptr;
+    }
+}
 
 void RemoteViewWindow::sendControl(const QJsonObject &params) {
     if (m_net)
@@ -679,8 +707,11 @@ void RemoteViewWindow::updatePerfPill() {
         return;
     const QString rttStr =
         m_rttMs >= 0.0 ? QStringLiteral("%1ms").arg(qRound(m_rttMs)) : QStringLiteral("--ms");
-    const int fps = qRound(m_view->currentFps());
-    const QString text = QStringLiteral("%1 · %2fps").arg(rttStr).arg(fps);
+    const int decFps = qRound(m_view->currentFps());
+    const int renFps = qRound(m_view->currentRenderFps());
+    const QString text = (renFps > 0 && renFps != decFps)
+                             ? QStringLiteral("%1 · %2/%3fps").arg(rttStr).arg(decFps).arg(renFps)
+                             : QStringLiteral("%1 · %2fps").arg(rttStr).arg(decFps);
     if (m_perfPill->text() != text)
         m_perfPill->setText(text);
 }

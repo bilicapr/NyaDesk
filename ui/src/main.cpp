@@ -3,6 +3,7 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QIcon>
+#include <QSurfaceFormat>
 
 #include "appstyle.h"
 #include "debuglog.h"
@@ -46,6 +47,11 @@ void loadBundledFonts() {
 
 int main(int argc, char **argv) {
     DebugLog::installQtHandler();
+    // Default swapInterval=0 unlocks 90/144fps rendering and eliminates +1 frame
+    // VSync display latency; users can toggle VSync dynamically in ControlCenter.
+    QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
+    glFmt.setSwapInterval(0);
+    QSurfaceFormat::setDefaultFormat(glFmt);
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("NyaDesk"));
     app.setApplicationName(QStringLiteral("NyaDesk"));

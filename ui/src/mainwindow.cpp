@@ -163,6 +163,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     connect(m_net, &NetClient::daemonConnected, this, &MainWindow::onDaemonConnected);
     connect(m_net, &NetClient::daemonDisconnected, this,
             &MainWindow::onDaemonDisconnected);
+    connect(m_net, &NetClient::connectFailed, this, &MainWindow::onDaemonConnectFailed);
     connect(m_net, &NetClient::response, this, &MainWindow::onResponse);
     connect(m_net, &NetClient::eventReceived, this, &MainWindow::onEvent);
     connect(m_net, &NetClient::videoFrame, this, [this](const QByteArray &payload) {
@@ -328,31 +329,42 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 }
 
 void MainWindow::startDaemonConnection() {
-    if (m_net->connectToDaemon(m_profile, 50)) {
-        m_settings->setServiceStatus(QStringLiteral("外部守护进程"));
-        return;
-    }
-    if (!m_procs->start(m_profile)) {
-        appendLog(QStringLiteral("本机服务启动失败：%1").arg(m_procs->lastError()));
-        setSignalingBadge(false, false, m_procs->lastError());
-        m_settings->setServiceStatus(QStringLiteral("本机服务启动失败"));
-        return;
-    }
-    m_settings->setServiceStatus(QStringLiteral("由本程序启动（退出 NyaDesk 即停止）"));
-    m_attachAttempts = 0;
-    m_attachTimer->start();
+    // Non-blocking async probe so startup never stalls the GUI main thread.
+    m_initialProbe = true;
+    m_attachInFlight = true;
+    m_net->connectToDaemonAsync(m_profile);
 }
 
 void MainWindow::tryAttachDaemon() {
-    if (m_net->connectToDaemon(m_profile, 60)) {
+    if (m_net->isConnected()) {
         m_attachTimer->stop();
-        appendLog(QStringLiteral("已启动本机服务（nyadesk-net / nyadesk-host）。"));
         return;
     }
+    if (m_attachInFlight)
+        return;
     if (++m_attachAttempts >= 75) {
         m_attachTimer->stop();
         appendLog(QStringLiteral("无法连接本地 nyadesk-net 守护进程。"));
         setSignalingBadge(false, false, QStringLiteral("本地服务未响应"));
+        return;
+    }
+    m_attachInFlight = true;
+    m_net->connectToDaemonAsync(m_profile);
+}
+
+void MainWindow::onDaemonConnectFailed(const QString &) {
+    m_attachInFlight = false;
+    if (m_initialProbe) {
+        m_initialProbe = false;
+        if (!m_procs->start(m_profile)) {
+            appendLog(QStringLiteral("本机服务启动失败：%1").arg(m_procs->lastError()));
+            setSignalingBadge(false, false, m_procs->lastError());
+            m_settings->setServiceStatus(QStringLiteral("本机服务启动失败"));
+            return;
+        }
+        m_settings->setServiceStatus(QStringLiteral("由本程序启动（退出 NyaDesk 即停止）"));
+        m_attachAttempts = 0;
+        m_attachTimer->start();
     }
 }
 
@@ -397,6 +409,14 @@ void MainWindow::appendLog(const QString &text) {
 }
 
 void MainWindow::onDaemonConnected() {
+    m_attachInFlight = false;
+    if (m_attachTimer && m_attachTimer->isActive()) {
+        m_attachTimer->stop();
+        appendLog(QStringLiteral("已启动本机服务（nyadesk-net / nyadesk-host）。"));
+    } else if (m_initialProbe) {
+        m_initialProbe = false;
+        m_settings->setServiceStatus(QStringLiteral("外部守护进程"));
+    }
     appendLog(QStringLiteral("已连接 nyadesk-net。"));
     const QString id = m_net->sendRequest(QStringLiteral("device.info"), {});
     m_pending.insert(id, QStringLiteral("device.info"));

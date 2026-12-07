@@ -35,6 +35,7 @@ protected:
 private slots:
     void onDaemonConnected();
     void onDaemonDisconnected();
+    void onDaemonConnectFailed(const QString &reason);
     void onResponse(const QString &id, bool ok, const QJsonObject &result,
                     const QJsonObject &error);
     void onEvent(const QString &event, const QJsonObject &data);
@@ -68,6 +69,8 @@ private:
     QSystemTrayIcon *m_tray = nullptr;
     QTimer *m_attachTimer = nullptr;
     int m_attachAttempts = 0;
+    bool m_initialProbe = false;
+    bool m_attachInFlight = false;
     QString m_profile;
     AssistPage *m_assist = nullptr;
     DevicePage *m_device = nullptr;
