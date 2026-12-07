@@ -121,9 +121,19 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (!guard.ok) return respond(guard);
 
       if (pathname === "/v1/pairings") {
-        const shard = pickPairingShard();
+        const customCode = body.value.code;
+        if (customCode !== undefined && (typeof customCode !== "string" || !/^\d{6}$/.test(customCode))) {
+          return respond(fail("PAIR_CODE_INVALID", "Custom pairing code must be six digits", 400));
+        }
+        // A custom code lives in the shard named by its own first digit, so
+        // lookup() reaches it without consulting another shard.
+        const shard = customCode !== undefined ? customCode[0] : pickPairingShard();
+        const rawTtl = body.value.ttl_ms;
+        const ttlMs = typeof rawTtl === "number" && Number.isFinite(rawTtl) ? rawTtl : undefined;
         const pairings = env.PAIRING_DO.getByName(`shard-${shard}`);
-        return respond(await pairings.create(bearer.deviceId, ip, shard));
+        return respond(await pairings.create(bearer.deviceId, ip, shard, {
+          ttlMs, code: customCode, renew: body.value.renew === true,
+        }));
       }
       const rawCode = body.value.code;
       const shard = typeof rawCode === "string" && /^\d{6}$/.test(rawCode) ? rawCode[0] : "0";
