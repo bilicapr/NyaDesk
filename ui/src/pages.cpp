@@ -6,11 +6,15 @@
 #include <QClipboard>
 #include <QColor>
 #include <QComboBox>
+#include <QDialog>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -19,6 +23,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -66,6 +71,94 @@ QString formatDeviceId(const QString &id) {
     if (id.size() != 9)
         return id;
     return id.left(3) + QLatin1Char(' ') + id.mid(3, 3) + QLatin1Char(' ') + id.right(3);
+}
+
+struct FavoriteDevice {
+    QString id;
+    QString alias;
+    QString code;
+};
+
+QList<FavoriteDevice> loadFavorites() {
+    QSettings store;
+    QList<FavoriteDevice> items;
+    const QByteArray raw = store.value(QStringLiteral("favorites/items")).toByteArray();
+    if (!raw.isEmpty()) {
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (doc.isArray()) {
+            for (const QJsonValue &val : doc.array()) {
+                const QJsonObject obj = val.toObject();
+                const QString id = obj.value(QStringLiteral("id")).toString().trimmed();
+                if (id.isEmpty())
+                    continue;
+                items.append({
+                    id,
+                    obj.value(QStringLiteral("alias")).toString().trimmed(),
+                    obj.value(QStringLiteral("code")).toString().trimmed(),
+                });
+            }
+        }
+    }
+    // 兼容已有置顶记录：将 recent/pinned 中尚未落入 favorites/items 的设备自动同步进来。
+    const QStringList pinned = store.value(QStringLiteral("recent/pinned")).toStringList();
+    bool migrated = false;
+    for (const QString &pinId : pinned) {
+        const QString clean = pinId.trimmed();
+        if (clean.isEmpty())
+            continue;
+        bool exists = false;
+        for (const auto &it : items) {
+            if (it.id.compare(clean, Qt::CaseInsensitive) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            items.append({clean, QString(), QString()});
+            migrated = true;
+        }
+    }
+    if (migrated) {
+        QJsonArray arr;
+        for (const auto &it : items) {
+            arr.append(QJsonObject{
+                {QStringLiteral("id"), it.id},
+                {QStringLiteral("alias"), it.alias},
+                {QStringLiteral("code"), it.code},
+            });
+        }
+        store.setValue(QStringLiteral("favorites/items"),
+                       QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    }
+    return items;
+}
+
+void saveFavorites(const QList<FavoriteDevice> &items) {
+    QJsonArray arr;
+    QStringList pinned;
+    for (const auto &it : items) {
+        const QString id = it.id.trimmed();
+        if (id.isEmpty())
+            continue;
+        arr.append(QJsonObject{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("alias"), it.alias.trimmed()},
+            {QStringLiteral("code"), it.code.trimmed()},
+        });
+        pinned.append(id);
+    }
+    QSettings store;
+    store.setValue(QStringLiteral("favorites/items"),
+                   QJsonDocument(arr).toJson(QJsonDocument::Compact));
+    store.setValue(QStringLiteral("recent/pinned"), pinned);
+}
+
+int findFavoriteIndex(const QList<FavoriteDevice> &items, const QString &id) {
+    for (int i = 0; i < items.size(); ++i) {
+        if (items.at(i).id.compare(id, Qt::CaseInsensitive) == 0)
+            return i;
+    }
+    return -1;
 }
 
 } // namespace
@@ -377,7 +470,6 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(clearRecents, &QPushButton::clicked, this, [this] {
         QSettings settings;
         settings.setValue(QStringLiteral("recent/devices"), QStringList());
-        settings.setValue(QStringLiteral("recent/pinned"), QStringList());
         rebuildRecents();
     });
     recentRow->addWidget(clearRecents);
@@ -570,6 +662,11 @@ void AssistPage::setBusy(bool busy, const QString &status) {
     m_connectButton->style()->unpolish(m_connectButton);
     m_connectButton->style()->polish(m_connectButton);
     m_connectButton->update();
+    emit busyChanged(busy);
+}
+
+void AssistPage::refreshRecents() {
+    rebuildRecents();
 }
 
 void AssistPage::setConnectingStatus(const QString &status, bool isError) {
@@ -593,9 +690,13 @@ void AssistPage::submit() {
     if (text.isEmpty())
         return;
     addRecent(text);
-    // The page connects by device ID only; a pairing code is entered on the
-    // peer's side of the handshake instead.
-    emit connectRequested(text, QString());
+    // 若该设备在收藏中配置了验证码，自动携带以支持一键直连；否则走对方弹窗确认。
+    QString savedCode;
+    const QList<FavoriteDevice> favs = loadFavorites();
+    const int idx = findFavoriteIndex(favs, text);
+    if (idx >= 0)
+        savedCode = favs.at(idx).code;
+    emit connectRequested(text, savedCode);
 }
 
 void AssistPage::addRecent(const QString &id) {
@@ -618,16 +719,16 @@ void AssistPage::rebuildRecents() {
     QWidget *host = m_recentLayout->parentWidget();
     QSettings settings;
     const QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
-    const QStringList pinned = settings.value(QStringLiteral("recent/pinned")).toStringList();
+    const QList<FavoriteDevice> favs = loadFavorites();
     if (list.isEmpty()) {
         m_recentLayout->addWidget(makeHint(QStringLiteral("暂无记录"), host), 0, 0);
         return;
     }
-    // 置顶的排前面，其余保持原有顺序。
+    // 收藏/置顶的排前面，其余保持原有顺序。
     QStringList ordered;
-    for (const QString &id : pinned) {
-        if (list.contains(id) && !ordered.contains(id))
-            ordered << id;
+    for (const auto &fav : favs) {
+        if (list.contains(fav.id) && !ordered.contains(fav.id))
+            ordered << fav.id;
     }
     for (const QString &id : list) {
         if (!ordered.contains(id))
@@ -640,7 +741,10 @@ void AssistPage::rebuildRecents() {
 
     for (int i = 0; i < ordered.size(); ++i) {
         const QString id = ordered.at(i);
-        const bool isPinned = pinned.contains(id);
+        const int favIdx = findFavoriteIndex(favs, id);
+        const bool isPinned = favIdx >= 0;
+        const QString displayText =
+            (isPinned && !favs.at(favIdx).alias.isEmpty()) ? favs.at(favIdx).alias : id;
 
         auto *cell = new QFrame(host);
         cell->setObjectName(QStringLiteral("recentChip"));
@@ -656,22 +760,27 @@ void AssistPage::rebuildRecents() {
         star->setIconSize(QSize(14, 14));
         star->setFixedSize(16, 16);
         star->setCursor(Qt::PointingHandCursor);
-        star->setToolTip(isPinned ? QStringLiteral("取消置顶") : QStringLiteral("置顶"));
+        star->setToolTip(isPinned ? QStringLiteral("取消收藏") : QStringLiteral("收藏设备"));
         connect(star, &QPushButton::clicked, this, [this, id, isPinned] {
-            QSettings store;
-            QStringList next = store.value(QStringLiteral("recent/pinned")).toStringList();
-            if (isPinned)
-                next.removeAll(id);
-            else
-                next.prepend(id);
-            store.setValue(QStringLiteral("recent/pinned"), next);
+            QList<FavoriteDevice> next = loadFavorites();
+            const int pos = findFavoriteIndex(next, id);
+            if (isPinned) {
+                if (pos >= 0)
+                    next.removeAt(pos);
+            } else if (pos < 0) {
+                next.prepend({id, QString(), QString()});
+            }
+            saveFavorites(next);
             rebuildRecents();
+            emit favoritesChanged();
         });
         cellLayout->addWidget(star);
 
-        auto *name = new QPushButton(id, cell);
+        auto *name = new QPushButton(displayText, cell);
         name->setObjectName(QStringLiteral("recentId"));
         name->setCursor(Qt::PointingHandCursor);
+        if (displayText != id)
+            name->setToolTip(QStringLiteral("设备ID：%1").arg(id));
         connect(name, &QPushButton::clicked, this, [this, id] {
             m_input->setText(id);
             m_connectButton->setEnabled(true);
@@ -690,9 +799,6 @@ void AssistPage::rebuildRecents() {
             QStringList next = store.value(QStringLiteral("recent/devices")).toStringList();
             next.removeAll(id);
             store.setValue(QStringLiteral("recent/devices"), next);
-            QStringList pins = store.value(QStringLiteral("recent/pinned")).toStringList();
-            pins.removeAll(id);
-            store.setValue(QStringLiteral("recent/pinned"), pins);
             rebuildRecents();
         });
         cellLayout->addWidget(remove);
@@ -710,64 +816,270 @@ void AssistPage::rebuildRecents() {
     }
 }
 
-DevicePage::DevicePage(QWidget *parent) : QWidget(parent) {
+FavoritesPage::FavoritesPage(QWidget *parent) : QWidget(parent) {
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(28, 24, 28, 24);
-    root->setSpacing(18);
-    root->addWidget(makePageTitle(QStringLiteral("我的设备"), this));
+    root->setContentsMargins(32, 22, 32, 24);
+    root->setSpacing(16);
 
-    auto *card = makeCard(this);
-    auto *layout = new QVBoxLayout(card);
+    auto *headRow = new QHBoxLayout();
+    headRow->setContentsMargins(0, 0, 0, 0);
+    headRow->addWidget(makePageTitle(QStringLiteral("收藏设备"), this));
+    headRow->addStretch();
+
+    auto *addButton = new QPushButton(QStringLiteral("添加收藏设备"), this);
+    addButton->setObjectName(QStringLiteral("outlineBtn"));
+    addButton->setFixedHeight(34);
+    addButton->setMinimumWidth(116);
+    addButton->setCursor(Qt::PointingHandCursor);
+    connect(addButton, &QPushButton::clicked, this, [this] { openEditor(); });
+    headRow->addWidget(addButton);
+    root->addLayout(headRow);
+
+    auto *scroll = new QScrollArea(this);
+    scroll->setObjectName(QStringLiteral("favScroll"));
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    m_listHost = new QWidget(scroll);
+    m_listLayout = new QVBoxLayout(m_listHost);
+    m_listLayout->setContentsMargins(0, 0, 0, 0);
+    m_listLayout->setSpacing(10);
+    scroll->setWidget(m_listHost);
+
+    root->addWidget(scroll, 1);
+
+    rebuildList();
+}
+
+void FavoritesPage::reload() {
+    rebuildList();
+}
+
+void FavoritesPage::setBusy(bool busy) {
+    if (m_busy == busy)
+        return;
+    m_busy = busy;
+    rebuildList();
+}
+
+void FavoritesPage::openEditor(const QString &existingId) {
+    QList<FavoriteDevice> favs = loadFavorites();
+    const int existingIdx = existingId.isEmpty() ? -1 : findFavoriteIndex(favs, existingId);
+    const bool isEdit = existingIdx >= 0;
+
+    QDialog dialog(this);
+    dialog.setObjectName(QStringLiteral("favDialog"));
+    dialog.setWindowTitle(isEdit ? QStringLiteral("编辑收藏设备") : QStringLiteral("添加收藏设备"));
+    dialog.setModal(true);
+    dialog.setFixedWidth(380);
+
+    auto *layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(24, 20, 24, 20);
     layout->setSpacing(10);
-    layout->addWidget(makeCardTitle(QStringLiteral("本机"), card));
-    layout->addWidget(makeSeparator(card));
 
-    auto addRow = [&layout, card](const QString &caption) {
-        auto *row = new QHBoxLayout();
-        auto *label = makeHint(caption, card);
-        label->setMinimumWidth(90);
-        row->addWidget(label);
-        auto *value = new QLabel(QStringLiteral("—"), card);
-        value->setObjectName(QStringLiteral("value"));
-        value->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        row->addWidget(value, 1);
-        layout->addLayout(row);
-        return value;
-    };
-    m_name = addRow(QStringLiteral("名称"));
-    m_id = addRow(QStringLiteral("设备 ID"));
-    m_platform = addRow(QStringLiteral("平台"));
-    m_status = addRow(QStringLiteral("信令服务器"));
-    m_policy = addRow(QStringLiteral("被控策略"));
+    layout->addWidget(makeCardTitle(
+        isEdit ? QStringLiteral("编辑收藏设备") : QStringLiteral("添加收藏设备"), &dialog));
+    layout->addSpacing(4);
 
-    root->addWidget(card);
-    root->addStretch();
-}
+    layout->addWidget(makeHint(QStringLiteral("设备ID"), &dialog));
+    auto *idEdit = new QLineEdit(&dialog);
+    idEdit->setPlaceholderText(QStringLiteral("请输入 9 位设备ID"));
+    idEdit->setFixedHeight(34);
+    if (isEdit)
+        idEdit->setText(favs.at(existingIdx).id);
+    layout->addWidget(idEdit);
 
-void DevicePage::setInfo(const QString &name, const QString &deviceId, const QString &platform,
-                         bool serverConnected, bool autoAccept, bool allowControl) {
-    m_name->setText(name);
-    m_id->setText(deviceId);
-    m_platform->setText(platform);
-    m_status->setText(serverConnected ? QStringLiteral("已连接") : QStringLiteral("离线"));
-    m_status->setStyleSheet(serverConnected ? QStringLiteral("color:#1a9c5b;")
-                                            : QStringLiteral("color:#d64545;"));
-    m_policy->setText(autoAccept ? (allowControl ? QStringLiteral("自动接受 · 允许键鼠")
-                                                 : QStringLiteral("自动接受 · 仅观看"))
-                                 : QStringLiteral("需确认"));
-}
+    layout->addWidget(makeHint(QStringLiteral("备注名称（选填）"), &dialog));
+    auto *aliasEdit = new QLineEdit(&dialog);
+    aliasEdit->setPlaceholderText(QStringLiteral("留空则直接显示设备ID"));
+    aliasEdit->setFixedHeight(34);
+    if (isEdit)
+        aliasEdit->setText(favs.at(existingIdx).alias);
+    layout->addWidget(aliasEdit);
 
-void DevicePage::setSignaling(bool online, const QString &error) {
-    if (online) {
-        m_status->setText(QStringLiteral("已连接"));
-        m_status->setStyleSheet(QStringLiteral("color:#1a9c5b;"));
-    } else {
-        m_status->setText(error.isEmpty() ? QStringLiteral("离线")
-                                          : QStringLiteral("离线：%1").arg(error));
-        m_status->setStyleSheet(QStringLiteral("color:#d64545;"));
-        m_status->setWordWrap(true);
+    layout->addWidget(makeHint(QStringLiteral("设备验证码（选填，填写后可一键免确认直连）"), &dialog));
+    auto *codeEdit = new QLineEdit(&dialog);
+    codeEdit->setPlaceholderText(QStringLiteral("6 位设备验证码（选填）"));
+    codeEdit->setMaxLength(6);
+    codeEdit->setFixedHeight(34);
+    codeEdit->setEchoMode(QLineEdit::Password);
+    if (isEdit)
+        codeEdit->setText(favs.at(existingIdx).code);
+    layout->addWidget(codeEdit);
+
+    auto *errorLabel = new QLabel(&dialog);
+    errorLabel->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errorLabel->hide();
+    layout->addWidget(errorLabel);
+
+    layout->addSpacing(8);
+    auto *btnRow = new QHBoxLayout();
+    btnRow->setSpacing(10);
+    btnRow->addStretch();
+    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
+    cancelBtn->setFixedSize(80, 32);
+    cancelBtn->setCursor(Qt::PointingHandCursor);
+    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
+    btnRow->addWidget(cancelBtn);
+
+    auto *saveBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    saveBtn->setObjectName(QStringLiteral("primary"));
+    saveBtn->setFixedSize(80, 32);
+    saveBtn->setCursor(Qt::PointingHandCursor);
+    saveBtn->setDefault(true);
+    connect(saveBtn, &QPushButton::clicked, &dialog, [&] {
+        QString cleanId = idEdit->text().simplified();
+        cleanId.remove(QLatin1Char(' '));
+        if (cleanId.isEmpty()) {
+            errorLabel->setText(QStringLiteral("请输入设备ID"));
+            errorLabel->show();
+            idEdit->setFocus();
+            return;
+        }
+        const QString alias = aliasEdit->text().trimmed();
+        const QString code = codeEdit->text().trimmed();
+
+        QList<FavoriteDevice> next = loadFavorites();
+        const int dupIdx = findFavoriteIndex(next, cleanId);
+        if (isEdit) {
+            const int curIdx = findFavoriteIndex(next, existingId);
+            if (curIdx >= 0) {
+                if (dupIdx >= 0 && dupIdx != curIdx)
+                    next.removeAt(dupIdx);
+                const int targetIdx = findFavoriteIndex(next, existingId);
+                if (targetIdx >= 0)
+                    next[targetIdx] = {cleanId, alias, code};
+            }
+        } else {
+            if (dupIdx >= 0) {
+                next[dupIdx] = {cleanId, alias, code};
+            } else {
+                next.prepend({cleanId, alias, code});
+            }
+        }
+        saveFavorites(next);
+        dialog.accept();
+    });
+    btnRow->addWidget(saveBtn);
+    layout->addLayout(btnRow);
+
+    if (dialog.exec() == QDialog::Accepted) {
+        rebuildList();
+        emit favoritesChanged();
     }
+}
+
+void FavoritesPage::rebuildList() {
+    if (!m_listLayout || !m_listHost)
+        return;
+    while (QLayoutItem *item = m_listLayout->takeAt(0)) {
+        if (QWidget *w = item->widget())
+            w->deleteLater();
+        delete item;
+    }
+
+    const QList<FavoriteDevice> favs = loadFavorites();
+    if (favs.isEmpty()) {
+        auto *emptyCard = makeCard(m_listHost);
+        auto *emptyLayout = new QVBoxLayout(emptyCard);
+        emptyLayout->setContentsMargins(24, 40, 24, 40);
+        emptyLayout->setSpacing(8);
+        auto *title = new QLabel(QStringLiteral("暂无收藏设备"), emptyCard);
+        title->setAlignment(Qt::AlignCenter);
+        title->setStyleSheet(QStringLiteral("font-size:14px;color:#4e5969;"));
+        auto *hint = makeHint(
+            QStringLiteral("点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏"),
+            emptyCard);
+        hint->setAlignment(Qt::AlignCenter);
+        emptyLayout->addWidget(title);
+        emptyLayout->addWidget(hint);
+        m_listLayout->addWidget(emptyCard);
+        m_listLayout->addStretch();
+        return;
+    }
+
+    for (const FavoriteDevice &fav : favs) {
+        auto *card = new QFrame(m_listHost);
+        card->setObjectName(QStringLiteral("favCard"));
+        card->setFixedHeight(66);
+
+        auto *row = new QHBoxLayout(card);
+        row->setContentsMargins(18, 0, 16, 0);
+        row->setSpacing(14);
+
+        auto *badge = new QLabel(card);
+        badge->setObjectName(QStringLiteral("favBadge"));
+        badge->setFixedSize(34, 34);
+        badge->setAlignment(Qt::AlignCenter);
+        badge->setPixmap(Icons::pixmap(QStringLiteral("win-grid"), QColor(0xff, 0xff, 0xff), 18));
+        row->addWidget(badge);
+
+        const QString labelText = fav.alias.isEmpty() ? fav.id : fav.alias;
+        auto *nameLabel = new QLabel(labelText, card);
+        nameLabel->setObjectName(QStringLiteral("favName"));
+        if (!fav.alias.isEmpty())
+            nameLabel->setToolTip(QStringLiteral("设备ID：%1").arg(fav.id));
+        row->addWidget(nameLabel);
+        row->addStretch();
+
+        auto *connectBtn = new QPushButton(QStringLiteral("连接"), card);
+        connectBtn->setObjectName(QStringLiteral("outlineBtn"));
+        connectBtn->setFixedSize(72, 30);
+        connectBtn->setCursor(Qt::PointingHandCursor);
+        connectBtn->setEnabled(!m_busy);
+        const QString devId = fav.id;
+        const QString devCode = fav.code;
+        connect(connectBtn, &QPushButton::clicked, this, [this, devId, devCode] {
+            // 同步写入最近连接，保持两侧记录一致。
+            QSettings store;
+            QStringList recents = store.value(QStringLiteral("recent/devices")).toStringList();
+            recents.removeAll(devId);
+            recents.prepend(devId);
+            while (recents.size() > 8)
+                recents.removeLast();
+            store.setValue(QStringLiteral("recent/devices"), recents);
+            emit favoritesChanged();
+            emit connectRequested(devId, devCode);
+        });
+        row->addWidget(connectBtn);
+
+        auto *moreBtn = new QPushButton(card);
+        moreBtn->setObjectName(QStringLiteral("iconFlat"));
+        moreBtn->setIcon(Icons::icon(QStringLiteral("more"), QColor(0x26, 0x2a, 0x30), 16));
+        moreBtn->setIconSize(QSize(16, 16));
+        moreBtn->setFixedSize(28, 28);
+        moreBtn->setCursor(Qt::PointingHandCursor);
+        moreBtn->setToolTip(QStringLiteral("更多操作"));
+        connect(moreBtn, &QPushButton::clicked, this, [this, moreBtn, devId] {
+            QMenu menu(this);
+            QAction *editAct = menu.addAction(
+                Icons::icon(QStringLiteral("edit"), QColor(0x3c, 0x40, 0x48), 14),
+                QStringLiteral("编辑"));
+            QAction *delAct = menu.addAction(
+                Icons::icon(QStringLiteral("trash"), QColor(0x3c, 0x40, 0x48), 14),
+                QStringLiteral("删除设备"));
+            QAction *chosen = menu.exec(
+                moreBtn->mapToGlobal(QPoint(0, moreBtn->height() + 4)));
+            if (chosen == editAct) {
+                openEditor(devId);
+            } else if (chosen == delAct) {
+                QList<FavoriteDevice> next = loadFavorites();
+                const int idx = findFavoriteIndex(next, devId);
+                if (idx >= 0) {
+                    next.removeAt(idx);
+                    saveFavorites(next);
+                    rebuildList();
+                    emit favoritesChanged();
+                }
+            }
+        });
+        row->addWidget(moreBtn);
+
+        m_listLayout->addWidget(card);
+    }
+    m_listLayout->addStretch();
 }
 
 SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
