@@ -1,11 +1,15 @@
 import type { DeviceDO } from "./device_do";
 import type { PairingDO } from "./pairing_do";
+import type { RelayDO } from "./relay_do";
 
 export interface Env {
   DEVICE_DO: DurableObjectNamespace<DeviceDO>;
   PAIRING_DO: DurableObjectNamespace<PairingDO>;
+  RELAY_DO?: DurableObjectNamespace<RelayDO>;
   // Optional Wrangler variable for local expiry tests; defaults to five minutes.
   PAIRING_TTL_MS?: string;
+  // Set to "false" to disable symmetric-NAT QUIC WebSocket relay fallback.
+  RELAY_ENABLED?: string;
 }
 
 export const PROTOCOL_VERSION = 1;
@@ -42,7 +46,8 @@ export interface SocketSession {
 
 export type ErrorCode =
   | "AUTH_FAILED" | "TOKEN_INVALID" | "PAIR_CODE_INVALID" | "PAIR_CODE_EXPIRED"
-  | "DEVICE_OFFLINE" | "SIGNAL_REJECTED" | "RATE_LIMITED" | "PROTO_UNSUPPORTED";
+  | "DEVICE_OFFLINE" | "SIGNAL_REJECTED" | "RATE_LIMITED" | "PROTO_UNSUPPORTED"
+  | "RELAY_UNAVAILABLE";
 
 export interface ProtocolError {
   type: "error";

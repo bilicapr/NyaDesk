@@ -7,8 +7,16 @@ const IP_LIMIT = 30;
 const CODE_SPACE = 1_000_000;
 const CODE_PATTERN = /^\d{6}$/;
 
-function randomCode(): string {
+function randomCode(shardPrefix?: string): string {
   const random = new Uint32Array(1);
+  if (shardPrefix && /^\d$/.test(shardPrefix)) {
+    const subSpace = CODE_SPACE / 10;
+    const limit = Math.floor(2 ** 32 / subSpace) * subSpace;
+    do {
+      crypto.getRandomValues(random);
+    } while (random[0] >= limit);
+    return shardPrefix + String(random[0] % subSpace).padStart(5, "0");
+  }
   const limit = Math.floor(2 ** 32 / CODE_SPACE) * CODE_SPACE;
   do {
     crypto.getRandomValues(random);
@@ -36,13 +44,13 @@ export class PairingDO extends DurableObject<Env> {
     `);
   }
 
-  async create(deviceId: string, ip: string): Promise<Result<{ code: string; expires_at: number }>> {
+  async create(deviceId: string, ip: string, shardPrefix?: string): Promise<Result<{ code: string; expires_at: number }>> {
     const now = Date.now();
     const result = this.ctx.storage.transactionSync(() => {
       if (!this.takeRateSlot(deviceId, ip, now)) return fail("RATE_LIMITED", "Too many pairing requests", 429);
       const expires_at = now + this.ttlMs;
       for (let attempts = 0; attempts < 16; attempts++) {
-        const code = randomCode();
+        const code = randomCode(shardPrefix);
         const [inserted] = this.ctx.storage.sql.exec(
           "INSERT OR IGNORE INTO codes VALUES (?, ?, ?) RETURNING code", code, deviceId, expires_at,
         ).toArray();

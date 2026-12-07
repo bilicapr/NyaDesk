@@ -6,9 +6,20 @@ import {
 
 export { DeviceDO } from "./device_do";
 export { PairingDO } from "./pairing_do";
+export { RelayDO } from "./relay_do";
 
-const VERSION = "0.1.0";
-const PAIRING_SINGLETON = "global";
+const VERSION = "0.2.0";
+const SESSION_ID_PATTERN = /^[1-9]\d{0,19}$/;
+
+function pickPairingShard(): string {
+  const b = new Uint8Array(1);
+  let v: number;
+  do {
+    crypto.getRandomValues(b);
+    v = b[0];
+  } while (v >= 250);
+  return String(v % 10);
+}
 
 function respond(result: Result<unknown>): Response {
   return result.ok ? Response.json(result.value) : Response.json(result.error, { status: result.status });
@@ -68,6 +79,28 @@ async function route(request: Request, env: Env): Promise<Response> {
       }
       return env.DEVICE_DO.getByName(bearer.deviceId).fetch(request);
     }
+    case "GET /v1/relay": {
+      const bearer = readBearer(request);
+      if (!bearer) return respond(tokenError);
+      if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return respond(fail("SIGNAL_REJECTED", "Expected a WebSocket upgrade", 426));
+      }
+      if (!env.RELAY_DO || env.RELAY_ENABLED === "false") {
+        return respond(fail("RELAY_UNAVAILABLE", "Relay transport is disabled", 503));
+      }
+      const url = new URL(request.url);
+      const sessionId = url.searchParams.get("session_id") ?? "";
+      const role = url.searchParams.get("role") ?? "";
+      const peer = url.searchParams.get("peer") ?? "";
+      if (!SESSION_ID_PATTERN.test(sessionId) || (role !== "client" && role !== "host") ||
+          !isDeviceId(peer) || peer === bearer.deviceId) {
+        return respond(fail("SIGNAL_REJECTED", "Invalid relay session parameters", 400));
+      }
+      if (!(await env.DEVICE_DO.getByName(bearer.deviceId).authorize(bearer.token))) {
+        return respond(tokenError);
+      }
+      return env.RELAY_DO.getByName(sessionId).fetch(request);
+    }
     case "POST /v1/token/revoke":
     case "POST /v1/pairings":
     case "POST /v1/pairings/lookup": {
@@ -81,10 +114,15 @@ async function route(request: Request, env: Env): Promise<Response> {
 
       // Cloudflare sets this header at the edge. Keep a shared fallback for local requests.
       const ip = request.headers.get("CF-Connecting-IP") || "local";
-      const pairings = env.PAIRING_DO.getByName(PAIRING_SINGLETON);
-      return pathname === "/v1/pairings"
-        ? respond(await pairings.create(bearer.deviceId, ip))
-        : respond(await pairings.lookup(bearer.deviceId, ip, body.value.code));
+      if (pathname === "/v1/pairings") {
+        const shard = pickPairingShard();
+        const pairings = env.PAIRING_DO.getByName(`shard-${shard}`);
+        return respond(await pairings.create(bearer.deviceId, ip, shard));
+      }
+      const rawCode = body.value.code;
+      const shard = typeof rawCode === "string" && /^\d{6}$/.test(rawCode) ? rawCode[0] : "0";
+      const pairings = env.PAIRING_DO.getByName(`shard-${shard}`);
+      return respond(await pairings.lookup(bearer.deviceId, ip, rawCode));
     }
     default:
       return respond(fail("SIGNAL_REJECTED", "Route not found", 404));

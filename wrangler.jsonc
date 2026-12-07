@@ -6,12 +6,14 @@
   "send_metrics": false,
   "exports": {
     "DeviceDO": { "type": "durable-object", "storage": "sqlite" },
-    "PairingDO": { "type": "durable-object", "storage": "sqlite" }
+    "PairingDO": { "type": "durable-object", "storage": "sqlite" },
+    "RelayDO": { "type": "durable-object" }
   },
   "durable_objects": {
     "bindings": [
       { "name": "DEVICE_DO", "class_name": "DeviceDO" },
-      { "name": "PAIRING_DO", "class_name": "PairingDO" }
+      { "name": "PAIRING_DO", "class_name": "PairingDO" },
+      { "name": "RELAY_DO", "class_name": "RelayDO" }
     ]
   }
 }

@@ -39,6 +39,8 @@ function isSignalPayload(value: unknown): value is JsonObject {
         (value.kind === "answer" || typeof value.password_required === "boolean");
     case "candidate":
       return isCandidate(value.candidate);
+    case "relay":
+      return true;
     case "reject":
       return typeof value.reason === "string";
     default:
