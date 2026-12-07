@@ -7,7 +7,11 @@
   "exports": {
     "DeviceDO": { "type": "durable-object", "storage": "sqlite" },
     "PairingDO": { "type": "durable-object", "storage": "sqlite" },
-    "RelayDO": { "type": "durable-object" }
+    // RelayDO holds no durable state (opaque QUIC datagrams only), but wrangler
+    // requires an explicit storage backend for every exported Durable Object
+    // class; omitting it fails startup with
+    // `"exports.RelayDO.storage" is required for state "created"`.
+    "RelayDO": { "type": "durable-object", "storage": "sqlite" }
   },
   "durable_objects": {
     "bindings": [
