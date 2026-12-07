@@ -1,7 +1,7 @@
 # FFmpeg dev kit used by ffmpeg-sys-next on Windows (headers + import libs),
-# plus libclang for its bindgen step. setup-toolchain installs both under
-# %LOCALAPPDATA%\Programs\NyaDeskTools; override on other machines with the
-# FFMPEG_DIR / LIBCLANG_PATH environment variables.
-[env]
-FFMPEG_DIR = { value = "C:/Users/bilicapr/AppData/Local/Programs/NyaDeskTools/ffmpeg", force = false }
-LIBCLANG_PATH = { value = "C:/Users/bilicapr/AppData/Local/Programs/NyaDeskTools/python/Lib/site-packages/clang/native", force = false }
+# plus libclang for its bindgen step.
+#
+# Do not hardcode user-specific paths here. Set the FFMPEG_DIR and
+# LIBCLANG_PATH environment variables on your build machine (for example,
+# pointing at %LOCALAPPDATA%\Programs\NyaDeskTools\ffmpeg and the directory
+# containing libclang.dll), or override them in an untracked local config.
