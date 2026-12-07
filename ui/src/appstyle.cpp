@@ -227,5 +227,52 @@ QPushButton#chip {
     color: #3c4048;
 }
 QPushButton#chip:hover { border-color: #2b6cf7; color: #2b6cf7; }
+/* Popup surfaces are drawn by the platform style, so the global text colour
+   above lands on a dark Windows menu background and the items become
+   unreadable. Paint both the menu and the combo popup explicitly. */
+QMenu {
+    background: #ffffff;
+    border: 1px solid #e4e7ed;
+    border-radius: 8px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 7px 28px 7px 12px;
+    border-radius: 6px;
+    background: transparent;
+    color: #1f2329;
+}
+QMenu::item:selected {
+    background: #e8f0ff;
+    color: #2b6cf7;
+}
+QMenu::item:disabled {
+    color: #9aa0a8;
+}
+QMenu::separator {
+    height: 1px;
+    background: #eef0f4;
+    margin: 5px 8px;
+}
+QComboBox {
+    background: #ffffff;
+    border: 1px solid #dcdfe6;
+    border-radius: 6px;
+    padding: 5px 8px;
+    min-height: 20px;
+    color: #1f2329;
+}
+QComboBox:hover { border-color: #2b6cf7; }
+QComboBox::drop-down { border: none; width: 20px; }
+QComboBox QAbstractItemView {
+    background: #ffffff;
+    border: 1px solid #e4e7ed;
+    border-radius: 8px;
+    padding: 4px;
+    outline: 0;
+    color: #1f2329;
+    selection-background-color: #e8f0ff;
+    selection-color: #2b6cf7;
+}
 )");
 }
