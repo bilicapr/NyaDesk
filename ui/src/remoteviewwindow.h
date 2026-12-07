@@ -1,16 +1,20 @@
 #pragma once
 
+#include <QByteArray>
 #include <QElapsedTimer>
+#include <QJsonObject>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
 
+#include "controlcenter.h"
 #include "framelesswindow.h"
 
 class NetClient;
 class RemoteView;
 class QLabel;
 class QPushButton;
+class QWidget;
 
 class RemoteViewWindow : public FramelessWindow {
     Q_OBJECT
@@ -24,27 +28,68 @@ public:
     QString sessionId() const { return m_sessionId; }
     void setPermission(bool view, bool control);
     void handleVideoFrame(const QByteArray &payload);
-    void setStatus(double rttMs);
+    void handleControlEvent(const QJsonObject &data);
+    void setStatus(double rttMs, const QString &addr = {});
+    void notifyRemoteDisconnected(const QString &reason = {});
 
 signals:
     void closed(const QString &sessionId);
+    void newConnectionRequested();
+    void reconnectRequested();
 
 protected:
+    bool event(QEvent *e) override;
     void closeEvent(QCloseEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
 
 private:
     void toggleFullscreen();
+    void toggleMiniWindow(bool enabled);
+    void applyMiniOpacity(int percent);
     void requestDisconnect();
+    void openControlCenter(QWidget *anchor);
+    void updateTabTitle();
+    void updateSignalIndicator();
+    void updatePerfPill();
+    void updateMuteIcon();
+    void updateFloatingBarVisibility();
+    void showToast(const QString &message);
+    void sendControl(const QJsonObject &params);
+    void onLocalClipboardChanged();
+    void positionDisconnectBanner();
 
     QPointer<NetClient> m_net;
     RemoteView *m_view = nullptr;
+    ControlCenterMenu *m_menu = nullptr;
+    ControlCenterState m_state;
+
+    // Top bar elements
+    QLabel *m_tabTitle = nullptr;
+    QLabel *m_signalBars = nullptr;
+    QLabel *m_perfPill = nullptr;
     QLabel *m_duration = nullptr;
-    QPushButton *m_statsButton = nullptr;
+    QPushButton *m_muteButton = nullptr;
+    QPushButton *m_debugButton = nullptr;
+    QPushButton *m_controlCenterButton = nullptr;
+
+    // Fullscreen floating pill, toast, and unexpected disconnect banner
+    QWidget *m_floatingBar = nullptr;
+    QLabel *m_floatDuration = nullptr;
+    QPushButton *m_floatMenuBtn = nullptr;
+    QLabel *m_toast = nullptr;
+    QTimer m_toastTimer;
+    QWidget *m_disconnectBanner = nullptr;
+    QLabel *m_disconnectReason = nullptr;
+
     QTimer m_clock;
     QElapsedTimer m_start;
     double m_rttMs = -1.0;
     QString m_sessionId;
-    bool m_fullscreen = false;
+    QString m_peerTitle;
+    QRect m_normalGeometry;
+    QByteArray m_lastClipboardHash;
     bool m_viewAllowed = true;
     bool m_controlAllowed = true;
+    bool m_userDisconnected = false;
+    bool m_sessionEnded = false;
 };
