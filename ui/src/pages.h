@@ -37,6 +37,7 @@ private:
     void addRecent(const QString &id);
     void rebuildRecents();
     void flashCopied(QPushButton *button, QTimer *timer, const QString &originalText);
+    void updatePairDisplay();
 
     QLabel *m_deviceId = nullptr;
     QLabel *m_pairCode = nullptr;
@@ -46,10 +47,10 @@ private:
     QPushButton *m_connectButton = nullptr;
     QLabel *m_connectStatus = nullptr;
     QPushButton *m_pairButton = nullptr;
-    QPushButton *m_copyIdButton = nullptr;
-    QPushButton *m_copyPairButton = nullptr;
+    QPushButton *m_copyShareButton = nullptr;
+    QPushButton *m_pairToggleButton = nullptr;
     QTimer *m_copyIdTimer = nullptr;
-    QTimer *m_copyPairTimer = nullptr;
+    bool m_pairVisible = false;
     SwitchButton *m_autoAccept = nullptr;
     SwitchButton *m_allowControl = nullptr;
     QHBoxLayout *m_recentLayout = nullptr;
