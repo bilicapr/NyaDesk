@@ -55,7 +55,9 @@ private:
     QPushButton *m_copyShareButton = nullptr;
     QPushButton *m_pairToggleButton = nullptr;
     QPushButton *m_pairMenuButton = nullptr;
-    QComboBox *m_pairMode = nullptr;
+    QPushButton *m_pairModeButton = nullptr;
+    QMenu *m_pairModeMenu = nullptr;
+    QActionGroup *m_pairModeGroup = nullptr;
     QLineEdit *m_customCode = nullptr;
     QMenu *m_refreshMenu = nullptr;
     QActionGroup *m_refreshGroup = nullptr;

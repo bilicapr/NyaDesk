@@ -55,7 +55,7 @@ QFrame#approvalCard {
     background: #ffffff;
     border: 1px solid #dce1e8;
     border-radius: 12px;
-    font-family: "MiSans", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-family: "HarmonyOS Sans SC", "HarmonyOS Sans SC Medium", "Microsoft YaHei UI", "Segoe UI", sans-serif;
 }
 QFrame#approvalInfoBox {
     background: #f7f8fa;

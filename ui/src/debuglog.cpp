@@ -328,7 +328,7 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
     setStyleSheet(QStringLiteral(
         "QDialog { background: #0f131a; color: #e6edf3; }"
         "QLabel#perfCard { background: #161b24; border: 1px solid #262e3d; border-radius: 8px; "
-        "  padding: 10px 12px; color: #dbe4ef; font-family: 'MiSans', 'Microsoft YaHei UI', sans-serif; font-size: 12px; }"
+        "  padding: 10px 12px; color: #dbe4ef; font-family: 'HarmonyOS Sans SC', 'HarmonyOS Sans SC Medium', 'Microsoft YaHei UI', sans-serif; font-size: 12px; }"
         "QPushButton { background: #1e2532; color: #dbe4ef; border: 1px solid #2f394a; "
         "  border-radius: 6px; padding: 5px 11px; font-size: 12px; }"
         "QPushButton:hover { background: #283244; border-color: #425068; }"
@@ -339,7 +339,7 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
         "  border-radius: 6px; padding: 5px 10px; font-size: 12px; }"
         "QCheckBox { color: #9fb0c7; font-size: 12px; spacing: 6px; }"
         "QPlainTextEdit { background: #0a0d12; color: #d4dce7; border: 1px solid #232b38; "
-        "  border-radius: 8px; font-family: 'Cascadia Mono', 'Consolas', 'MiSans', monospace; font-size: 12px; }"));
+        "  border-radius: 8px; font-family: 'Cascadia Mono', 'Consolas', 'HarmonyOS Sans SC', monospace; font-size: 12px; }"));
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(14, 12, 14, 12);

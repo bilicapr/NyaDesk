@@ -68,10 +68,12 @@ if (WIN32)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${NYADESK_CORE_DLL}"
             "$<TARGET_FILE_DIR:nyadesk-ui>"
+        COMMAND ${CMAKE_COMMAND} -E remove_directory
+            "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts"
             "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
-        COMMENT "Copying nyadesk_core.dll and MiSans fonts next to nyadesk-ui"
+        COMMENT "Copying nyadesk_core.dll and HarmonyOS Sans SC font next to nyadesk-ui"
         VERBATIM
     )
 else()
