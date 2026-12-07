@@ -7,7 +7,7 @@ use openh264::encoder::{
 use openh264::formats::YUVSource;
 use openh264::{OpenH264API, Timestamp, nal_units};
 
-use crate::frame::{Frame, FrameData};
+use crate::frame::{ColorRange, ColorSpace, Frame, FrameData};
 
 pub const MAX_WIDTH: u32 = 3840;
 pub const MAX_HEIGHT: u32 = 2160;
@@ -18,6 +18,17 @@ pub const MAX_HEIGHT: u32 = 2160;
 pub enum Codec {
     H264,
     Hevc,
+}
+
+impl Codec {
+    /// Wire `CODEC_ID` packed into bits 3..4 of the 30-byte video header `flags`.
+    #[inline]
+    pub const fn wire_id(self) -> u8 {
+        match self {
+            Self::H264 => 1,
+            Self::Hevc => 2,
+        }
+    }
 }
 
 enum Backend {
@@ -36,6 +47,13 @@ pub struct H264Encoder {
     bitrate_bps: u32,
     fps: u32,
     codec: Codec,
+    sw_y: Vec<u8>,
+    sw_u: Vec<u8>,
+    sw_v: Vec<u8>,
+    #[cfg(windows)]
+    readback_y: Vec<u8>,
+    #[cfg(windows)]
+    readback_uv: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -43,6 +61,9 @@ pub struct AccessUnit {
     pub annex_b: Vec<u8>,
     pub keyframe: bool,
     pub has_config: bool,
+    pub codec: Codec,
+    pub color_space: ColorSpace,
+    pub color_range: ColorRange,
     pub width: u32,
     pub height: u32,
     pub screen: u8,
@@ -56,6 +77,18 @@ impl H264Encoder {
     }
 
     pub fn new_with_codec(bitrate_bps: u32, fps: u32, codec: Codec) -> Result<Self> {
+        Self::new_with_size(bitrate_bps, fps, codec, None)
+    }
+
+    /// Creates an encoder, optionally passing the initial frame dimensions so
+    /// FFmpeg hardware backends open directly at the real size without a
+    /// throwaway 640×360 probe open.
+    pub fn new_with_size(
+        bitrate_bps: u32,
+        fps: u32,
+        codec: Codec,
+        initial_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
         if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=240).contains(&fps) {
             return Err(invalid(
                 "H.264 requires a positive i32 bitrate and 1–240 fps",
@@ -79,6 +112,11 @@ impl H264Encoder {
                                 bitrate_bps,
                                 fps,
                                 codec,
+                                sw_y: Vec::new(),
+                                sw_u: Vec::new(),
+                                sw_v: Vec::new(),
+                                readback_y: Vec::new(),
+                                readback_uv: Vec::new(),
                             });
                         }
                         Err(error) => eprintln!("[nvenc] unavailable: {error}"),
@@ -89,11 +127,12 @@ impl H264Encoder {
                         Some("qsv") | Some("amf") | Some("mf") => pref,
                         _ => None,
                     };
-                    match crate::encode::ffmpeg_hw::FfmpegHwEncoder::new(
+                    match crate::encode::ffmpeg_hw::FfmpegHwEncoder::new_with_size(
                         bitrate_bps,
                         fps,
                         codec,
                         ff_pref,
+                        initial_size,
                     ) {
                         Ok(encoder) => {
                             return Ok(Self {
@@ -104,6 +143,11 @@ impl H264Encoder {
                                 bitrate_bps,
                                 fps,
                                 codec,
+                                sw_y: Vec::new(),
+                                sw_u: Vec::new(),
+                                sw_v: Vec::new(),
+                                readback_y: Vec::new(),
+                                readback_uv: Vec::new(),
                             });
                         }
                         Err(error) => eprintln!("[ffmpeg-hw] unavailable: {error}"),
@@ -111,6 +155,8 @@ impl H264Encoder {
                 }
             }
         }
+        #[cfg(not(windows))]
+        let _ = initial_size;
         let encoder = open_software(bitrate_bps, fps)?;
         Ok(Self {
             backend: Backend::Software(encoder),
@@ -120,6 +166,13 @@ impl H264Encoder {
             bitrate_bps,
             fps,
             codec: Codec::H264,
+            sw_y: Vec::new(),
+            sw_u: Vec::new(),
+            sw_v: Vec::new(),
+            #[cfg(windows)]
+            readback_y: Vec::new(),
+            #[cfg(windows)]
+            readback_uv: Vec::new(),
         })
     }
 
@@ -138,6 +191,16 @@ impl H264Encoder {
             Backend::Software(_) => "OpenH264",
         }
     }
+
+    /// True when the encoder can consume zero-copy `FrameData::D3d11Nv12` directly.
+    pub fn prefers_d3d11(&self) -> bool {
+        self.hardware
+    }
+
+    /// True when the encoder is software OpenH264 and prefers direct I420 input.
+    pub fn prefers_i420(&self) -> bool {
+        !self.hardware
+    }
 }
 
 fn open_software(bitrate_bps: u32, fps: u32) -> Result<Encoder> {
@@ -145,9 +208,6 @@ fn open_software(bitrate_bps: u32, fps: u32) -> Result<Encoder> {
         .map(|n| n.get())
         .unwrap_or(1)
         .clamp(1, 8) as u16;
-    // CameraVideoRealTime with scene_change_detect(false) avoids OpenH264's
-    // heavy hash-based screen-content search that causes 300-1200ms frame
-    // spikes on 1080p laptop CPUs when no GPU hardware encoder is available.
     let config = EncoderConfig::new()
         .usage_type(UsageType::CameraVideoRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
@@ -165,12 +225,12 @@ fn open_software(bitrate_bps: u32, fps: u32) -> Result<Encoder> {
 }
 
 impl H264Encoder {
-    /// True when the encoder runs on the GPU (NVENC).
+    /// True when the encoder runs on the GPU.
     pub fn is_hardware(&self) -> bool {
         self.hardware
     }
 
-    /// Updates bitrate and target FPS live without tearing down the session.
+    /// Updates bitrate and target FPS live without tearing down the GPU session.
     pub fn reconfigure(&mut self, bitrate_bps: u32, fps: u32) -> Result<()> {
         if bitrate_bps == 0 || bitrate_bps > i32::MAX as u32 || !(1..=240).contains(&fps) {
             return Err(invalid(
@@ -180,9 +240,13 @@ impl H264Encoder {
         if self.bitrate_bps == bitrate_bps && self.fps == fps {
             return Ok(());
         }
+        let fps_changed = self.fps != fps;
+        let prev_bps = self.bitrate_bps;
         self.bitrate_bps = bitrate_bps;
         self.fps = fps;
-        self.request_idr = true;
+        if fps_changed {
+            self.request_idr = true;
+        }
         match &mut self.backend {
             #[cfg(windows)]
             Backend::Nvenc(encoder) => {
@@ -195,15 +259,20 @@ impl H264Encoder {
                 Ok(())
             }
             Backend::Software(_) => {
-                self.backend = Backend::Software(open_software(bitrate_bps, fps)?);
-                self.last_dimensions = None;
+                // Only recreate OpenH264 when FPS changes or bitrate delta >= 15%
+                // to avoid unnecessary resets on small ABR adjustments.
+                let delta = bitrate_bps.abs_diff(prev_bps);
+                if fps_changed || delta * 100 >= prev_bps * 15 {
+                    self.backend = Backend::Software(open_software(bitrate_bps, fps)?);
+                    self.last_dimensions = None;
+                    self.request_idr = true;
+                }
                 Ok(())
             }
         }
     }
 
-    /// Requests an IDR on the next encoded frame. The initial frame and size
-    /// changes already produce an IDR via OpenH264.
+    /// Requests an IDR on the next encoded frame.
     pub fn force_intra_frame(&mut self) {
         self.request_idr = true;
         #[cfg(windows)]
@@ -214,8 +283,7 @@ impl H264Encoder {
         }
     }
 
-    /// Encodes one NV12 or I420 frame. The caller must scale or pad to an even size
-    /// within 3840×2160. `None` means the encoder produced no access unit.
+    /// Encodes one D3D11 NV12, CPU NV12, or I420 frame.
     pub fn encode(&mut self, frame: &Frame) -> Result<Option<AccessUnit>> {
         let dimensions = (frame.width, frame.height);
         if frame.width > MAX_WIDTH || frame.height > MAX_HEIGHT {
@@ -271,8 +339,11 @@ impl H264Encoder {
                     ));
                 }
             }
-            _ => return Err(invalid("H.264 input must be NV12 or I420")),
+            #[cfg(windows)]
+            FrameData::D3d11Nv12 { .. } => {}
+            _ => return Err(invalid("H.264 input must be D3D11 NV12, NV12, or I420")),
         }
+
         #[cfg(windows)]
         let mut hw_failed = false;
         #[cfg(windows)]
@@ -287,6 +358,9 @@ impl H264Encoder {
                         annex_b: unit.annex_b,
                         keyframe: unit.keyframe,
                         has_config,
+                        codec: self.codec,
+                        color_space: frame.color_space,
+                        color_range: frame.color_range,
                         width: frame.width,
                         height: frame.height,
                         screen: frame.screen,
@@ -310,10 +384,13 @@ impl H264Encoder {
                         annex_b: unit.annex_b,
                         keyframe: unit.keyframe,
                         has_config,
+                        codec: self.codec,
+                        color_space: frame.color_space,
+                        color_range: frame.color_range,
                         width: frame.width,
                         height: frame.height,
                         screen: frame.screen,
-                        pts_us: frame.pts_us,
+                        pts_us: unit.pts_us,
                         seq: frame.seq,
                     }));
                 }
@@ -334,32 +411,78 @@ impl H264Encoder {
             self.request_idr = true;
             return self.encode(frame);
         }
-        let converted_i420;
-        let i420_frame = match &frame.data {
-            FrameData::I420 { .. } => frame,
-            FrameData::Nv12 { .. } => {
-                converted_i420 = crate::convert::nv12_to_i420(frame)?;
-                &converted_i420
-            }
-            _ => return Err(invalid("H.264 input must be NV12 or I420")),
-        };
-        let FrameData::I420 { strides, planes } = &i420_frame.data else {
-            unreachable!();
-        };
+
+        let (strides, y_slice, u_slice, v_slice): ([usize; 3], &[u8], &[u8], &[u8]) =
+            match &frame.data {
+                FrameData::I420 { strides, planes } => {
+                    if strides[1] != strides[2] {
+                        return Err(invalid("OpenH264 requires matching U and V strides"));
+                    }
+                    (*strides, &planes[0], &planes[1], &planes[2])
+                }
+                FrameData::Nv12 { .. } => {
+                    crate::convert::nv12_to_i420_into(
+                        frame,
+                        &mut self.sw_y,
+                        &mut self.sw_u,
+                        &mut self.sw_v,
+                    )?;
+                    let cw = width / 2;
+                    ([width, cw, cw], &self.sw_y, &self.sw_u, &self.sw_v)
+                }
+                #[cfg(windows)]
+                FrameData::D3d11Nv12 { surface } => {
+                    surface.readback_nv12(
+                        frame.width,
+                        frame.height,
+                        &mut self.readback_y,
+                        &mut self.readback_uv,
+                    )?;
+                    let tmp = Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        screen: frame.screen,
+                        pts_us: frame.pts_us,
+                        seq: frame.seq,
+                        color_space: frame.color_space,
+                        color_range: frame.color_range,
+                        data: FrameData::Nv12 {
+                            y_stride: width,
+                            uv_stride: width,
+                            y: std::mem::take(&mut self.readback_y),
+                            uv: std::mem::take(&mut self.readback_uv),
+                        },
+                    };
+                    let res = crate::convert::nv12_to_i420_into(
+                        &tmp,
+                        &mut self.sw_y,
+                        &mut self.sw_u,
+                        &mut self.sw_v,
+                    );
+                    if let FrameData::Nv12 { y, uv, .. } = tmp.data {
+                        self.readback_y = y;
+                        self.readback_uv = uv;
+                    }
+                    res?;
+                    let cw = width / 2;
+                    ([width, cw, cw], &self.sw_y, &self.sw_u, &self.sw_v)
+                }
+                _ => return Err(invalid("H.264 input must be D3D11 NV12, NV12, or I420")),
+            };
+
         let Backend::Software(software) = &mut self.backend else {
-            return Err(Error::other("NVENC backend unavailable on this platform"));
+            return Err(Error::other("hardware backend unavailable on this platform"));
         };
-        if strides[1] != strides[2] {
-            return Err(invalid("OpenH264 requires matching U and V strides"));
-        }
         if self.request_idr && self.last_dimensions == Some(dimensions) {
             software.force_intra_frame();
         }
-        let source = I420 {
+        let source = I420Slice {
             width,
             height,
-            strides: *strides,
-            planes,
+            strides,
+            y: y_slice,
+            u: u_slice,
+            v: v_slice,
         };
         let bitstream = software
             .encode_at(&source, Timestamp::from_millis(frame.pts_us / 1_000))
@@ -384,6 +507,9 @@ impl H264Encoder {
             annex_b,
             keyframe: matches!(frame_type, FrameType::IDR | FrameType::I),
             has_config,
+            codec: Codec::H264,
+            color_space: frame.color_space,
+            color_range: frame.color_range,
             width: frame.width,
             height: frame.height,
             screen: frame.screen,
@@ -406,14 +532,16 @@ fn has_config_nal(codec: Codec, annex_b: &[u8]) -> bool {
     })
 }
 
-struct I420<'a> {
+struct I420Slice<'a> {
     width: usize,
     height: usize,
     strides: [usize; 3],
-    planes: &'a [Vec<u8>; 3],
+    y: &'a [u8],
+    u: &'a [u8],
+    v: &'a [u8],
 }
 
-impl YUVSource for I420<'_> {
+impl YUVSource for I420Slice<'_> {
     fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
     }
@@ -421,13 +549,13 @@ impl YUVSource for I420<'_> {
         self.strides.into()
     }
     fn y(&self) -> &[u8] {
-        &self.planes[0]
+        self.y
     }
     fn u(&self) -> &[u8] {
-        &self.planes[1]
+        self.u
     }
     fn v(&self) -> &[u8] {
-        &self.planes[2]
+        self.v
     }
 }
 
@@ -446,6 +574,8 @@ mod tests {
             screen: 0,
             pts_us: 33_000,
             seq: 7,
+            color_space: ColorSpace::Bt601,
+            color_range: ColorRange::Limited,
             data: FrameData::I420 {
                 strides: [80, 40, 40],
                 planes: [vec![135; 80 * 32], vec![128; 40 * 16], vec![128; 40 * 16]],
@@ -461,6 +591,7 @@ mod tests {
         let first = encoder.encode(&frame).unwrap().unwrap();
         assert!(first.keyframe && first.has_config);
         assert_eq!((first.seq, first.pts_us), (7, 33_000));
+        assert_eq!(first.codec, Codec::H264);
         frame.seq += 1;
         frame.pts_us += 33_000;
         assert!(!encoder.encode(&frame).unwrap().unwrap().keyframe);
@@ -499,8 +630,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ffmpeg_hw_and_software_1920x1200_nv12_roundtrip() {
-        use std::time::Instant;
         use crate::decode::h264::H264Decoder;
+        use std::time::Instant;
 
         let (w, h) = (1920u32, 1200u32);
         let y_len = (w * h) as usize;
@@ -511,6 +642,8 @@ mod tests {
             screen: 0,
             pts_us: 0,
             seq: 0,
+            color_space: ColorSpace::Bt709,
+            color_range: ColorRange::Limited,
             data: FrameData::Nv12 {
                 y_stride: w as usize,
                 uv_stride: w as usize,
@@ -519,13 +652,14 @@ mod tests {
             },
         };
 
-        for pref in ["mf", "qsv"] {
+        for pref in ["amf", "mf", "qsv"] {
             let t_open = Instant::now();
-            let Ok(mut hw) = crate::encode::ffmpeg_hw::FfmpegHwEncoder::new(
+            let Ok(mut hw) = crate::encode::ffmpeg_hw::FfmpegHwEncoder::new_with_size(
                 8_000_000,
                 60,
                 Codec::H264,
                 Some(pref),
+                Some((w, h)),
             ) else {
                 eprintln!("[bench] {pref} not available on this host, skipping");
                 continue;
@@ -535,7 +669,6 @@ mod tests {
             let mut got_decoded = 0usize;
             let mut enc_time = std::time::Duration::ZERO;
             let mut dec_time = std::time::Duration::ZERO;
-            // Warmup frame 0 (triggers lazy open_for_size + decoder init)
             hw.force_intra_frame();
             let warmup = hw.encode(&frame).unwrap();
             let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
@@ -581,7 +714,10 @@ mod tests {
                 got_decoded,
             );
             assert!(got_units >= 55, "{pref} produced too few units: {got_units}");
-            assert!(got_decoded >= 50, "{pref} decoded too few frames: {got_decoded}");
+            assert!(
+                got_decoded >= 50,
+                "{pref} decoded too few frames: {got_decoded}"
+            );
         }
     }
 }
