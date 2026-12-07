@@ -9,6 +9,7 @@
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
@@ -92,9 +93,12 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     selfLayout->addWidget(makeSeparator(selfCard));
 
-    auto *idRow = new QHBoxLayout();
+    // 三列：设备 ID · 验证方式与验证码 · 复制并分享
+    auto *infoRow = new QHBoxLayout();
+    infoRow->setSpacing(36);
+
     auto *idCol = new QVBoxLayout();
-    idCol->setSpacing(4);
+    idCol->setSpacing(6);
     idCol->addWidget(makeHint(QStringLiteral("本设备 ID"), selfCard));
     m_deviceId = new QLabel(QStringLiteral("— — —"), selfCard);
     QFont idFont = m_deviceId->font();
@@ -104,42 +108,49 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_deviceId->setFont(idFont);
     m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
     idCol->addWidget(m_deviceId);
-    idRow->addLayout(idCol);
-    idRow->addStretch();
+    idCol->addStretch();
+    infoRow->addLayout(idCol);
 
-    m_copyShareButton = new QPushButton(QStringLiteral("复制并分享"), selfCard);
-    m_copyShareButton->setObjectName(QStringLiteral("ghost"));
-    m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-    m_copyShareButton->setIconSize(QSize(14, 14));
-    m_copyShareButton->setCursor(Qt::PointingHandCursor);
-    m_copyIdTimer = new QTimer(this);
-    m_copyIdTimer->setSingleShot(true);
-    m_copyIdTimer->setInterval(1600);
-    connect(m_copyIdTimer, &QTimer::timeout, this, [this] {
-        if (!m_copyShareButton)
-            return;
-        m_copyShareButton->setText(QStringLiteral("复制并分享"));
-        m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-        m_copyShareButton->setStyleSheet(QString());
-    });
-    connect(m_copyShareButton, &QPushButton::clicked, this, [this] {
-        QStringList parts;
-        if (!m_deviceIdRaw.isEmpty())
-            parts << QStringLiteral("设备 ID：%1").arg(m_deviceIdRaw);
-        if (!m_pairCodeRaw.isEmpty())
-            parts << QStringLiteral("配对码：%1").arg(m_pairCodeRaw);
-        if (parts.isEmpty())
-            return;
-        QGuiApplication::clipboard()->setText(parts.join(QLatin1Char('\n')));
-        flashCopied(m_copyShareButton, m_copyIdTimer, QStringLiteral("复制并分享"));
-    });
-    idRow->addWidget(m_copyShareButton);
-    selfLayout->addLayout(idRow);
+    auto *codeCol = new QVBoxLayout();
+    codeCol->setSpacing(6);
 
-    auto *pairRow = new QHBoxLayout();
-    auto *pairCol = new QVBoxLayout();
-    pairCol->setSpacing(4);
-    pairCol->addWidget(makeHint(QStringLiteral("临时验证码"), selfCard));
+    auto *modeRow = new QHBoxLayout();
+    modeRow->setSpacing(6);
+    modeRow->addWidget(makeHint(QStringLiteral("验证方式："), selfCard));
+    m_pairMode = new QComboBox(selfCard);
+    m_pairMode->addItem(QStringLiteral("仅使用临时验证码"), QStringLiteral("temporary"));
+    m_pairMode->addItem(QStringLiteral("仅使用自定义验证码"), QStringLiteral("custom"));
+    m_pairMode->addItem(QStringLiteral("同时使用两种验证码"), QStringLiteral("both"));
+    connect(m_pairMode, &QComboBox::currentIndexChanged, this, [this](int) {
+        m_mode = m_pairMode->currentData().toString();
+        if (m_customCode)
+            m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
+        updatePairHint();
+        emitPairingPolicy();
+    });
+    modeRow->addWidget(m_pairMode);
+
+    m_customCode = new QLineEdit(selfCard);
+    m_customCode->setPlaceholderText(QStringLiteral("自定义码"));
+    m_customCode->setMaxLength(6);
+    m_customCode->setMaximumWidth(110);
+    m_customCode->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9]{0,6}")), m_customCode));
+    m_customCode->setVisible(false);
+    connect(m_customCode, &QLineEdit::editingFinished, this, [this] {
+        const QString value = m_customCode->text().trimmed();
+        if (value == m_customCodeValue)
+            return;
+        m_customCodeValue = value;
+        updatePairHint();
+        emitPairingPolicy();
+    });
+    modeRow->addWidget(m_customCode);
+    modeRow->addStretch();
+    codeCol->addLayout(modeRow);
+
+    auto *codeRow = new QHBoxLayout();
+    codeRow->setSpacing(4);
     m_pairCode = new QLabel(QStringLiteral("获取中…"), selfCard);
     QFont codeFont = m_pairCode->font();
     codeFont.setPointSize(18);
@@ -148,11 +159,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_pairCode->setFont(codeFont);
     m_pairCode->setStyleSheet(QStringLiteral("color:#2b6cf7;"));
     m_pairCode->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    pairCol->addWidget(m_pairCode);
-    m_pairHint = makeHint(QStringLiteral("每次远控结束后自动刷新"), selfCard);
-    pairCol->addWidget(m_pairHint);
-    pairRow->addLayout(pairCol);
-    pairRow->addStretch();
+    codeRow->addWidget(m_pairCode);
 
     m_pairToggleButton = new QPushButton(selfCard);
     m_pairToggleButton->setObjectName(QStringLiteral("ghost"));
@@ -164,7 +171,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         m_pairVisible = !m_pairVisible;
         updatePairDisplay();
     });
-    pairRow->addWidget(m_pairToggleButton);
+    codeRow->addWidget(m_pairToggleButton);
 
     // 刷新策略齿轮：立即刷新是动作，下面五个是互斥的刷新间隔。
     m_refreshMenu = new QMenu(this);
@@ -203,49 +210,43 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(m_pairMenuButton, &QPushButton::clicked, this, [this] {
         m_refreshMenu->exec(m_pairMenuButton->mapToGlobal(QPoint(0, m_pairMenuButton->height() + 4)));
     });
-    pairRow->addWidget(m_pairMenuButton);
+    codeRow->addWidget(m_pairMenuButton);
+    codeRow->addStretch();
+    codeCol->addLayout(codeRow);
 
-    m_pairButton = new QPushButton(QStringLiteral("换一个"), selfCard);
-    m_pairButton->setIcon(Icons::icon(QStringLiteral("refresh"), QColor(0x3c, 0x40, 0x48), 14));
-    m_pairButton->setIconSize(QSize(14, 14));
-    m_pairButton->setCursor(Qt::PointingHandCursor);
-    connect(m_pairButton, &QPushButton::clicked, this, &AssistPage::pairingRequested);
-    pairRow->addWidget(m_pairButton);
-    selfLayout->addLayout(pairRow);
+    m_pairHint = makeHint(QStringLiteral("每次远控结束后自动刷新"), selfCard);
+    codeCol->addWidget(m_pairHint);
+    infoRow->addLayout(codeCol, 1);
 
-    auto *policyRow = new QHBoxLayout();
-    policyRow->setSpacing(10);
-    policyRow->addWidget(makeHint(QStringLiteral("验证方式"), selfCard));
-    m_pairMode = new QComboBox(selfCard);
-    m_pairMode->addItem(QStringLiteral("仅使用临时验证码"), QStringLiteral("temporary"));
-    m_pairMode->addItem(QStringLiteral("仅使用自定义验证码"), QStringLiteral("custom"));
-    m_pairMode->addItem(QStringLiteral("同时使用两种验证码"), QStringLiteral("both"));
-    connect(m_pairMode, &QComboBox::currentIndexChanged, this, [this](int) {
-        m_mode = m_pairMode->currentData().toString();
-        if (m_customCode)
-            m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
-        updatePairHint();
-        emitPairingPolicy();
-    });
-    policyRow->addWidget(m_pairMode);
-
-    m_customCode = new QLineEdit(selfCard);
-    m_customCode->setPlaceholderText(QStringLiteral("6 位数字"));
-    m_customCode->setMaxLength(6);
-    m_customCode->setMaximumWidth(160);
-    m_customCode->setValidator(new QRegularExpressionValidator(
-        QRegularExpression(QStringLiteral("[0-9]{0,6}")), m_customCode));
-    m_customCode->setVisible(false);
-    connect(m_customCode, &QLineEdit::editingFinished, this, [this] {
-        const QString value = m_customCode->text().trimmed();
-        if (value == m_customCodeValue)
+    m_copyShareButton = new QPushButton(QStringLiteral("复制并分享"), selfCard);
+    m_copyShareButton->setObjectName(QStringLiteral("ghost"));
+    m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
+    m_copyShareButton->setIconSize(QSize(14, 14));
+    m_copyShareButton->setCursor(Qt::PointingHandCursor);
+    m_copyIdTimer = new QTimer(this);
+    m_copyIdTimer->setSingleShot(true);
+    m_copyIdTimer->setInterval(1600);
+    connect(m_copyIdTimer, &QTimer::timeout, this, [this] {
+        if (!m_copyShareButton)
             return;
-        m_customCodeValue = value;
-        emitPairingPolicy();
+        m_copyShareButton->setText(QStringLiteral("复制并分享"));
+        m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
+        m_copyShareButton->setStyleSheet(QString());
     });
-    policyRow->addWidget(m_customCode);
-    policyRow->addStretch();
-    selfLayout->addLayout(policyRow);
+    connect(m_copyShareButton, &QPushButton::clicked, this, [this] {
+        QStringList parts;
+        if (!m_deviceIdRaw.isEmpty())
+            parts << QStringLiteral("设备 ID：%1").arg(m_deviceIdRaw);
+        if (!m_pairCodeRaw.isEmpty())
+            parts << QStringLiteral("配对码：%1").arg(m_pairCodeRaw);
+        if (parts.isEmpty())
+            return;
+        QGuiApplication::clipboard()->setText(parts.join(QLatin1Char('\n')));
+        flashCopied(m_copyShareButton, m_copyIdTimer, QStringLiteral("复制并分享"));
+    });
+    infoRow->addWidget(m_copyShareButton, 0, Qt::AlignVCenter);
+
+    selfLayout->addLayout(infoRow);
 
     root->addWidget(selfCard);
 
@@ -256,24 +257,23 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     peerLayout->setSpacing(10);
     peerLayout->addWidget(makeCardTitle(QStringLiteral("远控伙伴设备"), peerCard));
     peerLayout->addWidget(makeHint(
-        QStringLiteral("通过其他设备的【设备 ID】或【配对码】建立远程连接"), peerCard));
+        QStringLiteral("通过其他设备的【设备 ID】及【设备验证码】启动远程控制"), peerCard));
+    peerLayout->addSpacing(4);
+    peerLayout->addWidget(makeHint(QStringLiteral("伙伴的设备 ID"), peerCard));
 
     auto *inputRow = new QHBoxLayout();
     inputRow->setSpacing(10);
     m_input = new QLineEdit(peerCard);
-    m_input->setPlaceholderText(QStringLiteral("设备 ID（9 位）或配对码（6 位）"));
-    m_password = new QLineEdit(peerCard);
-    m_password->setPlaceholderText(QStringLiteral("对方配对码（选填；留空则需对方弹窗同意）"));
+    m_input->setPlaceholderText(QStringLiteral("请输入设备 ID"));
     m_connectButton = new QPushButton(QStringLiteral("连接"), peerCard);
     m_connectButton->setObjectName(QStringLiteral("primary"));
     m_connectButton->setIcon(Icons::icon(QStringLiteral("play"), QColor(0xff, 0xff, 0xff), 13));
     m_connectButton->setIconSize(QSize(13, 13));
     m_connectButton->setCursor(Qt::PointingHandCursor);
     m_connectButton->setMinimumWidth(92);
-    inputRow->addWidget(m_input, 4);
-    inputRow->addWidget(m_password, 5);
+    m_connectButton->setEnabled(false);
+    inputRow->addWidget(m_input, 1);
     inputRow->addWidget(m_connectButton);
-    peerLayout->addSpacing(4);
     peerLayout->addLayout(inputRow);
 
     m_connectStatus = new QLabel(peerCard);
@@ -291,15 +291,17 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(clearRecents, &QPushButton::clicked, this, [this] {
         QSettings settings;
         settings.setValue(QStringLiteral("recent/devices"), QStringList());
+        settings.setValue(QStringLiteral("recent/pinned"), QStringList());
         rebuildRecents();
     });
     recentRow->addWidget(clearRecents);
     peerLayout->addLayout(recentRow);
 
     auto *recentHost = new QWidget(peerCard);
-    m_recentLayout = new QHBoxLayout(recentHost);
+    m_recentLayout = new QGridLayout(recentHost);
     m_recentLayout->setContentsMargins(0, 0, 0, 0);
-    m_recentLayout->setSpacing(8);
+    m_recentLayout->setHorizontalSpacing(10);
+    m_recentLayout->setVerticalSpacing(8);
     peerLayout->addWidget(recentHost);
 
     root->addWidget(peerCard);
@@ -315,9 +317,9 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         if (!m_busy)
             submit();
     });
-    connect(m_password, &QLineEdit::returnPressed, this, [this] {
+    connect(m_input, &QLineEdit::textChanged, this, [this](const QString &text) {
         if (!m_busy)
-            submit();
+            m_connectButton->setEnabled(!text.trimmed().isEmpty());
     });
     connect(m_autoAccept, &QAbstractButton::toggled, this, [this] {
         emit policyChanged(m_autoAccept->isChecked());
@@ -444,8 +446,8 @@ void AssistPage::flashCopied(QPushButton *button, QTimer *timer, const QString &
 void AssistPage::setBusy(bool busy, const QString &status) {
     m_busy = busy;
     m_input->setEnabled(!busy);
-    m_password->setEnabled(!busy);
     if (busy) {
+        m_connectButton->setEnabled(true);
         m_connectButton->setObjectName(QStringLiteral("danger"));
         m_connectButton->setText(QStringLiteral("取消"));
         m_connectButton->setIcon(Icons::icon(QStringLiteral("stop"), QColor(0xff, 0xff, 0xff), 13));
@@ -454,6 +456,8 @@ void AssistPage::setBusy(bool busy, const QString &status) {
         m_connectButton->setObjectName(QStringLiteral("primary"));
         m_connectButton->setText(QStringLiteral("连接"));
         m_connectButton->setIcon(Icons::icon(QStringLiteral("play"), QColor(0xff, 0xff, 0xff), 13));
+        // Nothing to connect to until the field has an ID.
+        m_connectButton->setEnabled(!m_input->text().trimmed().isEmpty());
         if (!status.isEmpty())
             setConnectingStatus(status, false);
         else
@@ -483,10 +487,10 @@ void AssistPage::submit() {
     text.remove(QLatin1Char(' '));
     if (text.isEmpty())
         return;
-    QString pairingCode = m_password->text().simplified();
-    pairingCode.remove(QLatin1Char(' '));
     addRecent(text);
-    emit connectRequested(text, pairingCode);
+    // The page connects by device ID only; a pairing code is entered on the
+    // peer's side of the handshake instead.
+    emit connectRequested(text, QString());
 }
 
 void AssistPage::addRecent(const QString &id) {
@@ -509,34 +513,81 @@ void AssistPage::rebuildRecents() {
     QWidget *host = m_recentLayout->parentWidget();
     QSettings settings;
     const QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+    const QStringList pinned = settings.value(QStringLiteral("recent/pinned")).toStringList();
     if (list.isEmpty()) {
-        m_recentLayout->addWidget(makeHint(QStringLiteral("暂无记录"), host));
-        m_recentLayout->addStretch();
+        m_recentLayout->addWidget(makeHint(QStringLiteral("暂无记录"), host), 0, 0);
         return;
     }
+    // 置顶的排前面，其余保持原有顺序。
+    QStringList ordered;
+    for (const QString &id : pinned) {
+        if (list.contains(id) && !ordered.contains(id))
+            ordered << id;
+    }
     for (const QString &id : list) {
-        auto *chip = new QPushButton(id, host);
-        chip->setObjectName(QStringLiteral("chip"));
-        chip->setCursor(Qt::PointingHandCursor);
-        connect(chip, &QPushButton::clicked, this, [this, id] { m_input->setText(id); });
-        m_recentLayout->addWidget(chip);
-        auto *remove = new QPushButton(host);
-        remove->setObjectName(QStringLiteral("chip"));
-        remove->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x6e, 0x77, 0x81), 11));
-        remove->setIconSize(QSize(11, 11));
-        remove->setCursor(Qt::PointingHandCursor);
-        remove->setFixedWidth(28);
-        remove->setToolTip(QStringLiteral("移除记录"));
-        connect(remove, &QPushButton::clicked, this, [this, id] {
-            QSettings settings;
-            QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
-            list.removeAll(id);
-            settings.setValue(QStringLiteral("recent/devices"), list);
+        if (!ordered.contains(id))
+            ordered << id;
+    }
+
+    constexpr int kColumns = 4;
+    for (int column = 0; column < kColumns; ++column)
+        m_recentLayout->setColumnStretch(column, 1);
+
+    for (int i = 0; i < ordered.size(); ++i) {
+        const QString id = ordered.at(i);
+        const bool isPinned = pinned.contains(id);
+
+        auto *cell = new QFrame(host);
+        cell->setObjectName(QStringLiteral("recentChip"));
+        auto *cellLayout = new QHBoxLayout(cell);
+        cellLayout->setContentsMargins(8, 2, 4, 2);
+        cellLayout->setSpacing(4);
+
+        auto *star = new QPushButton(isPinned ? QStringLiteral("★") : QStringLiteral("☆"), cell);
+        star->setObjectName(QStringLiteral("recentStar"));
+        star->setCursor(Qt::PointingHandCursor);
+        star->setToolTip(isPinned ? QStringLiteral("取消置顶") : QStringLiteral("置顶"));
+        star->setStyleSheet(isPinned ? QStringLiteral("color:#f0b400;")
+                                     : QStringLiteral("color:#c0c4cc;"));
+        connect(star, &QPushButton::clicked, this, [this, id, isPinned] {
+            QSettings store;
+            QStringList next = store.value(QStringLiteral("recent/pinned")).toStringList();
+            if (isPinned)
+                next.removeAll(id);
+            else
+                next.prepend(id);
+            store.setValue(QStringLiteral("recent/pinned"), next);
             rebuildRecents();
         });
-        m_recentLayout->addWidget(remove);
+        cellLayout->addWidget(star);
+
+        auto *name = new QPushButton(id, cell);
+        name->setObjectName(QStringLiteral("recentId"));
+        name->setCursor(Qt::PointingHandCursor);
+        connect(name, &QPushButton::clicked, this, [this, id] {
+            m_input->setText(id);
+            m_connectButton->setEnabled(true);
+        });
+        cellLayout->addWidget(name, 1);
+
+        auto *remove = new QPushButton(cell);
+        remove->setObjectName(QStringLiteral("recentRemove"));
+        remove->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x8a, 0x91, 0x9c), 10));
+        remove->setIconSize(QSize(10, 10));
+        remove->setCursor(Qt::PointingHandCursor);
+        remove->setFixedSize(16, 16);
+        remove->setToolTip(QStringLiteral("移除记录"));
+        connect(remove, &QPushButton::clicked, this, [this, id] {
+            QSettings store;
+            QStringList next = store.value(QStringLiteral("recent/devices")).toStringList();
+            next.removeAll(id);
+            store.setValue(QStringLiteral("recent/devices"), next);
+            rebuildRecents();
+        });
+        cellLayout->addWidget(remove);
+
+        m_recentLayout->addWidget(cell, i / kColumns, i % kColumns);
     }
-    m_recentLayout->addStretch();
 }
 
 DevicePage::DevicePage(QWidget *parent) : QWidget(parent) {

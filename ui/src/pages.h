@@ -6,6 +6,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QGridLayout;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
@@ -49,10 +50,8 @@ private:
     QLabel *m_pairCode = nullptr;
     QLabel *m_pairHint = nullptr;
     QLineEdit *m_input = nullptr;
-    QLineEdit *m_password = nullptr;
     QPushButton *m_connectButton = nullptr;
     QLabel *m_connectStatus = nullptr;
-    QPushButton *m_pairButton = nullptr;
     QPushButton *m_copyShareButton = nullptr;
     QPushButton *m_pairToggleButton = nullptr;
     QPushButton *m_pairMenuButton = nullptr;
@@ -63,7 +62,7 @@ private:
     QTimer *m_copyIdTimer = nullptr;
     bool m_pairVisible = false;
     SwitchButton *m_autoAccept = nullptr;
-    QHBoxLayout *m_recentLayout = nullptr;
+    QGridLayout *m_recentLayout = nullptr;
     QString m_deviceIdRaw;
     QString m_pairCodeRaw;
     QString m_refresh = QStringLiteral("after_session");

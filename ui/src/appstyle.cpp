@@ -274,5 +274,24 @@ QComboBox QAbstractItemView {
     selection-background-color: #e8f0ff;
     selection-color: #2b6cf7;
 }
+QFrame#recentChip {
+    background: #f5f7fa;
+    border: 1px solid #e2e6ea;
+    border-radius: 13px;
+}
+QPushButton#recentStar, QPushButton#recentId, QPushButton#recentRemove {
+    background: transparent;
+    border: none;
+    padding: 0;
+    color: #3c4048;
+    font-size: 12px;
+}
+QPushButton#recentStar { font-size: 13px; }
+QPushButton#recentId {
+    text-align: left;
+    padding: 4px 0;
+}
+QPushButton#recentId:hover { color: #2b6cf7; }
+QPushButton#recentRemove:hover { color: #d64545; }
 )");
 }
