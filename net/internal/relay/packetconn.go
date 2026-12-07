@@ -164,21 +164,18 @@ func (p *PacketConn) WriteTo(buf []byte, _ net.Addr) (int, error) {
 	p.deadlineMu.Lock()
 	dl := p.writeDL
 	p.deadlineMu.Unlock()
-
-	wctx := p.ctx
-	var cancel context.CancelFunc
-	if !dl.IsZero() {
-		if time.Until(dl) <= 0 {
-			return 0, timeoutError{}
-		}
-		wctx, cancel = context.WithDeadline(p.ctx, dl)
-	} else {
-		wctx, cancel = context.WithTimeout(p.ctx, 5*time.Second)
+	if !dl.IsZero() && time.Until(dl) <= 0 {
+		return 0, timeoutError{}
 	}
-	defer cancel()
 
+	// Never wrap a single write in a short context deadline. coder/websocket
+	// closes the whole connection when the context expires (conn.go, the
+	// setupWriteTimeout path), so one congested second would kill the entire
+	// relay session instead of just dropping a packet. Close() stays the only
+	// interrupt source; quic-go's own PTO and the session write timeout
+	// (session.go) are responsible for convergence.
 	p.writeMu.Lock()
-	err := p.conn.Write(wctx, websocket.MessageBinary, buf)
+	err := p.conn.Write(p.ctx, websocket.MessageBinary, buf)
 	p.writeMu.Unlock()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
