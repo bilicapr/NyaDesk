@@ -541,6 +541,11 @@ func (a *daemon) update(params json.RawMessage) error {
 		return err
 	}
 	changed := next.ServerURL != a.cfg.ServerURL
+	// Switching flavour or cadence should show up at once instead of at the
+	// next scheduled rotation.
+	pairingChanged := next.PairingRefresh != a.cfg.PairingRefresh ||
+		next.PairingMode != a.cfg.PairingMode ||
+		next.PairingCustomCode != a.cfg.PairingCustomCode
 	a.cfg = next
 	if changed {
 		a.client = nil
@@ -548,6 +553,9 @@ func (a *daemon) update(params json.RawMessage) error {
 		case a.reload <- struct{}{}:
 		default:
 		}
+	}
+	if pairingChanged {
+		a.triggerPairingRotate()
 	}
 	return nil
 }
