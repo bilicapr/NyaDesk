@@ -158,7 +158,7 @@ void DebugLog::updateUiPerf(const UiPerfSnapshot &snap) {
     }
     const QString line = QStringLiteral(
         "[UI-PERF] rx=%1fps dec=%2fps loss=%3% (lost=%4/%5) idr=%6 rate=%7kbps avg=%8KB "
-        "rtt=%9ms dec=%10/%11ms fail=%12 q=%13 drop(kf=%14,ovf=%15) %16 %17 %18%19")
+        "rtt=%9ms dec=%10/%11ms fail=%12 q=%13 drop(kf=%14,ovf=%15,idr=%16) %17 %18 %19%20")
         .arg(snap.rxFps, 0, 'f', 1)
         .arg(snap.decFps, 0, 'f', 1)
         .arg(snap.lossPct, 0, 'f', 1)
@@ -174,6 +174,7 @@ void DebugLog::updateUiPerf(const UiPerfSnapshot &snap) {
         .arg(snap.queueLen)
         .arg(snap.dropKfCount)
         .arg(snap.dropOvfCount)
+        .arg(snap.dropIdrCount)
         .arg(snap.hwDecode ? QStringLiteral("HW") : QStringLiteral("SW"),
              snap.codec,
              snap.resolution,
@@ -564,7 +565,7 @@ void DebugDialog::refreshPerfCards() {
             "丢帧率：<b style='color:%7'>%8%</b> (缺序 %9 帧)<br>"
             "码率：%10 kbps (均帧 %11 KB, IDR=%12) &nbsp;|&nbsp; RTT：%13 ms<br>"
             "解码耗时：<span style='color:%14'>%15 / %16 ms</span> (失败=%17) &nbsp;|&nbsp; "
-            "队列=%18 丢弃(KF=%19, 溢出=%20)")
+            "队列=%18 丢弃(KF=%19, 溢出=%20, 待IDR=%21)")
             .arg(ui.resolution.isEmpty() ? QStringLiteral("--") : ui.resolution,
                  ui.hwDecode ? QStringLiteral("硬解") : QStringLiteral("软解"),
                  ui.codec.isEmpty() ? QStringLiteral("--") : ui.codec,
@@ -584,7 +585,8 @@ void DebugDialog::refreshPerfCards() {
             .arg(ui.decFailCount)
             .arg(ui.queueLen)
             .arg(ui.dropKfCount)
-            .arg(ui.dropOvfCount));
+            .arg(ui.dropOvfCount)
+            .arg(ui.dropIdrCount));
     }
 
     const auto host = DebugLog::instance()->hostPerf();

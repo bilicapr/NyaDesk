@@ -240,6 +240,7 @@ private:
     std::atomic<quint64> m_decodeFailWindow{0};
     std::atomic<quint64> m_dropKfWindow{0};
     std::atomic<quint64> m_dropOvfWindow{0};
+    std::atomic<quint64> m_dropIdrWindow{0}; // 等 IDR 期间丢弃的帧，与真实溢出分开计数
     std::atomic<quint64> m_rxBytesWindow{0};
     std::atomic<quint64> m_rxFramesWindow{0};
     std::atomic<quint64> m_idrFramesWindow{0};
