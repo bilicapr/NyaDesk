@@ -11,10 +11,13 @@ const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const sockets = [];
 const acceptedPairingRequests = [];
 
-async function api(path, body, token) {
+async function api(path, body, token, ip) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
+  // Tests that would otherwise exhaust the shared 30/minute IP quota can pin
+  // their own client address; miniflare honours the header for local runs.
+  if (ip) headers["CF-Connecting-IP"] = ip;
   const response = await fetch(new URL(path, base), {
     method: body === undefined ? "GET" : "POST", headers,
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -150,15 +153,15 @@ async function hello(socket, device) {
   });
 }
 
-async function pairingRequest(path, body, token) {
+async function pairingRequest(path, body, token, ip) {
   const sentAt = Date.now();
-  const result = await api(path, body, token);
+  const result = await api(path, body, token, ip);
   if ([200, 404, 410].includes(result.status)) acceptedPairingRequests.push(sentAt);
   return result;
 }
 
-const create = (token) => pairingRequest("/v1/pairings", {}, token);
-const lookup = (token, code) => pairingRequest("/v1/pairings/lookup", { code }, token);
+const create = (token, ip) => pairingRequest("/v1/pairings", {}, token, ip);
+const lookup = (token, code, ip) => pairingRequest("/v1/pairings/lookup", { code }, token, ip);
 const errorFrom = (socket) => socket.next((message) => message.type === "error", "WebSocket error");
 const presenceFrom = (socket, deviceId, online) => socket.next(
   (message) => message.type === "peer_online" && message.device_id === deviceId && message.online === online,
@@ -297,6 +300,37 @@ async function verify() {
   for (let i = 0; i < available; i++) success(await create(rateTokens[2]));
   failure(await create(rateTokens[2]), 429, "RATE_LIMITED");
   console.log("PASS sliding rate limits (device 10/minute, IP 30/minute)");
+
+  // Custom codes live longer than the five-minute default and stay usable for
+  // every lookup until they expire. These run on their own client address so
+  // they do not consume the shared IP quota the rate-limit test just filled.
+  const customIp = "198.51.100.42";
+  const customIdentity = await identity();
+  const customDevice = await register(customIdentity, "Custom");
+  const customCode = String(400000 + Math.floor(Math.random() * 100000));
+  const custom = success(await pairingRequest("/v1/pairings", { code: customCode, ttl_ms: 3_600_000 }, customDevice.token, customIp));
+  assert.equal(custom.code, customCode);
+  assert.ok(custom.expires_at > Date.now() + 3_000_000, "custom code should outlive the five-minute default");
+  assert.equal(success(await lookup(aToken, customCode, customIp)).device_id, customIdentity.device_id);
+  assert.equal(success(await lookup(aToken, customCode, customIp)).device_id, customIdentity.device_id);
+  console.log("PASS custom pairing code survives repeat lookups with a long TTL");
+
+  // Renewing keeps the same one-time code alive and never resurrects a code a
+  // successful pairing already consumed.
+  const renewBase = success(await pairingRequest("/v1/pairings", { ttl_ms: 120_000 }, customDevice.token, customIp));
+  const renewed = success(await pairingRequest("/v1/pairings", { code: renewBase.code, ttl_ms: 120_000, renew: true }, customDevice.token, customIp));
+  assert.equal(renewed.code, renewBase.code);
+  assert.ok(renewed.expires_at >= renewBase.expires_at);
+  assert.equal(success(await lookup(aToken, renewBase.code, customIp)).device_id, customIdentity.device_id);
+  failure(await pairingRequest("/v1/pairings", { code: renewBase.code, renew: true }, customDevice.token, customIp), 404, "PAIR_CODE_INVALID");
+  console.log("PASS renew extends the same code but refuses to resurrect a consumed one");
+
+  // TTLs are clamped into the range the refresh policy can actually use.
+  const clampedLow = success(await pairingRequest("/v1/pairings", { ttl_ms: 1 }, customDevice.token, customIp));
+  assert.ok(clampedLow.expires_at - Date.now() >= 55_000, "tiny ttl should clamp up to one minute");
+  const clampedHigh = success(await pairingRequest("/v1/pairings", { ttl_ms: 30 * 24 * 60 * 60_000 }, customDevice.token, customIp));
+  assert.ok(clampedHigh.expires_at - Date.now() <= 24 * 60 * 60_000 + 6 * 60_000, "huge ttl should clamp to a day");
+  console.log("PASS pairing TTL clamps to [1 minute, 24 hours]");
 }
 
 try {
