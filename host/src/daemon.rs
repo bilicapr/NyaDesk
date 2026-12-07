@@ -76,6 +76,7 @@ async fn serve(
     let (mut control_reader, mut control_writer) = tokio::io::split(control);
     let (mut media_reader, mut media_writer) = tokio::io::split(media_stream);
     let (frames, mut inbox) = mpsc::channel(8);
+    let (stats_tx, mut stats_rx) = mpsc::channel(8);
     let (active_queue, queue_rx) = watch::channel(None);
     #[cfg(not(windows))]
     let _ = options;
@@ -84,9 +85,11 @@ async fn serve(
         #[cfg(windows)]
         options,
         session: None,
+        pending_offer: None,
         capture: None,
         inputs: InputState::default(),
         active_queue,
+        stats_tx,
     };
     let result = tokio::select! {
         result = forward_control(&mut control_reader, frames) => {
@@ -104,7 +107,7 @@ async fn serve(
                 Err(error) => Err(error).context("media IPC disconnected"),
             }
         }
-        result = host.control_loop(&mut control_writer, &mut inbox, shutdown) => {
+        result = host.control_loop(&mut control_writer, &mut inbox, &mut stats_rx, shutdown) => {
             tracing::debug!("control_loop finished");
             result
         }
@@ -134,6 +137,13 @@ struct ActiveSession {
     /// net daemon's UI setting, then defaults).
     #[cfg(windows)]
     options: CaptureOptions,
+    #[cfg(windows)]
+    live_options: watch::Sender<CaptureOptions>,
+    lock_on_disconnect: bool,
+    #[cfg(windows)]
+    last_clipboard_hash: Option<u64>,
+    #[cfg(windows)]
+    last_clipboard_seq: u32,
 }
 
 struct CaptureWorker {
@@ -152,9 +162,11 @@ struct Host<'a> {
     #[cfg(windows)]
     options: CaptureOptions,
     session: Option<ActiveSession>,
+    pending_offer: Option<Incoming>,
     capture: Option<CaptureWorker>,
     inputs: InputState,
     active_queue: watch::Sender<Option<Arc<Queue>>>,
+    stats_tx: mpsc::Sender<Value>,
 }
 
 #[derive(Deserialize)]
@@ -165,6 +177,10 @@ struct Incoming {
     /// Local policy forwarded by the net daemon (UI switch).
     #[serde(default)]
     auto_accept: bool,
+    /// When true, `nyadesk-net` forwarded this offer to the UI for manual user
+    /// approval and will emit `"session.approved"` once the user accepts.
+    #[serde(default)]
+    requires_approval: bool,
     #[serde(default = "allow_control_by_default")]
     allow_control: bool,
     /// Capture quality chosen in the UI; the CLI flags win when present.
@@ -178,6 +194,12 @@ struct Incoming {
     /// "h264" | "hevc".
     #[serde(default)]
     codec: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SessionApproved {
+    session_id: String,
+    allow: Permission,
 }
 
 fn allow_control_by_default() -> bool {
@@ -202,15 +224,26 @@ impl Host<'_> {
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
         inbox: &mut mpsc::Receiver<(u8, Vec<u8>)>,
+        stats_rx: &mut mpsc::Receiver<Value>,
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> Result<()> {
         tokio::pin!(shutdown);
+        let mut stats_seq: u64 = 0;
+        let mut clip_tick = tokio::time::interval(Duration::from_millis(350));
+        clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        #[cfg(windows)]
+        let mut clip_seq: u64 = 0;
         loop {
             let deadline = self
                 .session
                 .as_ref()
                 .filter(|s| !s.state.ready())
                 .map(|s| s.deadline);
+            let poll_clipboard = cfg!(windows)
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.state.effective().control);
             tokio::select! {
                 biased;
                 result = &mut shutdown => {
@@ -234,6 +267,58 @@ impl Host<'_> {
                         CONTROL => {}
                         INPUT => self.input_message(&payload),
                         _ => tracing::debug!(kind, "discarding unexpected IPC frame"),
+                    }
+                }
+                Some(stats) = stats_rx.recv() => {
+                    if self.session.as_ref().is_some_and(|s| s.state.ready()) {
+                        stats_seq += 1;
+                        let _ = ipc::send_json(
+                            writer,
+                            json!({
+                                "id": format!("ctrl-stats-{stats_seq}"),
+                                "method": "session.control",
+                                "params": stats,
+                            }),
+                        )
+                        .await;
+                    }
+                }
+                _ = clip_tick.tick(), if poll_clipboard => {
+                    #[cfg(windows)]
+                    if let Some(session) = self.session.as_mut() {
+                        let seq = clipboard_sequence_number();
+                        if seq != session.last_clipboard_seq {
+                            match read_clipboard_text() {
+                                Ok(Some(text)) => {
+                                    session.last_clipboard_seq = seq;
+                                    let hash = hash_clipboard_text(&text);
+                                    if session.last_clipboard_hash != Some(hash) {
+                                        session.last_clipboard_hash = Some(hash);
+                                        clip_seq += 1;
+                                        let sid = session.state.id.to_string();
+                                        let _ = ipc::send_json(
+                                            writer,
+                                            json!({
+                                                "id": format!("ctrl-clip-{clip_seq}"),
+                                                "method": "session.control",
+                                                "params": {
+                                                    "session_id": sid,
+                                                    "action": "clipboard",
+                                                    "text": text,
+                                                },
+                                            }),
+                                        )
+                                        .await;
+                                    }
+                                }
+                                Ok(None) => {
+                                    session.last_clipboard_seq = seq;
+                                }
+                                Err(()) => {
+                                    // Clipboard temporarily busy; retry on the next 350ms tick.
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -261,15 +346,30 @@ impl Host<'_> {
                         self.incoming(writer, offer).await?;
                     }
                 }
+                "session.approved" => {
+                    if let Ok(approved) = serde_json::from_value::<SessionApproved>(data) {
+                        self.approved(approved).await;
+                    }
+                }
                 "session.state" => {
-                    if let Ok(state) = serde_json::from_value::<SessionState>(data)
-                        && let Some(session) = self.matching_session(&state.session_id)
-                    {
-                        tracing::info!(session_id = session.state.id, state = ?state.state, "session state changed");
-                        if session.state.state(state.state) {
-                            self.apply_permission().await;
-                        } else {
-                            self.teardown().await;
+                    if let Ok(state) = serde_json::from_value::<SessionState>(data) {
+                        if let Some(session) = self.matching_session(&state.session_id) {
+                            tracing::info!(session_id = session.state.id, state = ?state.state, "session state changed");
+                            if session.state.state(state.state) {
+                                self.apply_permission().await;
+                            } else {
+                                self.teardown().await;
+                            }
+                        } else if matches!(state.state, RemoteState::Closed | RemoteState::Failed)
+                            && parse_id(&state.session_id).is_some_and(|id| {
+                                self.pending_offer
+                                    .as_ref()
+                                    .and_then(|o| parse_id(&o.session_id))
+                                    == Some(id)
+                            })
+                        {
+                            tracing::info!(session_id = %state.session_id, state = ?state.state, "clearing pending offer on terminal session state");
+                            self.pending_offer = None;
                         }
                     }
                 }
@@ -280,6 +380,9 @@ impl Host<'_> {
                         session.state.update_permission(update.permission);
                         self.apply_permission().await;
                     }
+                }
+                "session.control" => {
+                    self.handle_remote_control(writer, &data).await?;
                 }
                 "session.close" if self.matches_close(&data) => {
                     tracing::info!("stopping on session.close event");
@@ -337,50 +440,19 @@ impl Host<'_> {
         self.session.as_mut().filter(|s| s.state.id == id)
     }
 
-    async fn incoming(
-        &mut self,
-        writer: &mut (impl AsyncWrite + Unpin),
-        offer: Incoming,
-    ) -> Result<()> {
-        let Some(id) = parse_id(&offer.session_id) else {
-            tracing::debug!("discarding offer with invalid session ID");
-            return Ok(());
-        };
-        if self.session.as_ref().is_some_and(|s| s.state.id == id) {
-            return Ok(());
-        }
-        // CLI flags are explicit overrides; otherwise follow the net daemon's
-        // policy (set from the UI's "allow remote assistance" switches).
-        let auto_accept = self.cli.auto_accept || offer.auto_accept;
-        let reason = if !auto_accept {
-            Some("automatic acceptance is disabled")
-        } else if self.session.is_some() {
-            Some("host already has an incoming session")
-        } else if !cfg!(windows) {
-            Some("desktop capture unavailable on this platform")
-        } else if offer.from_device_id.is_empty()
-            || offer.fingerprint.len() != 64
-            || !offer.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            Some("invalid peer identity")
-        } else {
-            None
-        };
-        if let Some(reason) = reason {
-            tracing::info!(session_id = id, reason, "rejecting incoming session");
-            return ipc::send_json(writer, json!({"id":format!("reject-{id}"),"method":"session.reject","params":{"session_id":offer.session_id,"reason":reason}})).await;
-        }
-        let control = match self.cli.mode {
-            Some(Mode::View) => false,
-            Some(Mode::Control) | Some(Mode::Auto) => true,
-            None => offer.allow_control,
-        };
+    fn build_active_session(&self, id: u64, offer: &Incoming, control: bool) -> ActiveSession {
         #[cfg(windows)]
         let (cap_w, cap_h) = match offer.resolution.as_deref() {
+            Some("native") => (
+                nyadesk_core::encode::h264::MAX_WIDTH,
+                nyadesk_core::encode::h264::MAX_HEIGHT,
+            ),
             Some("1080p") => (1920, 1080),
             Some("720p") => (1280, 720),
             Some("540p") => (960, 540),
-            _ => (self.options.max_width, self.options.max_height),
+            // "auto" caps to 1080P class (1920x1200 supports both 16:9 and 16:10)
+            // matching UU Remote "1080P auto" for high FPS on 2.5K/4K monitors.
+            _ => (1920, 1200),
         };
         #[cfg(windows)]
         let options = CaptureOptions {
@@ -398,19 +470,121 @@ impl Host<'_> {
                 Some("hevc") => nyadesk_core::encode::h264::Codec::Hevc,
                 _ => self.options.codec,
             },
+            screen: 0,
         };
         tracing::info!(session_id = id, from_device_id = ?offer.from_device_id, control, "authorizing incoming session");
         #[cfg(windows)]
         tracing::info!(session_id = id, fps = options.fps, bitrate_bps = options.bitrate_bps, "session capture quality");
-        self.session = Some(ActiveSession {
+        #[cfg(windows)]
+        let (live_options, _) = watch::channel(options);
+        ActiveSession {
             state: Session::new(id, control),
             deadline: Instant::now() + Duration::from_secs(60),
             #[cfg(windows)]
             clock: Arc::new(crate::capture::Clock::default()),
             #[cfg(windows)]
             options,
-        });
+            #[cfg(windows)]
+            live_options,
+            lock_on_disconnect: false,
+            #[cfg(windows)]
+            last_clipboard_hash: None,
+            #[cfg(windows)]
+            last_clipboard_seq: clipboard_sequence_number(),
+        }
+    }
+
+    async fn incoming(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        offer: Incoming,
+    ) -> Result<()> {
+        let Some(id) = parse_id(&offer.session_id) else {
+            tracing::debug!("discarding offer with invalid session ID");
+            return Ok(());
+        };
+        if self.session.as_ref().is_some_and(|s| s.state.id == id)
+            || self
+                .pending_offer
+                .as_ref()
+                .and_then(|o| parse_id(&o.session_id))
+                == Some(id)
+        {
+            return Ok(());
+        }
+        // CLI flags are explicit overrides; otherwise follow the net daemon's
+        // policy (set from the UI's "allow remote assistance" switches).
+        let auto_accept = self.cli.auto_accept || offer.auto_accept;
+        let reason = if self.session.is_some() || self.pending_offer.is_some() {
+            Some("host already has an incoming session")
+        } else if !cfg!(windows) {
+            Some("desktop capture unavailable on this platform")
+        } else if offer.from_device_id.is_empty()
+            || offer.fingerprint.len() != 64
+            || !offer.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            Some("invalid peer identity")
+        } else if !offer.requires_approval && !auto_accept {
+            Some("automatic acceptance is disabled")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            tracing::info!(session_id = id, reason, "rejecting incoming session");
+            return ipc::send_json(writer, json!({"id":format!("reject-{id}"),"method":"session.reject","params":{"session_id":offer.session_id,"reason":reason}})).await;
+        }
+        if offer.requires_approval {
+            tracing::info!(
+                session_id = id,
+                from_device_id = ?offer.from_device_id,
+                "awaiting manual UI approval for incoming session"
+            );
+            self.pending_offer = Some(offer);
+            return Ok(());
+        }
+        let control = match self.cli.mode {
+            Some(Mode::View) => false,
+            Some(Mode::Control) | Some(Mode::Auto) => true,
+            None => offer.allow_control,
+        };
+        self.session = Some(self.build_active_session(id, &offer, control));
         ipc::send_json(writer, json!({"id":format!("accept-{id}"),"method":"session.accept","params":{"session_id":offer.session_id,"allow":{"view":true,"control":control}}})).await
+    }
+
+    async fn approved(&mut self, approved: SessionApproved) {
+        let Some(id) = parse_id(&approved.session_id) else {
+            tracing::debug!("discarding session.approved with invalid session ID");
+            return;
+        };
+        let matches_pending = self
+            .pending_offer
+            .as_ref()
+            .and_then(|o| parse_id(&o.session_id))
+            == Some(id);
+        if !matches_pending {
+            tracing::debug!(session_id = id, "ignoring session.approved without matching pending offer");
+            return;
+        }
+        let Some(offer) = self.pending_offer.take() else {
+            return;
+        };
+        if self.session.is_some() {
+            tracing::warn!(session_id = id, "ignoring session.approved while another session is active");
+            return;
+        }
+        if !approved.allow.view {
+            tracing::info!(session_id = id, "ignoring session.approved without view permission");
+            return;
+        }
+        let control = match self.cli.mode {
+            Some(Mode::View) => false,
+            _ => approved.allow.control,
+        };
+        let mut active = self.build_active_session(id, &offer, control);
+        // `nyadesk-net` already accepted the session on behalf of the UI.
+        active.state.accept_reply(true);
+        self.session = Some(active);
+        self.apply_permission().await;
     }
 
     fn input_message(&mut self, payload: &[u8]) {
@@ -439,6 +613,148 @@ impl Host<'_> {
         }
     }
 
+    async fn handle_remote_control(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        data: &Value,
+    ) -> Result<()> {
+        let Some(sid) = data.get("session_id").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let Some(action) = data.get("action").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        let sid_owned = sid.to_owned();
+        let Some(session) = self.matching_session(&sid_owned) else {
+            return Ok(());
+        };
+        match action {
+            "quality" => {
+                #[cfg(windows)]
+                {
+                    let mut next = *session.live_options.borrow();
+                    if let Some(fps) = data.get("fps").and_then(Value::as_u64) {
+                        next.fps = (fps as u32).clamp(1, 240);
+                    }
+                    if let Some(kbps) = data.get("bitrate_kbps").and_then(Value::as_u64) {
+                        next.bitrate_bps = (kbps as u32).clamp(200, 500_000) * 1000;
+                    }
+                    if let Some(res) = data.get("resolution").and_then(Value::as_str) {
+                        let (w, h) = match res {
+                            "native" => (
+                                nyadesk_core::encode::h264::MAX_WIDTH,
+                                nyadesk_core::encode::h264::MAX_HEIGHT,
+                            ),
+                            "1080p" => (1920, 1080),
+                            "720p" => (1280, 720),
+                            "540p" => (960, 540),
+                            _ => (1920, 1200),
+                        };
+                        next.max_width = w;
+                        next.max_height = h;
+                    }
+                    if let Some(codec) = data.get("codec").and_then(Value::as_str) {
+                        next.codec = match codec {
+                            "hevc" => nyadesk_core::encode::h264::Codec::Hevc,
+                            _ => nyadesk_core::encode::h264::Codec::H264,
+                        };
+                    }
+                    session.options = next;
+                    session.live_options.send_replace(next);
+                }
+            }
+            "screen" => {
+                #[cfg(windows)]
+                {
+                    let monitors = nyadesk_core::capture::list_monitors();
+                    let count = monitors.len().max(1) as u8;
+                    let mut next = *session.live_options.borrow();
+                    if let Some(idx) = data.get("index").and_then(Value::as_u64) {
+                        next.screen = (idx as u8) % count;
+                    } else if data.get("next").and_then(Value::as_bool).unwrap_or(false) {
+                        next.screen = (next.screen + 1) % count;
+                    }
+                    session.options = next;
+                    session.live_options.send_replace(next);
+                }
+            }
+            "list_monitors" => {
+                #[cfg(windows)]
+                {
+                    let current = session.options.screen;
+                    let monitors: Vec<Value> = nyadesk_core::capture::list_monitors()
+                        .into_iter()
+                        .map(|m| {
+                            json!({
+                                "index": m.index,
+                                "name": m.name,
+                                "width": m.width,
+                                "height": m.height,
+                                "primary": m.primary,
+                            })
+                        })
+                        .collect();
+                    let _ = ipc::send_json(
+                        writer,
+                        json!({
+                            "id": format!("ctrl-mon-{}", sid_owned),
+                            "method": "session.control",
+                            "params": {
+                                "session_id": sid_owned,
+                                "action": "monitors",
+                                "current": current,
+                                "monitors": monitors,
+                            }
+                        }),
+                    )
+                    .await;
+                }
+            }
+            "force_idr" => {
+                #[cfg(windows)]
+                if let Some(worker) = &self.capture {
+                    worker.queue.request_idr();
+                }
+            }
+            "lock_on_disconnect" => {
+                session.lock_on_disconnect = data
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            }
+            "lock_screen" => {
+                #[cfg(windows)]
+                {
+                    lock_workstation();
+                }
+            }
+            "monitor_power" => {
+                #[cfg(windows)]
+                {
+                    let off = data.get("off").and_then(Value::as_bool).unwrap_or(false);
+                    set_monitor_power(off);
+                }
+            }
+            "clipboard" => {
+                #[cfg(windows)]
+                if session.state.effective().control {
+                    if let Some(text) = data.get("text").and_then(Value::as_str) {
+                        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
+                            let hash = hash_clipboard_text(text);
+                            if set_clipboard_text(text) {
+                                session.last_clipboard_hash = Some(hash);
+                                session.last_clipboard_seq = clipboard_sequence_number();
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let _ = writer;
+        Ok(())
+    }
+
     async fn apply_permission(&mut self) {
         let Some(session) = &self.session else {
             return;
@@ -453,10 +769,16 @@ impl Host<'_> {
             #[cfg(windows)]
             {
                 let queue = Arc::new(Queue::new());
-                let (id, options, clock) = (session.state.id, session.options, session.clock.clone());
+                let (id, options, live_rx, clock) = (
+                    session.state.id,
+                    session.options,
+                    session.live_options.subscribe(),
+                    session.clock.clone(),
+                );
                 let producer = queue.clone();
+                let stats_tx = self.stats_tx.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    crate::capture::stream(id, options, producer, clock)
+                    crate::capture::stream(id, options, live_rx, producer, clock, Some(stats_tx))
                 });
                 self.active_queue.send_replace(Some(queue.clone()));
                 self.capture = Some(CaptureWorker { queue, task });
@@ -476,9 +798,16 @@ impl Host<'_> {
     }
 
     async fn teardown(&mut self) -> Option<u64> {
-        let id = self.session.take().map(|s| s.state.id);
+        self.pending_offer = None;
+        let prev = self.session.take();
+        let lock_after = prev.as_ref().is_some_and(|s| s.lock_on_disconnect);
+        let id = prev.map(|s| s.state.id);
         self.inputs.release(input::inject);
         self.stop_capture().await;
+        #[cfg(windows)]
+        if lock_after {
+            lock_workstation();
+        }
         id
     }
 
@@ -497,8 +826,400 @@ async fn wait_deadline(deadline: Option<Instant>) {
     }
 }
 
+#[cfg(windows)]
+fn lock_workstation() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    let _ = unsafe { LockWorkStation() };
+}
+
+#[cfg(windows)]
+fn set_monitor_power(off: bool) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, PostMessageW, SC_MONITORPOWER, WM_SYSCOMMAND,
+    };
+    let state: isize = if off { 2 } else { -1 };
+    let _ = unsafe {
+        PostMessageW(
+            Some(HWND_BROADCAST),
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(state),
+        )
+    };
+}
+
+#[cfg(windows)]
+const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+
+#[cfg(windows)]
+const CF_UNICODETEXT: u32 = 13;
+
+#[cfg(windows)]
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetClipboardSequenceNumber() -> u32;
+    fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
+    fn SetClipboardData(uFormat: u32, hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut std::ffi::c_void;
+    fn GlobalFree(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+    fn GlobalSize(hMem: *mut std::ffi::c_void) -> usize;
+}
+
+#[cfg(windows)]
+struct ClipboardGuard;
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+#[cfg(windows)]
+struct GlobalLockGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.0) };
+    }
+}
+
+#[cfg(windows)]
+fn hash_clipboard_text(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(windows)]
+fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(windows)]
+fn decode_clipboard_utf16(slice: &[u16], more_units_in_handle: bool) -> Option<String> {
+    let units = match slice.iter().position(|&c| c == 0) {
+        Some(pos) => &slice[..pos],
+        None if more_units_in_handle => return None,
+        None => slice,
+    };
+    if units.is_empty() {
+        return None;
+    }
+    let text = String::from_utf16_lossy(units);
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+        return None;
+    }
+    Some(text)
+}
+
+/// Reads `CF_UNICODETEXT` from the Windows clipboard (capped at 64 KiB UTF-8).
+/// Returns `Err(())` only if `OpenClipboard` failed transiently because another
+/// application currently holds the clipboard lock.
+#[cfg(windows)]
+fn read_clipboard_text() -> std::result::Result<Option<String>, ()> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            return Ok(None);
+        }
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(());
+        }
+        let _guard = ClipboardGuard;
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            return Ok(None);
+        }
+        let byte_len = GlobalSize(handle);
+        if byte_len < 2 {
+            return Ok(None);
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        let _lock = GlobalLockGuard(handle);
+        let total_units = byte_len / 2;
+        let max_scan = MAX_CLIPBOARD_BYTES + 1;
+        let scan_len = total_units.min(max_scan);
+        let slice = std::slice::from_raw_parts(ptr, scan_len);
+        Ok(decode_clipboard_utf16(slice, total_units > scan_len))
+    }
+}
+
+#[cfg(windows)]
+fn set_clipboard_text(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_BYTES {
+        return false;
+    }
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let Some(byte_len) = utf16.len().checked_mul(std::mem::size_of::<u16>()) else {
+        return false;
+    };
+    unsafe {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        if !opened {
+            return false;
+        }
+        let _guard = ClipboardGuard;
+        if EmptyClipboard() == 0 {
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            return false;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        let _ = GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            let _ = GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
+}
+
 #[cfg(all(windows, test))]
 mod windows_tests;
+
+#[cfg(all(windows, test))]
+mod approval_tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::*;
+
+    fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
+        let (active_queue, _queue_rx) = watch::channel(None);
+        let (stats_tx, _stats_rx) = mpsc::channel(8);
+        Host {
+            cli,
+            options: CaptureOptions {
+                fps: 60,
+                bitrate_bps: 8_000_000,
+                max_width: 1920,
+                max_height: 1200,
+                codec: nyadesk_core::encode::h264::Codec::H264,
+                screen: 0,
+            },
+            session: None,
+            pending_offer: None,
+            capture: None,
+            inputs: InputState::default(),
+            active_queue,
+            stats_tx,
+        }
+    }
+
+    fn offer_event(session_id: &str, auto_accept: bool, requires_approval: bool) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "event": "session.incoming",
+            "data": {
+                "session_id": session_id,
+                "from_device_id": "CTRL12345",
+                "fingerprint": "a".repeat(64),
+                "auto_accept": auto_accept,
+                "requires_approval": requires_approval,
+                "allow_control": true,
+            }
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_approval_waits_for_session_approved_and_activates() {
+        // Even with --auto-accept on CLI, requires_approval=true must wait for UI approval.
+        let cli = Cli::try_parse_from(["nyadesk-host", "--auto-accept"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+        let payload = offer_event("100", false, true);
+        assert!(!host.control_message(&mut writer, &payload).await.unwrap());
+        assert!(host.session.is_none());
+        assert!(host.pending_offer.is_some());
+
+        // Second concurrent offer must be rejected while pending_offer is held.
+        let second = offer_event("101", true, false);
+        assert!(!host.control_message(&mut writer, &second).await.unwrap());
+        let (kind, frame) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, CONTROL);
+        let msg: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(msg["method"], "session.reject");
+        assert_eq!(msg["params"]["session_id"], "101");
+
+        // UI approves session 100 with control=true.
+        let approved = serde_json::to_vec(&json!({
+            "event": "session.approved",
+            "data": {
+                "session_id": "100",
+                "allow": {"view": true, "control": true}
+            }
+        }))
+        .unwrap();
+        assert!(!host.control_message(&mut writer, &approved).await.unwrap());
+        assert!(host.pending_offer.is_none());
+        let active = host.session.as_mut().expect("session should be active");
+        assert_eq!(active.state.id, 100);
+        // accept_reply(true) was already called; once connected + permission arrives, control is enabled.
+        assert!(active.state.state(RemoteState::Connected));
+        active.state.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert_eq!(
+            active.state.effective(),
+            Permission {
+                view: true,
+                control: true
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_approval_respects_view_only_and_cli_mode_cap() {
+        let cli = Cli::try_parse_from(["nyadesk-host", "--mode", "view"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+
+        let payload = offer_event("200", false, true);
+        host.control_message(&mut writer, &payload).await.unwrap();
+        let approved = serde_json::to_vec(&json!({
+            "event": "session.approved",
+            "data": {
+                "session_id": "200",
+                "allow": {"view": true, "control": true}
+            }
+        }))
+        .unwrap();
+        host.control_message(&mut writer, &approved).await.unwrap();
+
+        let active = host.session.as_mut().expect("session should be active");
+        assert!(active.state.state(RemoteState::Connected));
+        active.state.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert_eq!(
+            active.state.effective(),
+            Permission {
+                view: true,
+                control: false
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_offer_cleared_on_failed_or_closed_state() {
+        let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+
+        let payload = offer_event("300", false, true);
+        host.control_message(&mut writer, &payload).await.unwrap();
+        assert!(host.pending_offer.is_some());
+
+        let failed = serde_json::to_vec(&json!({
+            "event": "session.state",
+            "data": {"session_id": "300", "state": "failed"}
+        }))
+        .unwrap();
+        host.control_message(&mut writer, &failed).await.unwrap();
+        assert!(host.pending_offer.is_none());
+
+        // Subsequent offer is accepted as a new pending offer.
+        let payload2 = offer_event("301", false, true);
+        host.control_message(&mut writer, &payload2).await.unwrap();
+        assert_eq!(
+            host.pending_offer.as_ref().map(|o| o.session_id.as_str()),
+            Some("301")
+        );
+        host.teardown().await;
+        assert!(host.pending_offer.is_none());
+    }
+
+    #[tokio::test]
+    async fn auto_accept_without_requires_approval_sends_session_accept_immediately() {
+        let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+        let payload = offer_event("400", true, false);
+        host.control_message(&mut writer, &payload).await.unwrap();
+        assert!(host.pending_offer.is_none());
+        assert_eq!(host.session.as_ref().map(|s| s.state.id), Some(400));
+
+        let (kind, frame) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, CONTROL);
+        let msg: Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(msg["method"], "session.accept");
+        assert_eq!(msg["params"]["session_id"], "400");
+        assert_eq!(msg["params"]["allow"], json!({"view": true, "control": true}));
+    }
+
+    #[test]
+    fn clipboard_utf16_decode_and_size_cap() {
+        let sample = "NyaDesk 剪贴板测试 123";
+        let mut units: Vec<u16> = sample.encode_utf16().chain(std::iter::once(0)).collect();
+        units.extend_from_slice(&[0x41, 0x42]); // trailing garbage after NUL
+        assert_eq!(
+            decode_clipboard_utf16(&units, false).as_deref(),
+            Some(sample)
+        );
+        assert_eq!(decode_clipboard_utf16(&[0], false), None);
+        assert_eq!(decode_clipboard_utf16(&[], false), None);
+
+        // Truncated scan without NUL (indicates >64 KiB text) must be rejected.
+        let exact_cap: Vec<u16> = vec![b'a' as u16; MAX_CLIPBOARD_BYTES];
+        assert_eq!(
+            decode_clipboard_utf16(&exact_cap, false).map(|s| s.len()),
+            Some(MAX_CLIPBOARD_BYTES)
+        );
+        assert_eq!(decode_clipboard_utf16(&exact_cap, true), None);
+
+        let over_cap: Vec<u16> = vec![b'a' as u16; MAX_CLIPBOARD_BYTES + 1];
+        assert_eq!(decode_clipboard_utf16(&over_cap, false), None);
+
+        // Hash distinguishes different texts and is deterministic.
+        assert_eq!(hash_clipboard_text(sample), hash_clipboard_text(sample));
+        assert_ne!(hash_clipboard_text("abc"), hash_clipboard_text("abd"));
+    }
+}
 
 async fn wait_capture(worker: &mut Option<CaptureWorker>) -> Result<()> {
     match worker {
