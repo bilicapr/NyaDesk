@@ -1,5 +1,7 @@
 #include "pages.h"
 
+#include <QAction>
+#include <QActionGroup>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QColor>
@@ -10,9 +12,12 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QObject>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QRegularExpressionValidator>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -105,42 +110,49 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     idCol->addWidget(makeHint(QStringLiteral("本设备 ID"), selfCard));
     m_deviceId = new QLabel(QStringLiteral("— — —"), selfCard);
     QFont idFont = m_deviceId->font();
-    idFont.setPointSize(20);
+    idFont.setPointSize(24);
     idFont.setBold(true);
     idFont.setLetterSpacing(QFont::AbsoluteSpacing, 3);
     m_deviceId->setFont(idFont);
     m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
     idCol->addWidget(m_deviceId);
-    idCol->addWidget(makeHint(QStringLiteral("验证方式：自动维护临时配对码，每次远控结束后自动更换"),
-                              selfCard));
+    idCol->addWidget(makeHint(QStringLiteral("把它发给需要连过来的伙伴"), selfCard));
     idRow->addLayout(idCol);
     idRow->addStretch();
-    m_copyIdButton = new QPushButton(QStringLiteral("复制设备 ID"), selfCard);
-    m_copyIdButton->setObjectName(QStringLiteral("ghost"));
-    m_copyIdButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-    m_copyIdButton->setIconSize(QSize(14, 14));
-    m_copyIdButton->setCursor(Qt::PointingHandCursor);
+
+    m_copyShareButton = new QPushButton(QStringLiteral("复制并分享"), selfCard);
+    m_copyShareButton->setObjectName(QStringLiteral("ghost"));
+    m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
+    m_copyShareButton->setIconSize(QSize(14, 14));
+    m_copyShareButton->setCursor(Qt::PointingHandCursor);
     m_copyIdTimer = new QTimer(this);
     m_copyIdTimer->setSingleShot(true);
     m_copyIdTimer->setInterval(1600);
     connect(m_copyIdTimer, &QTimer::timeout, this, [this] {
-        m_copyIdButton->setText(QStringLiteral("复制设备 ID"));
-        m_copyIdButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-        m_copyIdButton->setStyleSheet(QString());
+        if (!m_copyShareButton)
+            return;
+        m_copyShareButton->setText(QStringLiteral("复制并分享"));
+        m_copyShareButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
+        m_copyShareButton->setStyleSheet(QString());
     });
-    connect(m_copyIdButton, &QPushButton::clicked, this, [this] {
-        if (!m_deviceIdRaw.isEmpty()) {
-            QGuiApplication::clipboard()->setText(m_deviceIdRaw);
-            flashCopied(m_copyIdButton, m_copyIdTimer, QStringLiteral("复制设备 ID"));
-        }
+    connect(m_copyShareButton, &QPushButton::clicked, this, [this] {
+        QStringList parts;
+        if (!m_deviceIdRaw.isEmpty())
+            parts << QStringLiteral("设备 ID：%1").arg(m_deviceIdRaw);
+        if (!m_pairCodeRaw.isEmpty())
+            parts << QStringLiteral("配对码：%1").arg(m_pairCodeRaw);
+        if (parts.isEmpty())
+            return;
+        QGuiApplication::clipboard()->setText(parts.join(QLatin1Char('\n')));
+        flashCopied(m_copyShareButton, m_copyIdTimer, QStringLiteral("复制并分享"));
     });
-    idRow->addWidget(m_copyIdButton);
+    idRow->addWidget(m_copyShareButton);
     selfLayout->addLayout(idRow);
 
     auto *pairRow = new QHBoxLayout();
     auto *pairCol = new QVBoxLayout();
     pairCol->setSpacing(4);
-    pairCol->addWidget(makeHint(QStringLiteral("本设备配对码"), selfCard));
+    pairCol->addWidget(makeHint(QStringLiteral("临时验证码"), selfCard));
     m_pairCode = new QLabel(QStringLiteral("获取中…"), selfCard);
     QFont codeFont = m_pairCode->font();
     codeFont.setPointSize(18);
@@ -150,30 +162,62 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_pairCode->setStyleSheet(QStringLiteral("color:#2b6cf7;"));
     m_pairCode->setTextInteractionFlags(Qt::TextSelectableByMouse);
     pairCol->addWidget(m_pairCode);
-    m_pairHint = makeHint(QStringLiteral("无需手动生成，每次被远控结束后自动更换"), selfCard);
+    m_pairHint = makeHint(QStringLiteral("每次远控结束后自动刷新"), selfCard);
     pairCol->addWidget(m_pairHint);
     pairRow->addLayout(pairCol);
     pairRow->addStretch();
-    m_copyPairButton = new QPushButton(QStringLiteral("复制配对码"), selfCard);
-    m_copyPairButton->setObjectName(QStringLiteral("ghost"));
-    m_copyPairButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-    m_copyPairButton->setIconSize(QSize(14, 14));
-    m_copyPairButton->setCursor(Qt::PointingHandCursor);
-    m_copyPairTimer = new QTimer(this);
-    m_copyPairTimer->setSingleShot(true);
-    m_copyPairTimer->setInterval(1600);
-    connect(m_copyPairTimer, &QTimer::timeout, this, [this] {
-        m_copyPairButton->setText(QStringLiteral("复制配对码"));
-        m_copyPairButton->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0x3c, 0x40, 0x48), 14));
-        m_copyPairButton->setStyleSheet(QString());
+
+    m_pairToggleButton = new QPushButton(selfCard);
+    m_pairToggleButton->setObjectName(QStringLiteral("ghost"));
+    m_pairToggleButton->setIcon(Icons::icon(QStringLiteral("eye-off"), QColor(0x3c, 0x40, 0x48), 14));
+    m_pairToggleButton->setIconSize(QSize(14, 14));
+    m_pairToggleButton->setCursor(Qt::PointingHandCursor);
+    m_pairToggleButton->setToolTip(QStringLiteral("显示 / 隐藏验证码"));
+    connect(m_pairToggleButton, &QPushButton::clicked, this, [this] {
+        m_pairVisible = !m_pairVisible;
+        updatePairDisplay();
     });
-    connect(m_copyPairButton, &QPushButton::clicked, this, [this] {
-        if (!m_pairCodeRaw.isEmpty()) {
-            QGuiApplication::clipboard()->setText(m_pairCodeRaw);
-            flashCopied(m_copyPairButton, m_copyPairTimer, QStringLiteral("复制配对码"));
-        }
+    pairRow->addWidget(m_pairToggleButton);
+
+    // 刷新策略齿轮：立即刷新是动作，下面五个是互斥的刷新间隔。
+    m_refreshMenu = new QMenu(this);
+    QAction *refreshNow = m_refreshMenu->addAction(QStringLiteral("立即刷新"));
+    connect(refreshNow, &QAction::triggered, this, &AssistPage::pairingRequested);
+    m_refreshMenu->addSeparator();
+    m_refreshGroup = new QActionGroup(this);
+    m_refreshGroup->setExclusive(true);
+    const QStringList refreshKeys = {
+        QStringLiteral("after_session"), QStringLiteral("1h"), QStringLiteral("12h"),
+        QStringLiteral("24h"), QStringLiteral("off"),
+    };
+    const QStringList refreshLabels = {
+        QStringLiteral("每次远控结束"), QStringLiteral("每小时"), QStringLiteral("每 12 小时"),
+        QStringLiteral("每 24 小时"), QStringLiteral("关闭"),
+    };
+    for (int i = 0; i < refreshKeys.size(); ++i) {
+        QAction *action = m_refreshMenu->addAction(refreshLabels.at(i));
+        action->setCheckable(true);
+        action->setData(refreshKeys.at(i));
+        action->setChecked(refreshKeys.at(i) == m_refresh);
+        m_refreshGroup->addAction(action);
+    }
+    connect(m_refreshGroup, &QActionGroup::triggered, this, [this](QAction *action) {
+        m_refresh = action->data().toString();
+        updatePairHint();
+        emitPairingPolicy();
     });
-    pairRow->addWidget(m_copyPairButton);
+
+    m_pairMenuButton = new QPushButton(selfCard);
+    m_pairMenuButton->setObjectName(QStringLiteral("ghost"));
+    m_pairMenuButton->setIcon(Icons::icon(QStringLiteral("settings"), QColor(0x3c, 0x40, 0x48), 14));
+    m_pairMenuButton->setIconSize(QSize(14, 14));
+    m_pairMenuButton->setCursor(Qt::PointingHandCursor);
+    m_pairMenuButton->setToolTip(QStringLiteral("刷新策略"));
+    connect(m_pairMenuButton, &QPushButton::clicked, this, [this] {
+        m_refreshMenu->exec(m_pairMenuButton->mapToGlobal(QPoint(0, m_pairMenuButton->height() + 4)));
+    });
+    pairRow->addWidget(m_pairMenuButton);
+
     m_pairButton = new QPushButton(QStringLiteral("换一个"), selfCard);
     m_pairButton->setIcon(Icons::icon(QStringLiteral("refresh"), QColor(0x3c, 0x40, 0x48), 14));
     m_pairButton->setIconSize(QSize(14, 14));
@@ -181,6 +225,40 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(m_pairButton, &QPushButton::clicked, this, &AssistPage::pairingRequested);
     pairRow->addWidget(m_pairButton);
     selfLayout->addLayout(pairRow);
+
+    auto *policyRow = new QHBoxLayout();
+    policyRow->setSpacing(10);
+    policyRow->addWidget(makeHint(QStringLiteral("验证方式"), selfCard));
+    m_pairMode = new QComboBox(selfCard);
+    m_pairMode->addItem(QStringLiteral("仅使用临时验证码"), QStringLiteral("temporary"));
+    m_pairMode->addItem(QStringLiteral("仅使用自定义验证码"), QStringLiteral("custom"));
+    m_pairMode->addItem(QStringLiteral("同时使用两种验证码"), QStringLiteral("both"));
+    connect(m_pairMode, &QComboBox::currentIndexChanged, this, [this](int) {
+        m_mode = m_pairMode->currentData().toString();
+        if (m_customCode)
+            m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
+        updatePairHint();
+        emitPairingPolicy();
+    });
+    policyRow->addWidget(m_pairMode);
+
+    m_customCode = new QLineEdit(selfCard);
+    m_customCode->setPlaceholderText(QStringLiteral("6 位数字"));
+    m_customCode->setMaxLength(6);
+    m_customCode->setMaximumWidth(160);
+    m_customCode->setValidator(new QRegularExpressionValidator(
+        QRegularExpression(QStringLiteral("[0-9]{0,6}")), m_customCode));
+    m_customCode->setVisible(false);
+    connect(m_customCode, &QLineEdit::editingFinished, this, [this] {
+        const QString value = m_customCode->text().trimmed();
+        if (value == m_customCodeValue)
+            return;
+        m_customCodeValue = value;
+        emitPairingPolicy();
+    });
+    policyRow->addWidget(m_customCode);
+    policyRow->addStretch();
+    selfLayout->addLayout(policyRow);
 
     root->addWidget(selfCard);
 
@@ -279,16 +357,96 @@ void AssistPage::setPolicy(bool autoAccept, bool allowControl) {
 
 void AssistPage::setPairingCode(const QString &code) {
     m_pairCodeRaw = code.trimmed();
+    updatePairHint();
+    updatePairDisplay();
+}
+
+void AssistPage::setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode) {
+    m_refresh = refresh.isEmpty() ? QStringLiteral("after_session") : refresh;
+    m_mode = mode.isEmpty() ? QStringLiteral("temporary") : mode;
+    m_customCodeValue = customCode.trimmed();
+    if (m_refreshGroup) {
+        for (QAction *action : m_refreshGroup->actions())
+            action->setChecked(action->data().toString() == m_refresh);
+    }
+    if (m_pairMode) {
+        const QSignalBlocker blockMode(m_pairMode);
+        int index = m_pairMode->findData(m_mode);
+        if (index < 0) {
+            m_mode = QStringLiteral("temporary");
+            index = 0;
+        }
+        m_pairMode->setCurrentIndex(index);
+    }
+    if (m_customCode) {
+        const QSignalBlocker blockCustom(m_customCode);
+        m_customCode->setText(m_customCodeValue);
+        m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
+    }
+    updatePairHint();
+}
+
+// 刷新策略决定码多久换一次，提示文案要跟着变。
+void AssistPage::updatePairHint() {
+    if (!m_pairHint)
+        return;
     if (m_pairCodeRaw.isEmpty()) {
-        m_pairCode->setText(QStringLiteral("获取中…"));
-        m_pairHint->setText(QStringLiteral("连接信令服务器后将自动生成配对码"));
+        m_pairHint->setText(QStringLiteral("连接信令服务器后将自动生成验证码"));
         return;
     }
-    const QString formatted = m_pairCodeRaw.size() == 6
-                                  ? m_pairCodeRaw.left(3) + QLatin1Char(' ') + m_pairCodeRaw.right(3)
-                                  : m_pairCodeRaw;
-    m_pairCode->setText(formatted);
-    m_pairHint->setText(QStringLiteral("当前有效，每次被远控结束后自动更换"));
+    if ((m_mode == QStringLiteral("custom") || m_mode == QStringLiteral("both"))
+        && m_customCodeValue.isEmpty()) {
+        m_pairHint->setText(QStringLiteral("请先填写 6 位自定义验证码"));
+        return;
+    }
+    if (m_mode == QStringLiteral("custom")) {
+        m_pairHint->setText(QStringLiteral("自定义验证码长期有效，可反复使用"));
+        return;
+    }
+    if (m_refresh == QStringLiteral("1h")) {
+        m_pairHint->setText(QStringLiteral("每小时自动刷新"));
+    } else if (m_refresh == QStringLiteral("12h")) {
+        m_pairHint->setText(QStringLiteral("每 12 小时自动刷新"));
+    } else if (m_refresh == QStringLiteral("24h")) {
+        m_pairHint->setText(QStringLiteral("每 24 小时自动刷新"));
+    } else if (m_refresh == QStringLiteral("off")) {
+        m_pairHint->setText(QStringLiteral("已关闭自动刷新"));
+    } else {
+        m_pairHint->setText(QStringLiteral("每次远控结束后自动刷新"));
+    }
+}
+
+void AssistPage::emitPairingPolicy() {
+    emit pairingPolicyChanged(m_refresh, m_mode, m_customCodeValue);
+}
+
+// 默认遮挡验证码：截屏、投屏或他人路过时都不至于把码直接暴露出去。
+void AssistPage::updatePairDisplay() {
+    if (!m_pairCode)
+        return;
+    if (m_pairToggleButton) {
+        m_pairToggleButton->setIcon(Icons::icon(
+            m_pairVisible ? QStringLiteral("eye") : QStringLiteral("eye-off"),
+            QColor(0x3c, 0x40, 0x48), 14));
+        m_pairToggleButton->setIconSize(QSize(14, 14));
+        m_pairToggleButton->setToolTip(m_pairVisible ? QStringLiteral("隐藏验证码")
+                                                     : QStringLiteral("显示验证码"));
+    }
+    if (m_pairCodeRaw.isEmpty()) {
+        m_pairCode->setText(QStringLiteral("获取中…"));
+        if (m_pairToggleButton)
+            m_pairToggleButton->setEnabled(false);
+        return;
+    }
+    if (m_pairToggleButton)
+        m_pairToggleButton->setEnabled(true);
+    if (!m_pairVisible) {
+        m_pairCode->setText(QString(6, QChar(0x2022)));
+        return;
+    }
+    m_pairCode->setText(m_pairCodeRaw.size() == 6
+                            ? m_pairCodeRaw.left(3) + QLatin1Char(' ') + m_pairCodeRaw.right(3)
+                            : m_pairCodeRaw);
 }
 
 void AssistPage::flashCopied(QPushButton *button, QTimer *timer, const QString &originalText) {

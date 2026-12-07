@@ -177,20 +177,13 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault) bool {
 	recoverable := failure != nil && (failure.Code == NetworkLost || failure.Code == WriteTimeout || failure.Code == ProbeTimeout)
 	ev := stateEvent{SessionID: e.id, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
 	m.sink.Event(e.role, "session.state", ev)
-	if e.role == ipc.Host && e.uiNotified {
-		// A controlled machine must stay visibly aware of the session, so once
-		// the user has approved it the UI needs the whole lifecycle: connected
-		// raises the "this computer is being controlled" banner and closed or
-		// failed takes it down. Sessions that were never approved only matter
-		// when they end, which is what the UI already relied on to dismiss the
-		// approval popup.
-		if e.approved {
-			if to == Connected || to == Closed || to == Failed {
-				m.sink.Event(ipc.UI, "session.state", ev)
-			}
-		} else if to == Failed || to == Closed {
-			m.sink.Event(ipc.UI, "session.state", ev)
-		}
+	// A controlled machine must see every session that actually comes up,
+	// whether the user approved it by hand or auto_accept waved it through.
+	// uiNotified only tracks whether an approval popup was ever raised, so
+	// keying off it left auto-accepted sessions completely invisible on the
+	// host UI. Connecting and Authorizing stay internal to the host process.
+	if e.role == ipc.Host && (to == Connected || to == Closed || to == Failed) {
+		m.sink.Event(ipc.UI, "session.state", ev)
 	}
 	return true
 }

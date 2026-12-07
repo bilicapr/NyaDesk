@@ -219,6 +219,20 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         const QString id = m_net->sendRequest(QStringLiteral("pairing.create"), {});
         m_pending.insert(id, QStringLiteral("pairing.create"));
     });
+    connect(m_assist, &AssistPage::pairingPolicyChanged, this,
+            [this](const QString &refresh, const QString &mode, const QString &customCode) {
+                if (!m_net->isConnected()) {
+                    appendLog(QStringLiteral("守护进程未连接，验证码策略未保存。"));
+                    return;
+                }
+                QJsonObject params{
+                    {QStringLiteral("pairing_refresh"), refresh},
+                    {QStringLiteral("pairing_mode"), mode},
+                    {QStringLiteral("pairing_custom_code"), customCode},
+                };
+                const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
+                m_pending.insert(id, QStringLiteral("pairing.policy"));
+            });
     connect(m_settings, &SettingsPage::saveRequested, this,
             [this](const QString &url, const QStringList &stun, int fps, int bitrateKbps,
                    const QString &resolution, const QString &codec, bool allowInsecureHttp) {
@@ -588,6 +602,10 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         const bool allowControl = result.value(QStringLiteral("allow_control")).toBool();
         m_assist->setDeviceId(m_deviceId, name);
         m_assist->setPolicy(autoAccept, allowControl);
+        m_assist->setPairingPolicy(
+            result.value(QStringLiteral("pairing_refresh")).toString(),
+            result.value(QStringLiteral("pairing_mode")).toString(),
+            result.value(QStringLiteral("pairing_custom_code")).toString());
         const QString pairCode = result.value(QStringLiteral("pairing_code")).toString();
         if (!pairCode.isEmpty()) {
             m_pairCode = pairCode;

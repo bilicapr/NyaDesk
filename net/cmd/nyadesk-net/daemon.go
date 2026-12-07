@@ -44,6 +44,9 @@ type daemon struct {
 	pins           map[string]map[string]string // signaling origin -> device ID -> raw public key fingerprint
 	pairingCode    string
 	pairingExpires int64
+	// customRegistered is the custom code currently published to the signal
+	// server; only pairingLoop touches it.
+	customRegistered string
 }
 
 func newDaemon(ctx context.Context, dir, name string, cfg config.Settings, id *device.Identity, log *slog.Logger, enabled bool) (*daemon, error) {
@@ -88,9 +91,44 @@ func (a *daemon) triggerPairingRotate() {
 	}
 }
 
+// pairingTTL picks how long a freshly minted code lives. The hourly and daily
+// policies rotate by letting the old code expire, so its lifetime has to cover
+// the whole interval plus a grace period. after_session rotates explicitly and
+// only renews in between, so a short lifetime is enough there.
+func pairingTTL(refresh string) time.Duration {
+	switch refresh {
+	case "1h":
+		return time.Hour + 5*time.Minute
+	case "12h":
+		return 12*time.Hour + 5*time.Minute
+	case "24h", "off":
+		return 24*time.Hour + 5*time.Minute
+	default: // after_session
+		return 5 * time.Minute
+	}
+}
+
+// pairingPolicy resolves the refresh knobs, falling back to the historical
+// behaviour for settings files written before these options existed.
+func pairingPolicy(cfg config.Settings) (refresh, mode, custom string) {
+	refresh, mode = cfg.PairingRefresh, cfg.PairingMode
+	if refresh == "" {
+		refresh = "after_session"
+	}
+	if mode == "" {
+		mode = "temporary"
+	}
+	custom = strings.TrimSpace(cfg.PairingCustomCode)
+	if (mode == "custom" || mode == "both") && custom == "" {
+		mode = "temporary"
+	}
+	return refresh, mode, custom
+}
+
 // pairingLoop keeps an active pairing code ready on demand (when UI or auto-accept
 // host is attached), rotates it after a remote-control session ends, and applies
 // exponential backoff with jitter on errors/RATE_LIMITED to prevent retry storms.
+// The rotation cadence and the code flavour follow the user's refresh policy.
 func (a *daemon) pairingLoop() {
 	if !a.enableSignal {
 		return
@@ -138,15 +176,16 @@ func (a *daemon) pairingLoop() {
 		}
 		a.mu.Lock()
 		client := a.client
+		curCode := a.pairingCode
 		curExp := a.pairingExpires
-		autoAccept := a.cfg.AutoAccept
+		cfg := a.cfg
 		a.mu.Unlock()
 		if client == nil || !client.Connected() {
 			continue
 		}
 		// Only auto-renew when a local UI or auto-accept Host actually needs a live code.
 		ep := a.endpoint.Load()
-		needCode := ep != nil && (ep.HasRole(ipc.UI) || (ep.HasRole(ipc.Host) && autoAccept))
+		needCode := ep != nil && (ep.HasRole(ipc.UI) || (ep.HasRole(ipc.Host) && cfg.AutoAccept))
 		if !forced && !needCode {
 			resetRenew(60 * time.Second)
 			continue
@@ -155,13 +194,46 @@ func (a *daemon) pairingLoop() {
 			scheduleBeforeExpiry(curExp)
 			continue
 		}
+		refresh, mode, custom := pairingPolicy(cfg)
+		// In "both" mode the custom code is published alongside the temporary
+		// one; it only has to be registered once per value.
+		if mode == "both" && custom != "" && a.customRegistered != custom {
+			regCtx, cancelReg := context.WithTimeout(a.ctx, 8*time.Second)
+			_, regErr := client.CreatePairingOpts(regCtx, signal.PairingRequest{
+				TTLMs: pairingTTL("24h").Milliseconds(), Code: custom,
+			})
+			cancelReg()
+			if regErr != nil {
+				a.log.Warn("custom pairing code registration failed", "error", regErr)
+			} else {
+				a.customRegistered = custom
+			}
+		}
+		ttl := pairingTTL(refresh)
+		req := signal.PairingRequest{TTLMs: ttl.Milliseconds()}
+		switch {
+		case mode == "custom":
+			req.Code = custom
+		case forced:
+			// Mint a fresh temporary code for the refresh button or session end.
+		case refresh == "after_session" || refresh == "off":
+			// Keep the current code alive; it is only replaced on rotation.
+			req.Code = curCode
+			req.Renew = true
+		}
 		reqCtx, cancel := context.WithTimeout(a.ctx, 8*time.Second)
-		res, err := client.CreatePairing(reqCtx)
+		res, err := client.CreatePairingOpts(reqCtx, req)
 		cancel()
+		if err != nil && req.Renew && signal.ErrorCode(err) == "PAIR_CODE_INVALID" {
+			// The code was consumed by a successful pairing; mint a new one.
+			reqCtx, cancel = context.WithTimeout(a.ctx, 8*time.Second)
+			res, err = client.CreatePairingOpts(reqCtx, signal.PairingRequest{TTLMs: req.TTLMs})
+			cancel()
+		}
 		if err != nil {
 			failures++
 			baseWait := 5 * time.Second
-			if signal.ErrorCode(err) == "RATE_LIMITED" {
+			if signal.ErrorCode(err) == "RATE_LIMITED" || signal.ErrorCode(err) == "PAIR_CODE_TAKEN" {
 				baseWait = 30 * time.Second
 			}
 			wait := baseWait << min(failures-1, 4)
@@ -412,6 +484,9 @@ func (a *daemon) update(params json.RawMessage) error {
 		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
 		EnableRelay       *bool     `json:"enable_relay"`
 		RelayURL          *string   `json:"relay_url"`
+		PairingRefresh    *string   `json:"pairing_refresh"`
+		PairingMode       *string   `json:"pairing_mode"`
+		PairingCustomCode *string   `json:"pairing_custom_code"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return err
@@ -453,10 +528,24 @@ func (a *daemon) update(params json.RawMessage) error {
 	if p.RelayURL != nil {
 		next.RelayURL = strings.TrimRight(*p.RelayURL, "/")
 	}
+	if p.PairingRefresh != nil {
+		next.PairingRefresh = *p.PairingRefresh
+	}
+	if p.PairingMode != nil {
+		next.PairingMode = *p.PairingMode
+	}
+	if p.PairingCustomCode != nil {
+		next.PairingCustomCode = strings.TrimSpace(*p.PairingCustomCode)
+	}
 	if err := next.Save(a.dir); err != nil {
 		return err
 	}
 	changed := next.ServerURL != a.cfg.ServerURL
+	// Switching flavour or cadence should show up at once instead of at the
+	// next scheduled rotation.
+	pairingChanged := next.PairingRefresh != a.cfg.PairingRefresh ||
+		next.PairingMode != a.cfg.PairingMode ||
+		next.PairingCustomCode != a.cfg.PairingCustomCode
 	a.cfg = next
 	if changed {
 		a.client = nil
@@ -464,6 +553,9 @@ func (a *daemon) update(params json.RawMessage) error {
 		case a.reload <- struct{}{}:
 		default:
 		}
+	}
+	if pairingChanged {
+		a.triggerPairingRotate()
 	}
 	return nil
 }
@@ -499,6 +591,9 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["relay_url"] = cfg.RelayURL
 			result["pairing_code"] = pairCode
 			result["pairing_expires_at"] = pairExp
+			result["pairing_refresh"] = cfg.PairingRefresh
+			result["pairing_mode"] = cfg.PairingMode
+			result["pairing_custom_code"] = cfg.PairingCustomCode
 		}
 		return result, nil
 	case "settings.update":
@@ -510,7 +605,12 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 		if client == nil || !client.Connected() {
 			return fail("DEVICE_OFFLINE", "signaling is disconnected")
 		}
-		result, err := client.CreatePairing(ctx)
+		refresh, mode, custom := pairingPolicy(cfg)
+		req := signal.PairingRequest{TTLMs: pairingTTL(refresh).Milliseconds()}
+		if mode == "custom" {
+			req.Code = custom
+		}
+		result, err := client.CreatePairingOpts(ctx, req)
 		if err != nil {
 			return f(signal.ErrorCode(err), err)
 		}

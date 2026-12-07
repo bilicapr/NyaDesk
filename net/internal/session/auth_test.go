@@ -483,3 +483,32 @@ func TestControllerCancelClosesRemoteApprovalPopup(t *testing.T) {
 		t.Fatal("expected host Accept to fail after controller cancelled")
 	}
 }
+
+// A host session that auto_accept waved through never raises an approval
+// popup, so uiNotified stays false. The local UI still has to learn that the
+// machine came under control and when that ended, otherwise the controlled
+// side shows no banner at all.
+func TestHostSessionStateReachesUIWithoutApprovalPopup(t *testing.T) {
+	hostID, _ := newTestIdentities(t)
+	sink := &fakeSink{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	m := New(ctx, punch.Sockets{}, nil, hostID, sink, newDiscardLogger(), "")
+
+	e := &entry{id: "auto-accepted", role: ipc.Host, state: Connecting, uiNotified: false}
+	m.mu.Lock()
+	m.sessions[e.id] = e
+	m.move(e, Authorizing, nil)
+	m.move(e, Connected, nil)
+	delete(m.sessions, e.id)
+	m.mu.Unlock()
+
+	states := sink.findEvents(ipc.UI, "session.state")
+	if len(states) != 1 {
+		t.Fatalf("expected exactly one UI session.state, got %d: %+v", len(states), states)
+	}
+	if got := states[0].data.(stateEvent).State; got != Connected {
+		t.Fatalf("UI state = %s, want connected", got)
+	}
+}

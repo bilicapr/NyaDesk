@@ -9,6 +9,8 @@ class QComboBox;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
+class QMenu;
+class QActionGroup;
 class QPushButton;
 class QPlainTextEdit;
 class QTimer;
@@ -22,6 +24,7 @@ public:
     explicit AssistPage(QWidget *parent = nullptr);
     void setDeviceId(const QString &deviceId, const QString &name);
     void setPolicy(bool autoAccept, bool allowControl);
+    void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void setPairingCode(const QString &code);
     void setBusy(bool busy, const QString &status = {});
     void setConnectingStatus(const QString &status, bool isError = false);
@@ -31,12 +34,16 @@ signals:
     void cancelRequested();
     void pairingRequested();
     void policyChanged(bool autoAccept, bool allowControl);
+    void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
 private:
     void submit();
     void addRecent(const QString &id);
     void rebuildRecents();
     void flashCopied(QPushButton *button, QTimer *timer, const QString &originalText);
+    void updatePairDisplay();
+    void updatePairHint();
+    void emitPairingPolicy();
 
     QLabel *m_deviceId = nullptr;
     QLabel *m_pairCode = nullptr;
@@ -46,15 +53,23 @@ private:
     QPushButton *m_connectButton = nullptr;
     QLabel *m_connectStatus = nullptr;
     QPushButton *m_pairButton = nullptr;
-    QPushButton *m_copyIdButton = nullptr;
-    QPushButton *m_copyPairButton = nullptr;
+    QPushButton *m_copyShareButton = nullptr;
+    QPushButton *m_pairToggleButton = nullptr;
+    QPushButton *m_pairMenuButton = nullptr;
+    QComboBox *m_pairMode = nullptr;
+    QLineEdit *m_customCode = nullptr;
+    QMenu *m_refreshMenu = nullptr;
+    QActionGroup *m_refreshGroup = nullptr;
     QTimer *m_copyIdTimer = nullptr;
-    QTimer *m_copyPairTimer = nullptr;
+    bool m_pairVisible = false;
     SwitchButton *m_autoAccept = nullptr;
     SwitchButton *m_allowControl = nullptr;
     QHBoxLayout *m_recentLayout = nullptr;
     QString m_deviceIdRaw;
     QString m_pairCodeRaw;
+    QString m_refresh = QStringLiteral("after_session");
+    QString m_mode = QStringLiteral("temporary");
+    QString m_customCodeValue;
     bool m_busy = false;
 };
 
