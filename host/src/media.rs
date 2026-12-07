@@ -1,25 +1,48 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use nyadesk_core::frame::{ColorRange, ColorSpace};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, watch};
 use tokio::time::timeout;
 
 use crate::ipc::{self, IO_TIMEOUT, VIDEO};
 
-pub const MAX_AGE: Duration = Duration::from_millis(1000);
+/// Drop queued frames older than 200 ms so interactive latency never balloons
+/// into multi-second stalls.
+pub const MAX_AGE: Duration = Duration::from_millis(200);
 const MAX_QUEUED: usize = 3;
 /// Capture pauses once this many encoded frames are already awaiting IPC/QUIC
 /// write, providing smooth backpressure instead of dropping P-frames into an
 /// IDR storm.
 const BACKPRESSURE_LIMIT: usize = 2;
 
+/// 30-byte video header `flags` (offset 16 of video payload) bit definitions.
+/// Locked cross-module contract (#13), 100% backward compatible with v0.2.0:
+/// - bit 0 (0x01): FLAG_KEYFRAME (IDR)
+/// - bit 1 (0x02): FLAG_CONFIG (SPS/PPS/VPS present)
+/// - bit 2 (0x04): FLAG_SCREEN_CHANGED
+/// - bits 3..4 (0x18): CODEC_ID (0=legacy/auto, 1=H.264, 2=HEVC, 3=AV1)
+/// - bit 5 (0x20): FLAG_COLOR_BT709 (0=BT.601, 1=BT.709)
+/// - bit 6 (0x40): FLAG_COLOR_FULL_RANGE (0=Limited, 1=Full)
+/// - bit 7 (0x80): reserved (0)
+pub const FLAG_KEYFRAME: u8 = 1 << 0;
+pub const FLAG_CONFIG: u8 = 1 << 1;
+pub const FLAG_SCREEN_CHANGED: u8 = 1 << 2;
+pub const FLAG_COLOR_BT709: u8 = 1 << 5;
+pub const FLAG_COLOR_FULL_RANGE: u8 = 1 << 6;
+
+const IPC_HEADER_LEN: usize = 5;
+const VIDEO_HEADER_LEN: usize = 30;
+
 pub struct Packet {
     pub queued_at: Instant,
-    pub payload: Vec<u8>,
+    /// Pre-framed IPC packet: 5-byte IPC header + 30-byte video header + Annex-B.
+    /// Written in a single syscall by [`write_stream`].
+    pub framed: Vec<u8>,
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -32,19 +55,45 @@ impl Packet {
         let width = u16::try_from(unit.width)?;
         let height = u16::try_from(unit.height)?;
         anyhow::ensure!(
-            unit.annex_b.len() < ipc::MAX_FRAME - 30,
+            unit.annex_b.len() < ipc::MAX_FRAME - VIDEO_HEADER_LEN,
             "oversize video access unit"
         );
-        let mut payload = Vec::with_capacity(30 + unit.annex_b.len());
-        payload.extend_from_slice(&session_id.to_le_bytes());
-        payload.extend_from_slice(&unit.seq.to_le_bytes());
-        payload.push(u8::from(unit.keyframe) | u8::from(unit.has_config) << 1);
-        payload.push(unit.screen);
-        payload.extend_from_slice(&width.to_le_bytes());
-        payload.extend_from_slice(&height.to_le_bytes());
-        payload.extend_from_slice(&unit.pts_us.to_le_bytes());
-        payload.extend_from_slice(&unit.annex_b);
-        Ok(Self { queued_at, payload })
+        let payload_len = VIDEO_HEADER_LEN + unit.annex_b.len();
+        let mut framed = Vec::with_capacity(IPC_HEADER_LEN + payload_len);
+        // 5-byte IPC frame prefix
+        framed.extend_from_slice(&((payload_len + 1) as u32).to_le_bytes());
+        framed.push(VIDEO);
+
+        // 30-byte video payload header
+        let mut flags = 0u8;
+        if unit.keyframe {
+            flags |= FLAG_KEYFRAME;
+        }
+        if unit.has_config {
+            flags |= FLAG_CONFIG;
+        }
+        flags |= (unit.codec.wire_id() & 0x03) << 3;
+        if unit.color_space == ColorSpace::Bt709 {
+            flags |= FLAG_COLOR_BT709;
+        }
+        if unit.color_range == ColorRange::Full {
+            flags |= FLAG_COLOR_FULL_RANGE;
+        }
+
+        framed.extend_from_slice(&session_id.to_le_bytes());
+        framed.extend_from_slice(&unit.seq.to_le_bytes());
+        framed.push(flags);
+        framed.push(unit.screen);
+        framed.extend_from_slice(&width.to_le_bytes());
+        framed.extend_from_slice(&height.to_le_bytes());
+        framed.extend_from_slice(&unit.pts_us.to_le_bytes());
+        framed.extend_from_slice(&unit.annex_b);
+        Ok(Self { queued_at, framed })
+    }
+
+    #[cfg(test)]
+    pub fn payload(&self) -> &[u8] {
+        &self.framed[IPC_HEADER_LEN..]
     }
 }
 
@@ -76,6 +125,8 @@ struct QueueStats {
 /// drops a packet, the producer resumes at a self-contained IDR with SPS/PPS.
 pub struct Queue {
     state: Mutex<State>,
+    closed_flag: AtomicBool,
+    needs_idr_flag: AtomicBool,
     ready: Notify,
     space: Condvar,
     stats: QueueStats,
@@ -96,6 +147,8 @@ impl Queue {
                 needs_idr: true,
                 ..State::default()
             }),
+            closed_flag: AtomicBool::new(false),
+            needs_idr_flag: AtomicBool::new(true),
             ready: Notify::new(),
             space: Condvar::new(),
             stats: QueueStats::default(),
@@ -127,13 +180,15 @@ impl Queue {
 
     #[cfg(windows)]
     pub fn is_closed(&self) -> bool {
-        self.state.lock().unwrap().closed
+        self.closed_flag.load(Ordering::Acquire)
     }
 
-    /// Blocks the capture thread briefly while the IPC/QUIC writer is busy so
+    /// Blocks the encoder thread briefly while the IPC/QUIC writer is busy so
     /// frames are paced smoothly to the link rate without dropping P-frames.
-    #[cfg(windows)]
-    pub fn wait_for_space(&self, timeout: Duration) -> bool {
+    /// Returns `true` only when `pending.len() < BACKPRESSURE_LIMIT` (fixing
+    /// the previous timeout false-positive when `pending.len() == 2`).
+    #[cfg(any(windows, test))]
+    pub fn wait_for_space(&self, wait: Duration) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return false;
@@ -141,14 +196,14 @@ impl Queue {
         if state.pending.len() < BACKPRESSURE_LIMIT {
             return true;
         }
-        let (guard, _) = self
+        let (guard, wait_res) = self
             .space
-            .wait_timeout_while(state, timeout, |s| {
+            .wait_timeout_while(state, wait, |s| {
                 !s.closed && s.pending.len() >= BACKPRESSURE_LIMIT
             })
             .unwrap();
         state = guard;
-        !state.closed && state.pending.len() < MAX_QUEUED
+        !state.closed && !wait_res.timed_out() && state.pending.len() < BACKPRESSURE_LIMIT
     }
 
     #[cfg(any(windows, test))]
@@ -161,8 +216,12 @@ impl Queue {
             let dropped = state.pending.len() as u64;
             state.pending.clear();
             state.needs_idr = true;
+            self.needs_idr_flag.store(true, Ordering::Release);
             self.stats.drop_full.fetch_add(dropped, Ordering::Relaxed);
-            tracing::warn!(dropped, "host video queue full before encode; clearing and requesting IDR");
+            tracing::warn!(
+                dropped,
+                "host video queue full before encode; clearing and requesting IDR"
+            );
             self.space.notify_all();
         }
         Some(state.needs_idr)
@@ -179,14 +238,20 @@ impl Queue {
             return false;
         }
         state.needs_idr = false;
+        self.needs_idr_flag.store(false, Ordering::Release);
         if state.pending.len() >= MAX_QUEUED {
             let dropped = state.pending.len() as u64;
             state.pending.clear();
             self.stats.drop_full.fetch_add(dropped, Ordering::Relaxed);
-            tracing::warn!(dropped, recovery_frame, "host video queue full on publish; clearing");
+            tracing::warn!(
+                dropped,
+                recovery_frame,
+                "host video queue full on publish; clearing"
+            );
             self.space.notify_all();
             if !recovery_frame {
                 state.needs_idr = true;
+                self.needs_idr_flag.store(true, Ordering::Release);
                 self.stats.drop_need_idr.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -198,7 +263,7 @@ impl Queue {
 
     #[cfg(windows)]
     pub fn waiting_for_idr(&self) -> bool {
-        self.state.lock().unwrap().needs_idr
+        self.needs_idr_flag.load(Ordering::Acquire)
     }
 
     #[cfg(windows)]
@@ -206,12 +271,14 @@ impl Queue {
         let mut state = self.state.lock().unwrap();
         state.pending.clear();
         state.needs_idr = true;
+        self.needs_idr_flag.store(true, Ordering::Release);
         self.space.notify_all();
     }
 
     pub fn close(&self) {
         let mut state = self.state.lock().unwrap();
         state.closed = true;
+        self.closed_flag.store(true, Ordering::Release);
         state.pending.clear();
         self.ready.notify_one();
         self.space.notify_all();
@@ -233,8 +300,13 @@ impl Queue {
                     let dropped = 1 + state.pending.len() as u64;
                     state.pending.clear();
                     state.needs_idr = true;
+                    self.needs_idr_flag.store(true, Ordering::Release);
                     self.stats.drop_age.fetch_add(dropped, Ordering::Relaxed);
-                    tracing::warn!(dropped, age_ms = age.as_millis() as u64, "host video packet expired in queue; requesting IDR");
+                    tracing::warn!(
+                        dropped,
+                        age_ms = age.as_millis() as u64,
+                        "host video packet expired in queue; requesting IDR"
+                    );
                 }
             }
             self.ready.notified().await;
@@ -251,16 +323,17 @@ pub async fn write_stream(
         let queue = active.borrow_and_update().clone();
         if let Some(queue) = queue {
             while let Some(mut packet) = queue.next().await {
+                let payload = &mut packet.framed[IPC_HEADER_LEN..];
                 let mut screen = [0; 13];
-                screen[..8].copy_from_slice(&packet.payload[..8]);
-                screen[8..].copy_from_slice(&packet.payload[17..22]);
+                screen[..8].copy_from_slice(&payload[..8]);
+                screen[8..].copy_from_slice(&payload[17..22]);
                 if last_screen != Some(screen) {
-                    packet.payload[16] |= 1 << 2;
+                    payload[16] |= FLAG_SCREEN_CHANGED;
                 }
-                // If a partial frame times out, the entire IPC link is retired.
+                let payload_len = payload.len();
+                // Single coalesced write_all for 5B IPC header + 30B video header + Annex-B.
                 let write_start = Instant::now();
-                let payload_len = packet.payload.len();
-                timeout(IO_TIMEOUT, ipc::write_frame(writer, VIDEO, &packet.payload)).await??;
+                timeout(IO_TIMEOUT, writer.write_all(&packet.framed)).await??;
                 queue.record_tx(payload_len, write_start.elapsed());
                 last_screen = Some(screen);
             }
@@ -275,10 +348,10 @@ pub async fn write_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nyadesk_core::encode::h264::AccessUnit;
+    use nyadesk_core::encode::h264::{AccessUnit, Codec};
 
     #[test]
-    fn serializes_video_header_in_protocol_order() {
+    fn serializes_video_header_in_protocol_order_with_codec_and_color_flags() {
         let packet = Packet::new(
             42,
             AccessUnit {
@@ -289,39 +362,52 @@ mod tests {
                 pts_us: 77,
                 keyframe: true,
                 has_config: true,
+                codec: Codec::Hevc,
+                color_space: ColorSpace::Bt709,
+                color_range: ColorRange::Limited,
                 annex_b: vec![0, 0, 0, 1, 0x65],
             },
             Instant::now(),
         )
         .unwrap();
-        assert_eq!(packet.payload.len(), 35);
-        assert_eq!(&packet.payload[..8], &42u64.to_le_bytes());
-        assert_eq!(&packet.payload[8..16], &3u64.to_le_bytes());
-        assert_eq!(&packet.payload[16..18], &[3, 0]);
-        assert_eq!(&packet.payload[18..20], &2560u16.to_le_bytes());
-        assert_eq!(&packet.payload[20..22], &1440u16.to_le_bytes());
-        assert_eq!(&packet.payload[22..30], &77u64.to_le_bytes());
-        assert_eq!(&packet.payload[30..], &[0, 0, 0, 1, 0x65]);
+        // 5B IPC header: length = 35 + 1 = 36, type = VIDEO(2)
+        assert_eq!(&packet.framed[..4], &36u32.to_le_bytes());
+        assert_eq!(packet.framed[4], VIDEO);
+
+        let payload = packet.payload();
+        assert_eq!(payload.len(), 35);
+        assert_eq!(&payload[..8], &42u64.to_le_bytes());
+        assert_eq!(&payload[8..16], &3u64.to_le_bytes());
+        // keyframe(1) | config(2) | HEVC(2 << 3 = 16) | BT709(32) = 51
+        let expected_flags = FLAG_KEYFRAME | FLAG_CONFIG | (2 << 3) | FLAG_COLOR_BT709;
+        assert_eq!(&payload[16..18], &[expected_flags, 0]);
+        assert_eq!(&payload[18..20], &2560u16.to_le_bytes());
+        assert_eq!(&payload[20..22], &1440u16.to_le_bytes());
+        assert_eq!(&payload[22..30], &77u64.to_le_bytes());
+        assert_eq!(&payload[30..], &[0, 0, 0, 1, 0x65]);
     }
 
     #[tokio::test]
-    async fn replacing_unsent_frame_requires_a_new_keyframe() {
+    async fn replacing_unsent_frame_requires_a_new_keyframe_and_wait_for_space_honors_limit() {
         let packet = |byte| Packet {
             queued_at: Instant::now(),
-            payload: vec![byte],
+            framed: vec![0, 0, 0, 0, VIDEO, byte],
         };
         let queue = Queue::new();
         assert_eq!(queue.begin_encode(), Some(true));
         assert!(queue.publish(packet(1), true));
+        assert!(queue.wait_for_space(Duration::from_millis(5)));
         assert_eq!(queue.begin_encode(), Some(false));
         assert!(queue.publish(packet(2), false));
+        // Queue now has 2 packets (== BACKPRESSURE_LIMIT): wait_for_space must time out and return false.
+        assert!(!queue.wait_for_space(Duration::from_millis(10)));
         assert_eq!(queue.begin_encode(), Some(false));
         assert!(queue.publish(packet(3), false));
         // Queue is now full (3 packets); next begin_encode clears and requests IDR.
         assert_eq!(queue.begin_encode(), Some(true));
         assert!(!queue.publish(packet(4), false));
         assert!(queue.publish(packet(5), true));
-        assert_eq!(queue.next().await.unwrap().payload, [5]);
+        assert_eq!(queue.next().await.unwrap().payload(), &[5]);
         queue.close();
         assert!(queue.next().await.is_none());
     }

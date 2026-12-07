@@ -189,17 +189,29 @@ pub async fn read_frame(
 }
 
 /// A cancelled or failed write can leave a partial frame. Close the connection in that case.
+/// Coalesces the 5-byte IPC header and payload into a single `write_all` call to
+/// halve Named Pipe / Unix socket syscalls.
 pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     kind: u8,
     payload: &[u8],
 ) -> io::Result<()> {
     check_size(kind, payload.len())?;
-    let mut header = [0; 5];
-    header[..4].copy_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
-    header[4] = kind;
-    writer.write_all(&header).await?;
-    writer.write_all(payload).await
+    let total = 5 + payload.len();
+    let len_bytes = ((payload.len() + 1) as u32).to_le_bytes();
+    if total <= 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..4].copy_from_slice(&len_bytes);
+        stack[4] = kind;
+        stack[5..total].copy_from_slice(payload);
+        writer.write_all(&stack[..total]).await
+    } else {
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(&len_bytes);
+        buf.push(kind);
+        buf.extend_from_slice(payload);
+        writer.write_all(&buf).await
+    }
 }
 
 pub async fn send_json(writer: &mut (impl AsyncWrite + Unpin), value: Value) -> Result<()> {

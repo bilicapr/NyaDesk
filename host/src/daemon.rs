@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::{Future, pending};
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,12 +6,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::input::{self, InputFrame, InputState};
+use crate::input::{self, Event, InputFrame, InputState};
 use crate::ipc::{self, CONTROL, INPUT, Response};
 use crate::media::{self, Queue};
 use crate::session::{Permission, RemoteState, Session, parse_id};
@@ -73,10 +74,11 @@ async fn serve(
     options: CaptureOptions,
     shutdown: impl Future<Output = std::io::Result<()>>,
 ) -> Result<()> {
-    let (mut control_reader, mut control_writer) = tokio::io::split(control);
+    let (control_reader, mut control_writer) = tokio::io::split(control);
+    let mut control_reader = BufReader::with_capacity(64 * 1024, control_reader);
     let (mut media_reader, mut media_writer) = tokio::io::split(media_stream);
-    let (frames, mut inbox) = mpsc::channel(8);
-    let (stats_tx, mut stats_rx) = mpsc::channel(8);
+    let (frames, mut inbox) = mpsc::channel(256);
+    let (stats_tx, mut stats_rx) = mpsc::channel(16);
     let (active_queue, queue_rx) = watch::channel(None);
     #[cfg(not(windows))]
     let _ = options;
@@ -139,6 +141,10 @@ struct ActiveSession {
     options: CaptureOptions,
     #[cfg(windows)]
     live_options: watch::Sender<CaptureOptions>,
+    #[cfg(windows)]
+    net_feedback: watch::Sender<crate::capture::NetFeedback>,
+    #[cfg(windows)]
+    net_feedback_seq: u64,
     lock_on_disconnect: bool,
     #[cfg(windows)]
     last_clipboard_hash: Option<u64>,
@@ -219,6 +225,22 @@ struct SessionPermission {
     permission: Permission,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Deserialize)]
+struct SessionNetFeedback {
+    session_id: String,
+    #[serde(default)]
+    rtt_ms: f64,
+    #[serde(default)]
+    write_ms: f64,
+    #[serde(default)]
+    video_queue_len: u64,
+    #[serde(default)]
+    dropped: u64,
+    #[serde(default)]
+    congested: bool,
+}
+
 impl Host<'_> {
     async fn control_loop(
         &mut self,
@@ -231,9 +253,19 @@ impl Host<'_> {
         let mut stats_seq: u64 = 0;
         let mut clip_tick = tokio::time::interval(Duration::from_millis(350));
         clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_control: VecDeque<Vec<u8>> = VecDeque::new();
         #[cfg(windows)]
         let mut clip_seq: u64 = 0;
+        #[cfg(windows)]
+        let (clip_tx, mut clip_rx) = mpsc::channel::<(u32, std::result::Result<Option<String>, ()>)>(2);
+        #[cfg(windows)]
+        let mut clip_in_flight = false;
         loop {
+            while let Some(ctrl_payload) = pending_control.pop_front() {
+                if self.control_message(writer, &ctrl_payload).await? {
+                    return Ok(());
+                }
+            }
             let deadline = self
                 .session
                 .as_ref()
@@ -265,7 +297,9 @@ impl Host<'_> {
                     match kind {
                         CONTROL if self.control_message(writer, &payload).await? => return Ok(()),
                         CONTROL => {}
-                        INPUT => self.input_message(&payload),
+                        INPUT => {
+                            self.handle_input_burst(payload, inbox, &mut pending_control);
+                        }
                         _ => tracing::debug!(kind, "discarding unexpected IPC frame"),
                     }
                 }
@@ -283,40 +317,54 @@ impl Host<'_> {
                         .await;
                     }
                 }
+                #[cfg(windows)]
+                Some((seq, read_res)) = clip_rx.recv() => {
+                    clip_in_flight = false;
+                    if let Some(session) = self.session.as_mut() {
+                        match read_res {
+                            Ok(Some(text)) => {
+                                session.last_clipboard_seq = seq;
+                                let hash = hash_clipboard_text(&text);
+                                if session.last_clipboard_hash != Some(hash) {
+                                    session.last_clipboard_hash = Some(hash);
+                                    clip_seq += 1;
+                                    let sid = session.state.id.to_string();
+                                    let _ = ipc::send_json(
+                                        writer,
+                                        json!({
+                                            "id": format!("ctrl-clip-{clip_seq}"),
+                                            "method": "session.control",
+                                            "params": {
+                                                "session_id": sid,
+                                                "action": "clipboard",
+                                                "text": text,
+                                            },
+                                        }),
+                                    )
+                                    .await;
+                                }
+                            }
+                            Ok(None) => {
+                                session.last_clipboard_seq = seq;
+                            }
+                            Err(()) => {
+                                // Clipboard temporarily busy; retry on the next 350ms tick.
+                            }
+                        }
+                    }
+                }
                 _ = clip_tick.tick(), if poll_clipboard => {
                     #[cfg(windows)]
-                    if let Some(session) = self.session.as_mut() {
-                        let seq = clipboard_sequence_number();
-                        if seq != session.last_clipboard_seq {
-                            match read_clipboard_text() {
-                                Ok(Some(text)) => {
-                                    session.last_clipboard_seq = seq;
-                                    let hash = hash_clipboard_text(&text);
-                                    if session.last_clipboard_hash != Some(hash) {
-                                        session.last_clipboard_hash = Some(hash);
-                                        clip_seq += 1;
-                                        let sid = session.state.id.to_string();
-                                        let _ = ipc::send_json(
-                                            writer,
-                                            json!({
-                                                "id": format!("ctrl-clip-{clip_seq}"),
-                                                "method": "session.control",
-                                                "params": {
-                                                    "session_id": sid,
-                                                    "action": "clipboard",
-                                                    "text": text,
-                                                },
-                                            }),
-                                        )
-                                        .await;
-                                    }
-                                }
-                                Ok(None) => {
-                                    session.last_clipboard_seq = seq;
-                                }
-                                Err(()) => {
-                                    // Clipboard temporarily busy; retry on the next 350ms tick.
-                                }
+                    if !clip_in_flight {
+                        if let Some(session) = self.session.as_ref() {
+                            let seq = clipboard_sequence_number();
+                            if seq != session.last_clipboard_seq {
+                                clip_in_flight = true;
+                                let tx = clip_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = read_clipboard_text();
+                                    let _ = tx.blocking_send((seq, res));
+                                });
                             }
                         }
                     }
@@ -383,6 +431,32 @@ impl Host<'_> {
                 }
                 "session.control" => {
                     self.handle_remote_control(writer, &data).await?;
+                }
+                "session.net_feedback" => {
+                    #[cfg(windows)]
+                    if let Ok(fb) = serde_json::from_value::<SessionNetFeedback>(data)
+                        && let Some(session) = self.matching_session(&fb.session_id)
+                    {
+                        let rtt_ms = if fb.rtt_ms.is_finite() {
+                            fb.rtt_ms.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let write_ms = if fb.write_ms.is_finite() {
+                            fb.write_ms.max(0.0)
+                        } else {
+                            0.0
+                        };
+                        session.net_feedback_seq = session.net_feedback_seq.wrapping_add(1);
+                        session.net_feedback.send_replace(crate::capture::NetFeedback {
+                            rtt_ms,
+                            write_ms,
+                            video_queue_len: fb.video_queue_len,
+                            dropped: fb.dropped,
+                            congested: fb.congested,
+                            seq: session.net_feedback_seq,
+                        });
+                    }
                 }
                 "session.close" if self.matches_close(&data) => {
                     tracing::info!("stopping on session.close event");
@@ -477,6 +551,8 @@ impl Host<'_> {
         tracing::info!(session_id = id, fps = options.fps, bitrate_bps = options.bitrate_bps, "session capture quality");
         #[cfg(windows)]
         let (live_options, _) = watch::channel(options);
+        #[cfg(windows)]
+        let (net_feedback, _) = watch::channel(crate::capture::NetFeedback::default());
         ActiveSession {
             state: Session::new(id, control),
             deadline: Instant::now() + Duration::from_secs(60),
@@ -486,6 +562,10 @@ impl Host<'_> {
             options,
             #[cfg(windows)]
             live_options,
+            #[cfg(windows)]
+            net_feedback,
+            #[cfg(windows)]
+            net_feedback_seq: 0,
             lock_on_disconnect: false,
             #[cfg(windows)]
             last_clipboard_hash: None,
@@ -587,29 +667,77 @@ impl Host<'_> {
         self.apply_permission().await;
     }
 
-    fn input_message(&mut self, payload: &[u8]) {
-        let Some(session) = self
+    fn apply_input_event(&mut self, event: Event) {
+        let dry_run = self.cli.dry_run_input;
+        let inject = |event| {
+            if dry_run {
+                tracing::info!(?event, "input event (dry run)");
+                Ok(())
+            } else {
+                input::inject(event)
+            }
+        };
+        if let Err(error) = self.inputs.apply(event, inject) {
+            tracing::debug!(%error, "discarding input event");
+        }
+    }
+
+    /// Processes an incoming `INPUT` frame and immediately coalesces any
+    /// back-to-back queued `MouseMove` events in `inbox` so high-rate mouse
+    /// bursts never back up the control pipe or delay clicks/keys.
+    fn handle_input_burst(
+        &mut self,
+        first_payload: Vec<u8>,
+        inbox: &mut mpsc::Receiver<(u8, Vec<u8>)>,
+        pending_control: &mut VecDeque<Vec<u8>>,
+    ) {
+        let Some(active_id) = self
             .session
             .as_ref()
             .filter(|s| s.state.effective().control)
+            .map(|s| s.state.id)
         else {
             return;
         };
-        if let Ok(frame) = serde_json::from_slice::<InputFrame>(payload)
-            && parse_id(&frame.session_id) == Some(session.state.id)
-        {
-            let dry_run = self.cli.dry_run_input;
-            let inject = |event| {
-                if dry_run {
-                    tracing::info!(?event, "input event (dry run)");
-                    Ok(())
-                } else {
-                    input::inject(event)
+
+        let mut pending_move: Option<Event> = None;
+        let mut current = Some((INPUT, first_payload));
+        let mut drained = 0usize;
+
+        while let Some((kind, payload)) = current {
+            match kind {
+                INPUT => {
+                    if let Ok(frame) = serde_json::from_slice::<InputFrame>(&payload)
+                        && parse_id(&frame.session_id) == Some(active_id)
+                    {
+                        match frame.event {
+                            ev @ Event::MouseMove { .. } => {
+                                pending_move = Some(ev);
+                            }
+                            ev => {
+                                if let Some(mv) = pending_move.take() {
+                                    self.apply_input_event(mv);
+                                }
+                                self.apply_input_event(ev);
+                            }
+                        }
+                    }
                 }
-            };
-            if let Err(error) = self.inputs.apply(frame.event, inject) {
-                tracing::debug!(%error, "discarding input event");
+                CONTROL => {
+                    pending_control.push_back(payload);
+                    break;
+                }
+                _ => tracing::debug!(kind, "discarding unexpected IPC frame"),
             }
+            drained += 1;
+            if drained >= 64 {
+                break;
+            }
+            current = inbox.try_recv().ok();
+        }
+
+        if let Some(mv) = pending_move.take() {
+            self.apply_input_event(mv);
         }
     }
 
@@ -666,23 +794,34 @@ impl Host<'_> {
             "screen" => {
                 #[cfg(windows)]
                 {
-                    let monitors = nyadesk_core::capture::list_monitors();
+                    let monitors =
+                        tokio::task::spawn_blocking(nyadesk_core::capture::list_monitors)
+                            .await
+                            .unwrap_or_default();
+                    update_input_monitors(&monitors);
                     let count = monitors.len().max(1) as u8;
-                    let mut next = *session.live_options.borrow();
-                    if let Some(idx) = data.get("index").and_then(Value::as_u64) {
-                        next.screen = (idx as u8) % count;
-                    } else if data.get("next").and_then(Value::as_bool).unwrap_or(false) {
-                        next.screen = (next.screen + 1) % count;
+                    if let Some(session) = self.matching_session(&sid_owned) {
+                        let mut next = *session.live_options.borrow();
+                        if let Some(idx) = data.get("index").and_then(Value::as_u64) {
+                            next.screen = (idx as u8) % count;
+                        } else if data.get("next").and_then(Value::as_bool).unwrap_or(false) {
+                            next.screen = (next.screen + 1) % count;
+                        }
+                        session.options = next;
+                        session.live_options.send_replace(next);
                     }
-                    session.options = next;
-                    session.live_options.send_replace(next);
                 }
             }
             "list_monitors" => {
                 #[cfg(windows)]
                 {
                     let current = session.options.screen;
-                    let monitors: Vec<Value> = nyadesk_core::capture::list_monitors()
+                    let raw_monitors =
+                        tokio::task::spawn_blocking(nyadesk_core::capture::list_monitors)
+                            .await
+                            .unwrap_or_default();
+                    update_input_monitors(&raw_monitors);
+                    let monitors: Vec<Value> = raw_monitors
                         .into_iter()
                         .map(|m| {
                             json!({
@@ -741,10 +880,13 @@ impl Host<'_> {
                     if let Some(text) = data.get("text").and_then(Value::as_str) {
                         if !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
                             let hash = hash_clipboard_text(text);
-                            if set_clipboard_text(text) {
-                                session.last_clipboard_hash = Some(hash);
-                                session.last_clipboard_seq = clipboard_sequence_number();
-                            }
+                            // Record hash optimistically to prevent echo loops,
+                            // and perform blocking OpenClipboard/sleep off the async loop.
+                            session.last_clipboard_hash = Some(hash);
+                            let owned = text.to_owned();
+                            tokio::task::spawn_blocking(move || {
+                                let _ = set_clipboard_text(&owned);
+                            });
                         }
                     }
                 }
@@ -769,16 +911,31 @@ impl Host<'_> {
             #[cfg(windows)]
             {
                 let queue = Arc::new(Queue::new());
-                let (id, options, live_rx, clock) = (
+                let (id, options, live_rx, net_fb_rx, clock) = (
                     session.state.id,
                     session.options,
                     session.live_options.subscribe(),
+                    session.net_feedback.subscribe(),
                     session.clock.clone(),
                 );
+                // Populate multi-monitor desktop rectangles off the async loop
+                // so secondary-screen mouse coordinates map accurately immediately.
+                tokio::task::spawn_blocking(|| {
+                    let monitors = nyadesk_core::capture::list_monitors();
+                    update_input_monitors(&monitors);
+                });
                 let producer = queue.clone();
                 let stats_tx = self.stats_tx.clone();
                 let task = tokio::task::spawn_blocking(move || {
-                    crate::capture::stream(id, options, live_rx, producer, clock, Some(stats_tx))
+                    crate::capture::stream(
+                        id,
+                        options,
+                        live_rx,
+                        net_fb_rx,
+                        producer,
+                        clock,
+                        Some(stats_tx),
+                    )
                 });
                 self.active_queue.send_replace(Some(queue.clone()));
                 self.capture = Some(CaptureWorker { queue, task });
@@ -824,6 +981,20 @@ async fn wait_deadline(deadline: Option<Instant>) {
         Some(deadline) => tokio::time::sleep_until(deadline).await,
         None => pending().await,
     }
+}
+
+#[cfg(windows)]
+fn update_input_monitors(monitors: &[nyadesk_core::capture::MonitorInfo]) {
+    let rects = monitors
+        .iter()
+        .map(|m| input::MonitorRect {
+            left: m.left,
+            top: m.top,
+            width: m.width,
+            height: m.height,
+        })
+        .collect();
+    input::set_monitors(rects);
 }
 
 #[cfg(windows)]
@@ -1218,6 +1389,34 @@ mod approval_tests {
         // Hash distinguishes different texts and is deterministic.
         assert_eq!(hash_clipboard_text(sample), hash_clipboard_text(sample));
         assert_ne!(hash_clipboard_text("abc"), hash_clipboard_text("abd"));
+    }
+
+    #[tokio::test]
+    async fn parses_float_net_feedback_and_updates_channel() {
+        let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+        let mut host = test_host(&cli);
+        let (mut writer, _reader) = tokio::io::duplex(4096);
+
+        let offer = offer_event("500", true, false);
+        host.control_message(&mut writer, &offer).await.unwrap();
+        let fb_rx = host
+            .session
+            .as_ref()
+            .expect("session active")
+            .net_feedback
+            .subscribe();
+
+        // Exact wire shape emitted by nyadesk-net (float rtt_ms/write_ms + cumulative dropped).
+        let payload = br#"{"event":"session.net_feedback","data":{"session_id":"500","rtt_ms":12.5,"write_ms":0.4,"video_queue_len":2,"dropped":3,"congested":false}}"#;
+        assert!(!host.control_message(&mut writer, payload).await.unwrap());
+
+        let got = *fb_rx.borrow();
+        assert_eq!(got.seq, 1);
+        assert!((got.rtt_ms - 12.5).abs() < 1e-6);
+        assert!((got.write_ms - 0.4).abs() < 1e-6);
+        assert_eq!(got.video_queue_len, 2);
+        assert_eq!(got.dropped, 3);
+        assert!(!got.congested);
     }
 }
 

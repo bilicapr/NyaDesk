@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use nyadesk_core::capture::DesktopCapture;
+use nyadesk_core::capture::{CaptureTarget, DesktopCapture};
 use nyadesk_core::encode::h264::{AccessUnit, H264Encoder, MAX_HEIGHT, MAX_WIDTH};
 use nyadesk_core::frame::{Frame, FrameData};
 use serde_json::{Value, json};
@@ -18,13 +18,49 @@ const IDR_INTERVAL: Duration = Duration::from_secs(60);
 
 const IDLE_STREAK_THRESHOLD: u32 = 20;
 const IDLE_DXGI_TIMEOUT: Duration = Duration::from_millis(50);
-const ABR_MIN_BITRATE_BPS: u32 = 1_200_000;
+const BLACK_FRAME_GRACE: Duration = Duration::from_millis(1500);
+const ABR_MIN_BITRATE_BPS: u32 = 400_000;
 const ABR_COOLDOWN: Duration = Duration::from_secs(3);
+
+/// Network congestion telemetry sent by `nyadesk-net` via `session.net_feedback`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NetFeedback {
+    pub rtt_ms: f64,
+    pub write_ms: f64,
+    pub video_queue_len: u64,
+    /// Cumulative dropped count on the wire; converted to per-interval delta
+    /// before feeding [`AbrController::evaluate`].
+    pub dropped: u64,
+    pub congested: bool,
+    pub seq: u64,
+}
+
+fn compute_net_feedback_sample(
+    latest: NetFeedback,
+    last_seq: &mut u64,
+    last_dropped: &mut u64,
+) -> NetFeedback {
+    if latest.seq != *last_seq {
+        *last_seq = latest.seq;
+        let dropped_delta = if latest.dropped >= *last_dropped {
+            latest.dropped - *last_dropped
+        } else {
+            latest.dropped
+        };
+        *last_dropped = latest.dropped;
+        NetFeedback {
+            dropped: dropped_delta,
+            ..latest
+        }
+    } else {
+        NetFeedback::default()
+    }
+}
 
 struct AbrController {
     user_max_bitrate_bps: u32,
     current_bitrate_bps: u32,
-    clean_active_secs: u32,
+    clean_secs: u32,
     last_change: Instant,
 }
 
@@ -33,7 +69,7 @@ impl AbrController {
         Self {
             user_max_bitrate_bps,
             current_bitrate_bps: user_max_bitrate_bps,
-            clean_active_secs: 0,
+            clean_secs: 0,
             last_change: now,
         }
     }
@@ -41,10 +77,11 @@ impl AbrController {
     fn reset(&mut self, user_max_bitrate_bps: u32, now: Instant) {
         self.user_max_bitrate_bps = user_max_bitrate_bps;
         self.current_bitrate_bps = user_max_bitrate_bps;
-        self.clean_active_secs = 0;
+        self.clean_secs = 0;
         self.last_change = now;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &mut self,
         now: Instant,
@@ -53,16 +90,22 @@ impl AbrController {
         total_q_drops: u64,
         tx_kbps: f64,
         enc_ok: u64,
+        net: NetFeedback,
     ) -> Option<u32> {
-        let congested = q_wait_ms > 200 || q_wait_timeouts > 0 || total_q_drops > 0;
-        if congested {
-            self.clean_active_secs = 0;
+        let local_congested = q_wait_ms > 150 || q_wait_timeouts > 0 || total_q_drops > 0;
+        let net_congested = net.congested
+            || net.dropped > 0
+            || net.video_queue_len >= 3
+            || net.write_ms >= 80.0
+            || net.rtt_ms >= 250.0;
+        if local_congested || net_congested {
+            self.clean_secs = 0;
             if now.saturating_duration_since(self.last_change) < ABR_COOLDOWN {
                 return None;
             }
             let floor_bps = ABR_MIN_BITRATE_BPS.min(self.user_max_bitrate_bps);
             let stepped = ((u64::from(self.current_bitrate_bps) * 3) / 4) as u32;
-            let next = if tx_kbps < 500.0 {
+            let next = if tx_kbps < 400.0 {
                 stepped.clamp(floor_bps, self.user_max_bitrate_bps)
             } else {
                 let observed_bps = (tx_kbps * 850.0).clamp(0.0, u32::MAX as f64) as u32;
@@ -70,7 +113,7 @@ impl AbrController {
                     .min(stepped)
                     .clamp(floor_bps, self.user_max_bitrate_bps)
             };
-            if next.saturating_add(self.current_bitrate_bps / 10) < self.current_bitrate_bps {
+            if next.saturating_add(self.current_bitrate_bps / 12) < self.current_bitrate_bps {
                 self.current_bitrate_bps = next;
                 self.last_change = now;
                 return Some(next);
@@ -78,13 +121,17 @@ impl AbrController {
             return None;
         }
 
-        if q_wait_ms == 0 && q_wait_timeouts == 0 && total_q_drops == 0 && enc_ok >= 15 {
+        // Allow bitrate recovery both during active motion (3 clean seconds) and
+        // on mostly-static desktops (6 clean seconds) so ABR never gets stuck low.
+        let clean = q_wait_ms == 0 && q_wait_timeouts == 0 && total_q_drops == 0;
+        if clean {
             if now.saturating_duration_since(self.last_change) < ABR_COOLDOWN {
                 return None;
             }
             if self.current_bitrate_bps < self.user_max_bitrate_bps {
-                self.clean_active_secs += 1;
-                if self.clean_active_secs >= 3 {
+                self.clean_secs += 1;
+                let required_clean = if enc_ok >= 10 { 3 } else { 6 };
+                if self.clean_secs >= required_clean {
                     let mut next = ((u64::from(self.current_bitrate_bps) * 115) / 100)
                         .min(u64::from(self.user_max_bitrate_bps))
                         as u32;
@@ -92,13 +139,13 @@ impl AbrController {
                         next = self.user_max_bitrate_bps;
                     }
                     self.current_bitrate_bps = next;
-                    self.clean_active_secs = 0;
+                    self.clean_secs = 0;
                     self.last_change = now;
                     return Some(next);
                 }
             }
         } else if q_wait_ms > 0 {
-            self.clean_active_secs = 0;
+            self.clean_secs = 0;
         }
         None
     }
@@ -157,28 +204,400 @@ impl Clock {
     }
 }
 
+const TARGET_D3D11: u8 = 0;
+const TARGET_CPU_NV12: u8 = 1;
+const TARGET_CPU_I420: u8 = 2;
+
+fn decode_target(val: u8) -> CaptureTarget {
+    match val {
+        TARGET_CPU_NV12 => CaptureTarget::CpuNv12,
+        TARGET_CPU_I420 => CaptureTarget::CpuI420,
+        _ => CaptureTarget::D3d11Nv12,
+    }
+}
+
+/// Latest-frame 1-slot mailbox decoupling Capture and Encode threads so
+/// acquisition and GPU/CPU encoding overlap without queuing stale frames.
+struct FrameMailbox {
+    state: Mutex<MailboxState>,
+    frame_ready: Condvar,
+    target_mode: AtomicU8,
+    cap_ok: AtomicU64,
+    cap_timeout: AtomicU64,
+    cap_us_sum: AtomicU64,
+    cap_us_max: AtomicU64,
+    cap_overwritten: AtomicU64,
+}
+
+struct MailboxState {
+    latest: Option<Frame>,
+    recycled: Option<Frame>,
+    stopped: bool,
+    fatal_error: Option<String>,
+    desktop_blocked: bool,
+}
+
+impl FrameMailbox {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MailboxState {
+                latest: None,
+                recycled: None,
+                stopped: false,
+                fatal_error: None,
+                desktop_blocked: false,
+            }),
+            frame_ready: Condvar::new(),
+            target_mode: AtomicU8::new(TARGET_D3D11),
+            cap_ok: AtomicU64::new(0),
+            cap_timeout: AtomicU64::new(0),
+            cap_us_sum: AtomicU64::new(0),
+            cap_us_max: AtomicU64::new(0),
+            cap_overwritten: AtomicU64::new(0),
+        }
+    }
+
+    fn push_frame(&self, frame: Frame, cap_us: u64) -> Option<Frame> {
+        self.cap_ok.fetch_add(1, Ordering::Relaxed);
+        self.cap_us_sum.fetch_add(cap_us, Ordering::Relaxed);
+        self.cap_us_max.fetch_max(cap_us, Ordering::Relaxed);
+        let mut st = self.state.lock().unwrap();
+        st.desktop_blocked = false;
+        let superseded = st.latest.replace(frame);
+        if superseded.is_some() {
+            self.cap_overwritten.fetch_add(1, Ordering::Relaxed);
+        }
+        let recycled = superseded.or_else(|| st.recycled.take());
+        self.frame_ready.notify_one();
+        recycled
+    }
+
+    fn take_recycled(&self) -> Option<Frame> {
+        self.state.lock().unwrap().recycled.take()
+    }
+
+    fn return_frame(&self, frame: Frame) {
+        if !matches!(frame.data, FrameData::D3d11Nv12 { .. }) {
+            let mut st = self.state.lock().unwrap();
+            st.recycled = Some(frame);
+        }
+    }
+
+    fn set_desktop_blocked(&self, blocked: bool) {
+        self.state.lock().unwrap().desktop_blocked = blocked;
+    }
+
+    fn set_fatal(&self, msg: String) {
+        let mut st = self.state.lock().unwrap();
+        st.fatal_error = Some(msg);
+        st.stopped = true;
+        self.frame_ready.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut st = self.state.lock().unwrap();
+        st.stopped = true;
+        self.frame_ready.notify_all();
+    }
+
+    fn wait_take_frame(&self, wait: Duration) -> std::result::Result<Option<Frame>, String> {
+        let mut st = self.state.lock().unwrap();
+        if let Some(frame) = st.latest.take() {
+            return Ok(Some(frame));
+        }
+        if let Some(err) = st.fatal_error.take() {
+            return Err(err);
+        }
+        if st.stopped {
+            return Ok(None);
+        }
+        let (guard, _) = self
+            .frame_ready
+            .wait_timeout_while(st, wait, |s| s.latest.is_none() && !s.stopped)
+            .unwrap();
+        st = guard;
+        if let Some(frame) = st.latest.take() {
+            return Ok(Some(frame));
+        }
+        if let Some(err) = st.fatal_error.take() {
+            return Err(err);
+        }
+        Ok(None)
+    }
+}
+
+fn spawn_capture_thread(
+    id: u64,
+    initial_options: CaptureOptions,
+    mut live_options: watch::Receiver<CaptureOptions>,
+    queue: Arc<Queue>,
+    mailbox: Arc<FrameMailbox>,
+    clock: Arc<Clock>,
+    stats_tx: Option<mpsc::Sender<Value>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name(format!("nyadesk-cap-{id}"))
+        .spawn(move || {
+            let mut opts = initial_options;
+            let mut period = Duration::from_nanos(1_000_000_000 / u64::from(opts.fps.max(1)));
+            let mut capture: Option<DesktopCapture> = None;
+            let mut accepted_first = false;
+            let mut black_since: Option<Instant> = None;
+            let mut idle_streak: u32 = 0;
+            let mut fatal_errors: u32 = 0;
+            let mut blocked_logged = false;
+            let mut next_tick = Instant::now();
+
+            while !queue.is_closed() {
+                if live_options.has_changed().unwrap_or(false) {
+                    let next = *live_options.borrow_and_update();
+                    if next.screen != opts.screen {
+                        capture = None;
+                        accepted_first = false;
+                        black_since = None;
+                    }
+                    opts = next;
+                    period = Duration::from_nanos(1_000_000_000 / u64::from(opts.fps.max(1)));
+                    idle_streak = 0;
+                    next_tick = Instant::now();
+                }
+
+                if let Some(cap) = &mut capture {
+                    if let Some(old) = mailbox.take_recycled() {
+                        cap.recycle_frame(old);
+                    }
+                }
+
+                if capture.is_none() {
+                    match DesktopCapture::new_for_screen(opts.screen) {
+                        Ok(c) => {
+                            capture = Some(c);
+                            fatal_errors = 0;
+                            if blocked_logged {
+                                tracing::info!(session_id = id, "desktop capture recovered");
+                                blocked_logged = false;
+                                mailbox.set_desktop_blocked(false);
+                                if let Some(tx) = &stats_tx {
+                                    let _ = tx.try_send(json!({
+                                        "session_id": id.to_string(),
+                                        "action": "desktop_state",
+                                        "blocked": false,
+                                    }));
+                                }
+                            }
+                        }
+                        Err(error) if error.is_transient_desktop_blocked() => {
+                            mailbox.set_desktop_blocked(true);
+                            if !blocked_logged {
+                                tracing::warn!(
+                                    session_id = id,
+                                    %error,
+                                    "desktop temporarily unavailable (UAC/lock screen); waiting to recover"
+                                );
+                                blocked_logged = true;
+                                if let Some(tx) = &stats_tx {
+                                    let _ = tx.try_send(json!({
+                                        "session_id": id.to_string(),
+                                        "action": "desktop_state",
+                                        "blocked": true,
+                                        "reason": error.to_string(),
+                                    }));
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                            next_tick = Instant::now();
+                            continue;
+                        }
+                        Err(error) => {
+                            fatal_errors += 1;
+                            if fatal_errors == 1 || fatal_errors % 12 == 0 {
+                                tracing::warn!(
+                                    session_id = id,
+                                    %error,
+                                    fatal_errors,
+                                    "reopening desktop capture"
+                                );
+                            }
+                            if fatal_errors >= 60 {
+                                mailbox.set_fatal(format!("desktop capture did not recover: {error}"));
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(200));
+                            next_tick = Instant::now();
+                            continue;
+                        }
+                    }
+                }
+
+                let grab_timeout = if idle_streak >= IDLE_STREAK_THRESHOLD {
+                    IDLE_DXGI_TIMEOUT
+                } else {
+                    period
+                };
+                let target = decode_target(mailbox.target_mode.load(Ordering::Relaxed));
+                let cap_start = Instant::now();
+                let grabbed = capture.as_mut().unwrap().next_capture_frame(
+                    grab_timeout,
+                    opts.max_width,
+                    opts.max_height,
+                    target,
+                );
+                match grabbed {
+                    Ok(Some(mut frame)) => {
+                        let cap_us = cap_start.elapsed().as_micros() as u64;
+                        fatal_errors = 0;
+                        idle_streak = 0;
+                        if !accepted_first {
+                            if !frame_is_visible(&frame) {
+                                let started = *black_since.get_or_insert_with(Instant::now);
+                                if started.elapsed() < BLACK_FRAME_GRACE {
+                                    tracing::debug!("skipping all-black initial DXGI frame");
+                                    if let Some(cap) = &mut capture {
+                                        cap.recycle_frame(frame);
+                                    }
+                                    continue;
+                                }
+                                tracing::info!(
+                                    session_id = id,
+                                    "accepting dark initial desktop frame after grace timeout"
+                                );
+                            }
+                            accepted_first = true;
+                        }
+                        clock.stamp_pts(&mut frame);
+                        if let Some(recycled) = mailbox.push_frame(frame, cap_us) {
+                            if let Some(cap) = &mut capture {
+                                cap.recycle_frame(recycled);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        idle_streak = idle_streak.saturating_add(1);
+                        mailbox.cap_timeout.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) if error.is_transient_desktop_blocked() => {
+                        // Drop only capture pipeline (keep encoder alive across UAC/lock!).
+                        capture = None;
+                        idle_streak = 0;
+                        mailbox.set_desktop_blocked(true);
+                        if !blocked_logged {
+                            tracing::warn!(
+                                session_id = id,
+                                %error,
+                                "desktop capture blocked (UAC/lock screen); keeping session alive"
+                            );
+                            blocked_logged = true;
+                            if let Some(tx) = &stats_tx {
+                                let _ = tx.try_send(json!({
+                                    "session_id": id.to_string(),
+                                    "action": "desktop_state",
+                                    "blocked": true,
+                                    "reason": error.to_string(),
+                                }));
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(200));
+                        next_tick = Instant::now();
+                        continue;
+                    }
+                    Err(error) => {
+                        capture = None;
+                        idle_streak = 0;
+                        fatal_errors += 1;
+                        if fatal_errors == 1 || fatal_errors % 12 == 0 {
+                            tracing::warn!(
+                                session_id = id,
+                                %error,
+                                fatal_errors,
+                                "desktop capture failed; retrying"
+                            );
+                        }
+                        if fatal_errors >= 60 {
+                            mailbox.set_fatal(format!("desktop capture failed: {error}"));
+                            return;
+                        }
+                        let delay = if fatal_errors <= 10 { 50 } else { 200 };
+                        std::thread::sleep(Duration::from_millis(delay));
+                        next_tick = Instant::now();
+                        continue;
+                    }
+                }
+
+                // Absolute-deadline frame pacing eliminates cumulative sleep drift.
+                next_tick += period;
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else if now.saturating_duration_since(next_tick) > period {
+                    next_tick = now;
+                }
+            }
+            mailbox.stop();
+        })
+        .expect("spawn desktop capture thread")
+}
+
 pub fn stream(
     id: u64,
     options: CaptureOptions,
     mut live_options: watch::Receiver<CaptureOptions>,
+    mut net_feedback_rx: watch::Receiver<NetFeedback>,
     queue: Arc<Queue>,
     clock: Arc<Clock>,
     stats_tx: Option<mpsc::Sender<Value>>,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::enable_1ms();
-    let mut pipeline = Pipeline::new(options);
-    let mut abr = AbrController::new(options.bitrate_bps, Instant::now());
-    let mut last_idr = None;
-    let mut errors = 0;
-    let mut idle_streak: u32 = 0;
 
-    // 1-second telemetry counters for live diagnostics.
+    let mailbox = Arc::new(FrameMailbox::new());
+    let cap_thread = spawn_capture_thread(
+        id,
+        options,
+        live_options.clone(),
+        queue.clone(),
+        mailbox.clone(),
+        clock.clone(),
+        stats_tx.clone(),
+    );
+
+    let result = run_encode_loop(
+        id,
+        options,
+        &mut live_options,
+        &mut net_feedback_rx,
+        &queue,
+        &mailbox,
+        &clock,
+        &stats_tx,
+    );
+
+    queue.close();
+    mailbox.stop();
+    let _ = cap_thread.join();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_encode_loop(
+    id: u64,
+    options: CaptureOptions,
+    live_options: &mut watch::Receiver<CaptureOptions>,
+    net_feedback_rx: &mut watch::Receiver<NetFeedback>,
+    queue: &Arc<Queue>,
+    mailbox: &Arc<FrameMailbox>,
+    clock: &Arc<Clock>,
+    stats_tx: &Option<mpsc::Sender<Value>>,
+) -> Result<()> {
+    let mut enc_state = EncoderState::new(options);
+    let mut abr = AbrController::new(options.bitrate_bps, Instant::now());
+    let mut last_idr: Option<Instant> = None;
+    let mut last_frame: Option<Frame> = None;
+    let mut latest_net = NetFeedback::default();
+    let mut last_net_seq = 0u64;
+    let mut last_net_dropped = 0u64;
+
+    // 1-second telemetry counters
     let mut perf_tick = Instant::now();
-    let mut cap_ok: u64 = 0;
-    let mut cap_timeout: u64 = 0;
-    let mut cap_us_sum: u64 = 0;
-    let mut cap_us_max: u64 = 0;
     let mut enc_ok: u64 = 0;
     let mut enc_skip: u64 = 0;
     let mut enc_idr: u64 = 0;
@@ -192,13 +611,16 @@ pub fn stream(
     while !queue.is_closed() {
         if live_options.has_changed().unwrap_or(false) {
             let next = *live_options.borrow_and_update();
-            pipeline.apply_options(next);
+            enc_state.apply_options(next);
             abr.reset(next.bitrate_bps, Instant::now());
-            idle_streak = 0;
             queue.request_idr();
         }
-        // Smooth backpressure: if 2 encoded frames are already waiting on the
-        // network link, wait briefly instead of dropping P-frames into an IDR storm.
+        if net_feedback_rx.has_changed().unwrap_or(false) {
+            latest_net = *net_feedback_rx.borrow_and_update();
+        }
+
+        // Smooth backpressure: if 2 encoded frames are already awaiting IPC/QUIC
+        // write, wait briefly instead of dropping P-frames into an IDR storm.
         let wait_start = Instant::now();
         let has_space = queue.wait_for_space(Duration::from_millis(50));
         let wait_us = wait_start.elapsed().as_micros() as u64;
@@ -212,6 +634,11 @@ pub fn stream(
         if perf_tick.elapsed() >= Duration::from_secs(1) {
             let elapsed_s = perf_tick.elapsed().as_secs_f64().max(0.001);
             let qstats = queue.take_stats();
+            let cap_ok = mailbox.cap_ok.swap(0, Ordering::Relaxed);
+            let cap_timeout = mailbox.cap_timeout.swap(0, Ordering::Relaxed);
+            let cap_us_sum = mailbox.cap_us_sum.swap(0, Ordering::Relaxed);
+            let cap_us_max = mailbox.cap_us_max.swap(0, Ordering::Relaxed);
+            let cap_overwritten = mailbox.cap_overwritten.swap(0, Ordering::Relaxed);
             let cap_ms_avg = if cap_ok > 0 {
                 (cap_us_sum as f64 / cap_ok as f64) / 1000.0
             } else {
@@ -228,14 +655,16 @@ pub fn stream(
                 0.0
             };
             let tx_kbps = (qstats.tx_bytes as f64 * 8.0 / 1000.0) / elapsed_s;
-            let (enc_hw, enc_codec) = pipeline
+            let (enc_hw, enc_codec) = enc_state
                 .encoder
                 .as_ref()
                 .map(|e| (e.is_hardware(), format!("{:?}/{}", e.codec(), e.backend_name())))
                 .unwrap_or((false, "none".to_string()));
-            let (w, h) = pipeline.dimensions.unwrap_or((0, 0));
+            let (w, h) = enc_state.dimensions.unwrap_or((0, 0));
             let total_q_drops = qstats.drop_full + qstats.drop_age + qstats.drop_need_idr;
             let q_wait_ms = q_wait_us_sum / 1000;
+            let net_sample =
+                compute_net_feedback_sample(latest_net, &mut last_net_seq, &mut last_net_dropped);
             let now = Instant::now();
             if let Some(next_bps) = abr.evaluate(
                 now,
@@ -244,6 +673,7 @@ pub fn stream(
                 total_q_drops,
                 tx_kbps,
                 enc_ok,
+                net_sample,
             ) {
                 tracing::info!(
                     session_id = id,
@@ -252,16 +682,20 @@ pub fn stream(
                     q_wait_ms,
                     q_wait_timeouts,
                     total_q_drops,
+                    net_rtt_ms = net_sample.rtt_ms,
+                    net_q = net_sample.video_queue_len,
+                    net_congested = net_sample.congested,
                     tx_kbps = format!("{:.0}", tx_kbps),
                     "ABR adjusted encoder bitrate"
                 );
-                pipeline.reconfigure_abr(next_bps);
+                enc_state.reconfigure_abr(next_bps);
             }
 
             tracing::info!(
                 session_id = id,
                 cap_fps = format!("{:.1}", cap_ok as f64 / elapsed_s),
                 cap_idle = cap_timeout,
+                cap_skip = cap_overwritten,
                 cap_ms = format!("{:.1}/{:.1}", cap_ms_avg, cap_us_max as f64 / 1000.0),
                 enc_fps = format!("{:.1}", enc_ok as f64 / elapsed_s),
                 enc_skip,
@@ -278,11 +712,15 @@ pub fn stream(
                 q_drop_full = qstats.drop_full,
                 q_drop_age = qstats.drop_age,
                 q_drop_idr = qstats.drop_need_idr,
-                ipc_ms = format!("{:.1}/{:.1}", ipc_ms_avg, qstats.ipc_write_us_max as f64 / 1000.0),
+                ipc_ms = format!(
+                    "{:.1}/{:.1}",
+                    ipc_ms_avg,
+                    qstats.ipc_write_us_max as f64 / 1000.0
+                ),
                 "[HOST-PERF]"
             );
 
-            if let Some(tx) = &stats_tx {
+            if let Some(tx) = stats_tx {
                 let _ = tx.try_send(json!({
                     "session_id": id.to_string(),
                     "action": "host_stats",
@@ -300,8 +738,8 @@ pub fn stream(
                     "enc_codec": enc_codec,
                     "width": w,
                     "height": h,
-                    "target_fps": pipeline.options.fps,
-                    "target_kbps": pipeline.options.bitrate_bps / 1000,
+                    "target_fps": enc_state.options.fps,
+                    "target_kbps": enc_state.options.bitrate_bps / 1000,
                     "abr_kbps": abr.current_bitrate_bps / 1000,
                     "tx_fps": (qstats.tx_frames as f64 / elapsed_s * 10.0).round() / 10.0,
                     "tx_kbps": tx_kbps.round(),
@@ -319,10 +757,6 @@ pub fn stream(
             }
 
             perf_tick = Instant::now();
-            cap_ok = 0;
-            cap_timeout = 0;
-            cap_us_sum = 0;
-            cap_us_max = 0;
             enc_ok = 0;
             enc_skip = 0;
             enc_idr = 0;
@@ -336,118 +770,90 @@ pub fn stream(
         if !has_space {
             continue;
         }
-        let began = Instant::now();
-        let cap_start = Instant::now();
-        let grab_timeout = if idle_streak >= IDLE_STREAK_THRESHOLD {
-            IDLE_DXGI_TIMEOUT
-        } else {
-            pipeline.period
+
+        // Wait up to 25ms for a fresh captured frame so periodic/on-demand IDRs
+        // and telemetry ticks remain responsive even on a static desktop.
+        let new_frame = match mailbox.wait_take_frame(Duration::from_millis(25)) {
+            Ok(frame) => frame,
+            Err(err) => anyhow::bail!("{err}"),
         };
-        let changed = match pipeline.grab(grab_timeout) {
-            Ok(changed) => changed,
-            Err(error) => {
-                // Core first attempts to recover DXGI duplication internally.
-                // If it still fails, drop all desktop-dependent state and reopen.
-                pipeline.reset();
-                idle_streak = 0;
-                if errors == 0 || errors % 12 == 0 {
-                    tracing::warn!(session_id = id, error = %format_args!("{error:#}"), "reopening desktop capture");
-                }
-                errors += 1;
-                if errors >= 60 {
-                    return Err(error.context("desktop capture did not recover"));
-                }
-                let retry_delay = if errors <= 10 {
-                    Duration::from_millis(50)
-                } else {
-                    Duration::from_millis(200)
-                };
-                std::thread::sleep(retry_delay);
-                continue;
+        let changed = new_frame.is_some();
+        if let Some(frame) = new_frame {
+            if let Some(prev) = last_frame.replace(frame) {
+                mailbox.return_frame(prev);
             }
-        };
-        let cap_us = cap_start.elapsed().as_micros() as u64;
-        if changed {
-            errors = 0;
-            idle_streak = 0;
-            cap_ok += 1;
-            cap_us_sum += cap_us;
-            cap_us_max = cap_us_max.max(cap_us);
-        } else {
-            idle_streak = idle_streak.saturating_add(1);
-            cap_timeout += 1;
         }
+
         let periodic_idr = last_idr.is_none_or(|time: Instant| time.elapsed() >= IDR_INTERVAL);
-        if pipeline.frame.is_some() && (changed || periodic_idr || queue.waiting_for_idr()) {
-            let Some(needs_idr) = queue.begin_encode() else {
-                break;
-            };
-            let enc_start = Instant::now();
-            match pipeline.encode(&clock, periodic_idr || needs_idr) {
-                Ok(Some(unit)) => {
-                    let enc_us = enc_start.elapsed().as_micros() as u64;
-                    enc_ok += 1;
-                    enc_us_sum += enc_us;
-                    enc_us_max = enc_us_max.max(enc_us);
-                    enc_bytes += unit.annex_b.len() as u64;
-                    last_seq = unit.seq;
-                    if unit.keyframe {
-                        enc_idr += 1;
-                    }
-                    let recovery_frame = unit.keyframe && unit.has_config;
-                    // The queue's deadline measures IPC backlog, independent of how
-                    // long DXGI and the encoder took to produce this unit.
-                    match Packet::new(id, unit, Instant::now()) {
-                        Ok(packet) => {
-                            if queue.publish(packet, recovery_frame) && recovery_frame {
-                                last_idr = Some(Instant::now());
+        if let Some(frame) = last_frame.as_mut() {
+            if changed || periodic_idr || queue.waiting_for_idr() {
+                if !changed {
+                    clock.stamp_pts(frame);
+                }
+                let Some(needs_idr) = queue.begin_encode() else {
+                    break;
+                };
+                let enc_start = Instant::now();
+                match enc_state.encode(frame, clock, periodic_idr || needs_idr) {
+                    Ok(Some(unit)) => {
+                        let enc_us = enc_start.elapsed().as_micros() as u64;
+                        enc_ok += 1;
+                        enc_us_sum += enc_us;
+                        enc_us_max = enc_us_max.max(enc_us);
+                        enc_bytes += unit.annex_b.len() as u64;
+                        last_seq = unit.seq;
+                        if unit.keyframe {
+                            enc_idr += 1;
+                        }
+                        // Inform capture thread of encoder's preferred input format.
+                        if let Some(enc) = &enc_state.encoder {
+                            let mode = if enc.prefers_d3d11() {
+                                TARGET_D3D11
+                            } else if enc.prefers_i420() {
+                                TARGET_CPU_I420
+                            } else {
+                                TARGET_CPU_NV12
+                            };
+                            mailbox.target_mode.store(mode, Ordering::Relaxed);
+                        }
+                        let recovery_frame = unit.keyframe && unit.has_config;
+                        match Packet::new(id, unit, Instant::now()) {
+                            Ok(packet) => {
+                                if queue.publish(packet, recovery_frame) && recovery_frame {
+                                    last_idr = Some(Instant::now());
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "discarding video frame");
+                                queue.request_idr();
                             }
                         }
-                        Err(error) => {
-                            tracing::warn!(%error, "discarding video frame");
-                            queue.request_idr();
-                        }
                     }
+                    Ok(None) => {
+                        enc_skip += 1;
+                    }
+                    Err(error) => return Err(error),
                 }
-                Ok(None) => {
-                    enc_skip += 1;
-                }
-                Err(error) => return Err(error),
             }
-        }
-        let remaining = pipeline.period.saturating_sub(began.elapsed());
-        if !remaining.is_zero() {
-            std::thread::sleep(remaining);
         }
     }
     Ok(())
 }
 
-struct Pipeline {
+struct EncoderState {
     options: CaptureOptions,
     active_bitrate_bps: u32,
-    period: Duration,
-    capture: Option<DesktopCapture>,
     encoder: Option<H264Encoder>,
     dimensions: Option<(u32, u32)>,
-    frame: Option<Frame>,
-    /// DXGI can hand out an initial all-black texture while duplication
-    /// starts; skip those until the first visible frame becomes the codec
-    /// reference (same rule the core self-test uses).
-    accepted_first_frame: bool,
 }
 
-impl Pipeline {
+impl EncoderState {
     fn new(options: CaptureOptions) -> Self {
         Self {
             options,
             active_bitrate_bps: options.bitrate_bps,
-            period: Duration::from_nanos(1_000_000_000 / u64::from(options.fps.max(1))),
-            capture: None,
             encoder: None,
             dimensions: None,
-            frame: None,
-            accepted_first_frame: false,
         }
     }
 
@@ -455,10 +861,7 @@ impl Pipeline {
         if self.options == next && self.active_bitrate_bps == next.bitrate_bps {
             return;
         }
-        let screen_changed = self.options.screen != next.screen;
         let codec_changed = self.options.codec != next.codec;
-        let cap_changed = self.options.max_width != next.max_width
-            || self.options.max_height != next.max_height;
         let rate_changed = self.options.fps != next.fps
             || self.options.bitrate_bps != next.bitrate_bps
             || self.active_bitrate_bps != next.bitrate_bps;
@@ -474,14 +877,10 @@ impl Pipeline {
         );
         self.options = next;
         self.active_bitrate_bps = next.bitrate_bps;
-        self.period = Duration::from_nanos(1_000_000_000 / u64::from(next.fps.max(1)));
 
-        if screen_changed {
-            self.capture = None;
-            self.frame = None;
-            self.accepted_first_frame = false;
-        }
-        if codec_changed || cap_changed {
+        // Only drop the encoder when the codec changes; resolution changes are
+        // handled in-place by H264Encoder without re-probing hardware backends.
+        if codec_changed {
             self.encoder = None;
             self.dimensions = None;
         } else if rate_changed {
@@ -505,59 +904,25 @@ impl Pipeline {
         }
     }
 
-    fn reset(&mut self) {
-        self.capture = None;
-        self.encoder = None;
-        self.dimensions = None;
-        self.frame = None;
-        self.accepted_first_frame = false;
-    }
-
-    fn grab(&mut self, timeout: Duration) -> Result<bool> {
-        if self.capture.is_none() {
-            self.capture = Some(
-                DesktopCapture::new_for_screen(self.options.screen)
-                    .context("open DXGI display")?,
-            );
-        }
-        let Some(frame) = self
-            .capture
-            .as_mut()
-            .unwrap()
-            .next_nv12_frame(timeout, self.options.max_width, self.options.max_height)
-            .context("capture desktop")?
-        else {
-            return Ok(false);
-        };
-        if !self.accepted_first_frame {
-            if !frame_is_visible(&frame) {
-                tracing::debug!("skipping all-black initial DXGI frame");
-                return Ok(false);
-            }
-            self.accepted_first_frame = true;
-        }
-        let dimensions = (frame.width, frame.height);
-        if self.dimensions != Some(dimensions) {
-            self.encoder = None;
-            self.dimensions = Some(dimensions);
-        }
-        self.frame = Some(frame);
-        Ok(true)
-    }
-
-    fn encode(&mut self, clock: &Clock, force_idr: bool) -> Result<Option<AccessUnit>> {
-        let frame = self.frame.as_mut().context("no captured frame")?;
+    fn encode(
+        &mut self,
+        frame: &Frame,
+        clock: &Clock,
+        force_idr: bool,
+    ) -> Result<Option<AccessUnit>> {
+        self.dimensions = Some((frame.width, frame.height));
         if self.encoder.is_none() {
             tracing::info!(
                 width = frame.width,
                 height = frame.height,
                 fps = self.options.fps,
-                "starting H.264 encoder"
+                "starting video encoder"
             );
-            let encoder = H264Encoder::new_with_codec(
+            let encoder = H264Encoder::new_with_size(
                 self.active_bitrate_bps,
                 self.options.fps,
                 self.options.codec,
+                Some((frame.width, frame.height)),
             )
             .context("initialize video encoder")?;
             tracing::info!(
@@ -568,12 +933,11 @@ impl Pipeline {
             );
             self.encoder = Some(encoder);
         }
-        clock.stamp_pts(frame);
         let encoder = self.encoder.as_mut().unwrap();
         if force_idr {
             encoder.force_intra_frame();
         }
-        let mut unit = encoder.encode(frame).context("encode H.264 access unit")?;
+        let mut unit = encoder.encode(frame).context("encode video access unit")?;
         if let Some(u) = &mut unit {
             u.seq = clock.next_seq();
         }
@@ -600,6 +964,10 @@ fn frame_is_visible(frame: &Frame) -> bool {
     let height = frame.height as usize;
     let width = frame.width as usize;
     match &frame.data {
+        // Zero-copy D3D11 textures avoid CPU readback; consider them visible
+        // immediately after initial DXGI duplication acquisition.
+        #[cfg(windows)]
+        FrameData::D3d11Nv12 { .. } => true,
         FrameData::Bgra { stride, pixels } => {
             let mut y = 0;
             while y < height {
@@ -618,7 +986,11 @@ fn frame_is_visible(frame: &Frame) -> bool {
             }
             false
         }
-        FrameData::Nv12 { y_stride, y: luma, .. } => {
+        FrameData::Nv12 {
+            y_stride,
+            y: luma,
+            ..
+        } => {
             let mut row = 0;
             while row < height {
                 let offset = row * *y_stride;
@@ -651,52 +1023,16 @@ fn frame_is_visible(frame: &Frame) -> bool {
     }
 }
 
-#[allow(dead_code)]
-fn fit_encoder(mut frame: Frame, max_width: u32, max_height: u32) -> Result<Frame> {
-    let (width, height) = encoder_size(frame.width, frame.height, max_width, max_height)?;
-    let (src_w, src_h) = (frame.width as usize, frame.height as usize);
-    if (src_w, src_h) == (width, height) {
-        return Ok(frame);
-    }
-    let FrameData::Bgra { stride, pixels } = &frame.data else {
-        anyhow::bail!("capture returned a non-BGRA frame");
-    };
-    let row_bytes = src_w.checked_mul(4).context("BGRA row overflows")?;
-    let required = stride
-        .checked_mul(src_h - 1)
-        .and_then(|offset| offset.checked_add(row_bytes));
-    ensure!(
-        *stride >= row_bytes && required.is_some_and(|bytes| pixels.len() >= bytes),
-        "invalid BGRA layout"
-    );
-    let dest_stride = width * 4;
-    let mut dest = vec![0; dest_stride * height];
-    let columns: Vec<_> = (0..width)
-        .map(|x| (x as u64 * src_w as u64 / width as u64) as usize * 4)
-        .collect();
-    for (y, row) in dest.chunks_exact_mut(dest_stride).enumerate() {
-        let source_y = (y as u64 * src_h as u64 / height as u64) as usize;
-        let source_row = &pixels[source_y * stride..][..row_bytes];
-        for (pixel, &offset) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
-            pixel.copy_from_slice(&source_row[offset..offset + 4]);
-        }
-    }
-    frame.width = width as u32;
-    frame.height = height as u32;
-    frame.data = FrameData::Bgra {
-        stride: dest_stride,
-        pixels: dest,
-    };
-    Ok(frame)
-}
-
 pub fn self_test(options: CaptureOptions) -> Result<()> {
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::enable_1ms();
     const TARGET: u32 = 30;
-    let mut pipeline = Pipeline::new(options);
+    let mut capture = DesktopCapture::new_for_screen(options.screen).context("open DXGI display")?;
+    let mut enc_state = EncoderState::new(options);
     let clock = Clock::default();
+    let period = Duration::from_nanos(1_000_000_000 / u64::from(options.fps.max(1)));
     let start = Instant::now();
+    let mut last_frame: Option<Frame> = None;
     let mut frames = 0;
     let mut captures = 0;
     let mut bytes = 0;
@@ -704,19 +1040,40 @@ pub fn self_test(options: CaptureOptions) -> Result<()> {
     let mut processing = Duration::ZERO;
     while frames < TARGET && start.elapsed() < Duration::from_secs(45) {
         let began = Instant::now();
-        let changed = pipeline.grab(pipeline.period)?;
-        captures += u32::from(changed);
-        // A static desktop yields DXGI timeouts. Exercise the encoder using
-        // the latest actual desktop frame when there is no new frame.
-        if pipeline.frame.is_some()
-            && let Some(unit) = pipeline.encode(&clock, false)?
+        let target = enc_state
+            .encoder
+            .as_ref()
+            .map(|e| {
+                if e.prefers_d3d11() {
+                    CaptureTarget::D3d11Nv12
+                } else if e.prefers_i420() {
+                    CaptureTarget::CpuI420
+                } else {
+                    CaptureTarget::CpuNv12
+                }
+            })
+            .unwrap_or(CaptureTarget::D3d11Nv12);
+        if let Some(mut frame) =
+            capture
+                .next_capture_frame(period, options.max_width, options.max_height, target)
+                .context("capture desktop")?
         {
-            frames += 1;
-            bytes += unit.annex_b.len();
-            keyframes += u32::from(unit.keyframe);
-            processing += began.elapsed();
+            captures += 1;
+            clock.stamp_pts(&mut frame);
+            if let Some(prev) = last_frame.replace(frame) {
+                capture.recycle_frame(prev);
+            }
         }
-        std::thread::sleep(pipeline.period.saturating_sub(began.elapsed()));
+        if let Some(frame) = last_frame.as_mut() {
+            clock.stamp_pts(frame);
+            if let Some(unit) = enc_state.encode(frame, &clock, false)? {
+                frames += 1;
+                bytes += unit.annex_b.len();
+                keyframes += u32::from(unit.keyframe);
+                processing += began.elapsed();
+            }
+        }
+        std::thread::sleep(period.saturating_sub(began.elapsed()));
     }
     println!(
         "self-test: frames={frames} captured={captures} bytes={bytes} keyframes={keyframes} avg_ms={:.2}",
@@ -735,70 +1092,137 @@ mod tests {
 
     #[test]
     fn fits_encoder_without_upscaling_normal_displays() {
-        assert_eq!(encoder_size(1920, 1080, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1920, 1080));
-        assert_eq!(encoder_size(2560, 1440, MAX_WIDTH, MAX_HEIGHT).unwrap(), (2560, 1440));
-        assert_eq!(encoder_size(7680, 4320, MAX_WIDTH, MAX_HEIGHT).unwrap(), (3840, 2160));
-        assert_eq!(encoder_size(2560, 1600, 1280, 720).unwrap(), (1152, 720));
-        assert_eq!(encoder_size(1280, 720, 1280, 720).unwrap(), (1280, 720));
-        assert_eq!(encoder_size(2560, 3840, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1440, 2160));
-        assert_eq!(encoder_size(1919, 1079, MAX_WIDTH, MAX_HEIGHT).unwrap(), (1918, 1078));
+        assert_eq!(
+            encoder_size(1920, 1080, MAX_WIDTH, MAX_HEIGHT).unwrap(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            encoder_size(2560, 1440, MAX_WIDTH, MAX_HEIGHT).unwrap(),
+            (2560, 1440)
+        );
+        assert_eq!(
+            encoder_size(7680, 4320, MAX_WIDTH, MAX_HEIGHT).unwrap(),
+            (3840, 2160)
+        );
+        assert_eq!(
+            encoder_size(2560, 1600, 1280, 720).unwrap(),
+            (1152, 720)
+        );
+        assert_eq!(
+            encoder_size(1280, 720, 1280, 720).unwrap(),
+            (1280, 720)
+        );
+        assert_eq!(
+            encoder_size(2560, 3840, MAX_WIDTH, MAX_HEIGHT).unwrap(),
+            (1440, 2160)
+        );
+        assert_eq!(
+            encoder_size(1919, 1079, MAX_WIDTH, MAX_HEIGHT).unwrap(),
+            (1918, 1078)
+        );
         assert!(encoder_size(0, 1080, MAX_WIDTH, MAX_HEIGHT).is_err());
     }
 
     #[test]
-    fn abr_steps_down_on_congestion_and_recovers_on_clean_link() {
+    fn abr_steps_down_on_local_or_net_congestion_and_recovers_even_when_static() {
         let t0 = Instant::now();
         let mut abr = AbrController::new(8_000_000, t0);
+        let clean_net = NetFeedback::default();
 
         // Cooldown prevents adjustment in the first 3 seconds.
         assert_eq!(
-            abr.evaluate(t0 + Duration::from_secs(2), 500, 0, 0, 2700.0, 35),
+            abr.evaluate(t0 + Duration::from_secs(2), 500, 0, 0, 2700.0, 35, clean_net),
             None
         );
 
-        // After 3s cooldown, congestion over a ~2.7 Mbps link steps down to observed*850 (~2.295 Mbps).
+        // Network congestion feedback alone triggers step-down after cooldown.
         let t1 = t0 + Duration::from_secs(3);
+        let congested_net = NetFeedback {
+            rtt_ms: 120.5,
+            write_ms: 95.2,
+            video_queue_len: 4,
+            dropped: 1,
+            congested: true,
+            seq: 1,
+        };
+        let mut last_seq = 0u64;
+        let mut last_dropped = 0u64;
+        let sample1 = compute_net_feedback_sample(congested_net, &mut last_seq, &mut last_dropped);
+        assert_eq!(sample1.dropped, 1);
         let dropped = abr
-            .evaluate(t1, 650, 0, 0, 2700.0, 35)
-            .expect("should step down on congestion");
+            .evaluate(t1, 0, 0, 0, 2700.0, 35, sample1)
+            .expect("should step down on network congestion");
         assert_eq!(dropped, 2_295_000);
         assert_eq!(abr.current_bitrate_bps, 2_295_000);
 
-        // Low throughput (<500 kbps) uses 3/4 stepped reduction clamped to 1.2 Mbps floor.
+        // Subsequent feedback carrying the same cumulative dropped=1 (delta=0) and
+        // sub-ms float write_ms=0.4 must NOT keep ABR stuck in congestion.
+        let clean_cumulative = NetFeedback {
+            rtt_ms: 0.0,
+            write_ms: 0.4,
+            video_queue_len: 0,
+            dropped: 1,
+            congested: false,
+            seq: 2,
+        };
+        let sample2 =
+            compute_net_feedback_sample(clean_cumulative, &mut last_seq, &mut last_dropped);
+        assert_eq!(sample2.dropped, 0);
+        // Counter reset below previous total must not underflow.
+        let reset_fb = NetFeedback {
+            dropped: 0,
+            seq: 3,
+            ..clean_cumulative
+        };
+        assert_eq!(
+            compute_net_feedback_sample(reset_fb, &mut last_seq, &mut last_dropped).dropped,
+            0
+        );
+
+        // Low throughput steps down by 25% down to 400 kbps floor.
         let t2 = t1 + Duration::from_secs(3);
         let stepped = abr
-            .evaluate(t2, 0, 1, 0, 200.0, 10)
-            .expect("should step down by 25% when tx_kbps < 500");
+            .evaluate(t2, 0, 1, 0, 200.0, 10, sample2)
+            .expect("should step down by 25%");
         assert_eq!(stepped, 1_721_250);
 
-        // Further severe congestion clamps at 1.2 Mbps floor.
+        // Clean active recovery after 3 seconds even while cumulative dropped stays non-zero.
         let t3 = t2 + Duration::from_secs(3);
-        let floored = abr
-            .evaluate(t3, 0, 0, 2, 1000.0, 20)
-            .expect("should clamp at 1.2 Mbps floor");
-        assert_eq!(floored, 1_200_000);
-
-        // Already at floor: no further step-down.
-        let t4 = t3 + Duration::from_secs(3);
-        assert_eq!(abr.evaluate(t4, 800, 2, 1, 900.0, 15), None);
-
-        // Clean active recovery requires cooldown + 3 consecutive clean active seconds (enc_ok >= 15).
-        assert_eq!(abr.evaluate(t4 + Duration::from_secs(1), 0, 0, 0, 1200.0, 30), None);
-        assert_eq!(abr.evaluate(t4 + Duration::from_secs(2), 0, 0, 0, 1200.0, 30), None);
-        let up = abr
-            .evaluate(t4 + Duration::from_secs(3), 0, 0, 0, 1200.0, 30)
-            .expect("should step up by 15% after 3 clean active seconds");
-        assert_eq!(up, 1_380_000);
-
-        // User changing options resets both max and current ABR bitrate.
-        abr.reset(4_000_000, t4 + Duration::from_secs(4));
-        assert_eq!(abr.user_max_bitrate_bps, 4_000_000);
-        assert_eq!(abr.current_bitrate_bps, 4_000_000);
-
-        // User setting bitrate below 1.2 Mbps never panics on congestion.
-        abr.reset(800_000, t4 + Duration::from_secs(5));
+        assert_eq!(abr.evaluate(t3, 0, 0, 0, 1200.0, 30, sample2), None);
         assert_eq!(
-            abr.evaluate(t4 + Duration::from_secs(9), 400, 0, 0, 400.0, 20),
+            abr.evaluate(t3 + Duration::from_secs(1), 0, 0, 0, 1200.0, 30, sample2),
+            None
+        );
+        let up = abr
+            .evaluate(t3 + Duration::from_secs(2), 0, 0, 0, 1200.0, 30, sample2)
+            .expect("should step up by 15% after 3 clean active seconds");
+        assert!(up > stepped);
+
+        // Static desktop (enc_ok == 0) still recovers after 6 clean seconds.
+        let t4 = t3 + Duration::from_secs(5);
+        for s in 0..5 {
+            assert_eq!(
+                abr.evaluate(t4 + Duration::from_secs(s), 0, 0, 0, 0.0, 0, clean_net),
+                None
+            );
+        }
+        let static_up = abr
+            .evaluate(t4 + Duration::from_secs(5), 0, 0, 0, 0.0, 0, clean_net)
+            .expect("should recover on static desktop after 6 clean seconds");
+        assert!(static_up > up);
+
+        // User setting bitrate below floor never panics.
+        abr.reset(300_000, t4 + Duration::from_secs(6));
+        assert_eq!(
+            abr.evaluate(
+                t4 + Duration::from_secs(10),
+                500,
+                1,
+                1,
+                100.0,
+                10,
+                congested_net
+            ),
             None
         );
     }

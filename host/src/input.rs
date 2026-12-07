@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 use std::io;
+#[cfg(windows)]
+use std::sync::{OnceLock, RwLock};
 
 use serde::Deserialize;
 
@@ -35,19 +37,50 @@ pub enum Event {
 }
 
 const MAX_WHEEL: f64 = (i32::MAX / 120) as f64;
+const MAX_SCREENS: u8 = 16;
 
 impl Event {
     pub fn valid(self) -> bool {
         match self {
             Self::Key { code, .. } => (4..=0xff).contains(&code),
             Self::MouseMove { x, y, screen } => {
-                screen == 0 && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
+                screen < MAX_SCREENS && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
             }
             Self::MouseButton { button, .. } => (1..=5).contains(&button),
             Self::Wheel { dx, dy } => dx.abs() <= MAX_WHEEL && dy.abs() <= MAX_WHEEL,
             Self::Unsupported => false,
         }
     }
+}
+
+/// Physical desktop rectangle for a monitor (matching `DXGI_OUTPUT_DESC::DesktopCoordinates`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+fn monitor_cache() -> &'static RwLock<Vec<MonitorRect>> {
+    static CACHE: OnceLock<RwLock<Vec<MonitorRect>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// Updates the cached monitor layout used to translate per-screen normalized
+/// mouse coordinates into Windows virtual desktop coordinates.
+#[cfg(windows)]
+pub fn set_monitors(rects: Vec<MonitorRect>) {
+    if let Ok(mut guard) = monitor_cache().write() {
+        *guard = rects;
+    }
+}
+
+#[cfg(windows)]
+fn monitor_rect_for(screen: u8) -> Option<MonitorRect> {
+    let guard = monitor_cache().read().ok()?;
+    guard.get(screen as usize).copied()
 }
 
 #[derive(Default)]
@@ -151,26 +184,35 @@ pub fn inject(event: Event) -> io::Result<()> {
 
     match event {
         Event::Key { code, down } => input::key(code, down),
-        Event::MouseMove { x, y, .. } => {
-            // DXGI screen 0 is the primary display at (0,0). SendInput in core
-            // uses VIRTUALDESK, which may start at negative pixel coordinates.
-            let (x, y) = unsafe {
+        Event::MouseMove { x, y, screen } => {
+            // Translate monitor-local normalized [0, 1] coordinates into the
+            // Windows virtual desktop coordinate space using the target monitor's
+            // DXGI DesktopCoordinates (falling back to primary screen metrics).
+            let (mon_left, mon_top, mon_w, mon_h) = match monitor_rect_for(screen) {
+                Some(r) if r.width > 0 && r.height > 0 => {
+                    (r.left, r.top, r.width as i32, r.height as i32)
+                }
+                _ => unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) },
+            };
+            let (vx, vy) = unsafe {
                 (
                     virtual_coordinate(
                         x,
-                        GetSystemMetrics(SM_CXSCREEN),
+                        mon_left,
+                        mon_w,
                         GetSystemMetrics(SM_XVIRTUALSCREEN),
                         GetSystemMetrics(SM_CXVIRTUALSCREEN),
                     )?,
                     virtual_coordinate(
                         y,
-                        GetSystemMetrics(SM_CYSCREEN),
+                        mon_top,
+                        mon_h,
                         GetSystemMetrics(SM_YVIRTUALSCREEN),
                         GetSystemMetrics(SM_CYVIRTUALSCREEN),
                     )?,
                 )
             };
-            input::mouse_move(x, y)
+            input::mouse_move(vx, vy)
         }
         Event::MouseButton { button, down } => {
             let button = match button {
@@ -191,14 +233,17 @@ pub fn inject(event: Event) -> io::Result<()> {
 #[cfg(any(windows, test))]
 fn virtual_coordinate(
     value: f64,
-    primary_size: i32,
+    monitor_origin: i32,
+    monitor_size: i32,
     virtual_origin: i32,
     virtual_size: i32,
 ) -> io::Result<f64> {
-    if primary_size <= 0 || virtual_size < primary_size {
+    if monitor_size <= 0 || virtual_size < monitor_size {
         return Err(io::Error::other("invalid desktop dimensions"));
     }
-    let pixel = (value * f64::from(primary_size - 1)).round() - f64::from(virtual_origin);
+    let pixel = f64::from(monitor_origin)
+        + (value * f64::from(monitor_size - 1)).round()
+        - f64::from(virtual_origin);
     Ok((pixel / f64::from((virtual_size - 1).max(1))).clamp(0.0, 1.0))
 }
 
@@ -227,12 +272,17 @@ mod tests {
         );
         assert!(event.event.valid());
         assert!(
+            serde_json::from_str::<Event>(r#"{"kind":"mouse_move","x":0.5,"y":0.5,"screen":1}"#)
+                .unwrap()
+                .valid()
+        );
+        assert!(
             serde_json::from_str::<Event>(r#"{"kind":"key","code":65536,"down":true}"#).is_err()
         );
         for text in [
             r#"{"kind":"key","code":0,"down":false}"#,
             r#"{"kind":"mouse_move","x":1.1,"y":0.5,"screen":0}"#,
-            r#"{"kind":"mouse_move","x":0.5,"y":0.5,"screen":1}"#,
+            r#"{"kind":"mouse_move","x":0.5,"y":0.5,"screen":16}"#,
             r#"{"kind":"mouse_button","button":6,"down":true}"#,
             r#"{"kind":"wheel","dx":0,"dy":100000000}"#,
             r#"{"kind":"key_text","text":"你好"}"#,
@@ -284,9 +334,17 @@ mod tests {
     }
 
     #[test]
-    fn maps_primary_monitor_with_negative_virtual_origin() {
-        assert_eq!(virtual_coordinate(0.5, 101, 0, 101).unwrap(), 0.5);
-        assert_eq!(virtual_coordinate(0.0, 101, -100, 201).unwrap(), 0.5);
-        assert_eq!(virtual_coordinate(1.0, 101, -100, 201).unwrap(), 1.0);
+    fn maps_primary_and_secondary_monitors_across_virtual_desktop() {
+        // Single monitor [0..100]
+        assert_eq!(virtual_coordinate(0.5, 0, 101, 0, 101).unwrap(), 0.5);
+        // Primary [0..100] with left secondary [-100..0], virtual [-100..100] (size 201)
+        assert_eq!(virtual_coordinate(0.0, 0, 101, -100, 201).unwrap(), 0.5);
+        assert_eq!(virtual_coordinate(1.0, 0, 101, -100, 201).unwrap(), 1.0);
+        // Left secondary [-100..0] maps to [0.0 .. 0.5]
+        assert_eq!(virtual_coordinate(0.0, -100, 101, -100, 201).unwrap(), 0.0);
+        assert_eq!(virtual_coordinate(1.0, -100, 101, -100, 201).unwrap(), 0.5);
+        // Right secondary [100..200] with virtual [0..200] (size 201) maps to [0.5 .. 1.0]
+        assert_eq!(virtual_coordinate(0.0, 100, 101, 0, 201).unwrap(), 0.5);
+        assert_eq!(virtual_coordinate(1.0, 100, 101, 0, 201).unwrap(), 1.0);
     }
 }
