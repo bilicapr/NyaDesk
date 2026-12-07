@@ -1,14 +1,58 @@
 #include <QApplication>
+#include <QDir>
+#include <QFont>
+#include <QFontDatabase>
 #include <QIcon>
 
 #include "appstyle.h"
+#include "debuglog.h"
 #include "mainwindow.h"
 
+namespace {
+
+void loadBundledFonts() {
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QStringList searchDirs{
+        QDir(appDir).filePath(QStringLiteral("fonts")),
+        QDir(appDir).filePath(QStringLiteral("../../../ui/assets/fonts")),
+    };
+    QString primaryFamily;
+    for (const QString &dirPath : searchDirs) {
+        QDir dir(dirPath);
+        if (!dir.exists())
+            continue;
+        const QStringList files = dir.entryList({QStringLiteral("*.ttf"), QStringLiteral("*.otf")},
+                                                QDir::Files, QDir::Name);
+        for (const QString &file : files) {
+            const int id = QFontDatabase::addApplicationFont(dir.filePath(file));
+            if (id >= 0 && primaryFamily.isEmpty()) {
+                const QStringList families = QFontDatabase::applicationFontFamilies(id);
+                if (!families.isEmpty())
+                    primaryFamily = families.first();
+            }
+        }
+        if (!primaryFamily.isEmpty())
+            break;
+    }
+    if (!primaryFamily.isEmpty()) {
+        QFont font(primaryFamily);
+        font.setPixelSize(13);
+        font.setStyleStrategy(QFont::PreferAntialias);
+        QApplication::setFont(font);
+    }
+}
+
+} // namespace
+
 int main(int argc, char **argv) {
+    DebugLog::installQtHandler();
     QApplication app(argc, argv);
     app.setOrganizationName(QStringLiteral("NyaDesk"));
     app.setApplicationName(QStringLiteral("NyaDesk"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral(NYADESK_VERSION));
+    DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                 QStringLiteral("NyaDesk v%1 started").arg(QStringLiteral(NYADESK_VERSION)));
+    loadBundledFonts();
     app.setWindowIcon(QIcon(QStringLiteral(":/nyadesk.png")));
     app.setStyleSheet(AppStyle::styleSheet());
 

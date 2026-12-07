@@ -1,9 +1,12 @@
 #include "framelesswindow.h"
+#include "icons.h"
 
+#include <QColor>
 #include <QEvent>
 #include <QHBoxLayout>
 #include <QMouseEvent>
 #include <QPushButton>
+#include <QSize>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -35,18 +38,22 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
     }
     m_titleLayout->addStretch();
 
-    auto makeButton = [this](const QString &text, const QString &name) {
-        auto *button = new QPushButton(text, m_titleBar);
+    const QColor iconColor(0x3c, 0x40, 0x48);
+    auto makeButton = [this, iconColor](const QString &iconName, const QString &name) {
+        auto *button = new QPushButton(QString(), m_titleBar);
         button->setObjectName(name);
+        button->setIcon(Icons::icon(iconName, iconColor, 13));
+        button->setIconSize(QSize(13, 13));
         button->setCursor(Qt::ArrowCursor);
         button->setFixedSize(46, 32);
         button->setFocusPolicy(Qt::NoFocus);
         return button;
     };
-    auto *minimize = makeButton(QStringLiteral("–"), QStringLiteral("titleButton"));
+    auto *minimize = makeButton(QStringLiteral("minimize"), QStringLiteral("titleButton"));
     m_minimizeButton = minimize;
-    m_maximizeButton = makeButton(QStringLiteral("□"), QStringLiteral("titleButton"));
-    auto *close = makeButton(QStringLiteral("✕"), QStringLiteral("titleButtonClose"));
+    m_maximizeButton = makeButton(QStringLiteral("maximize"), QStringLiteral("titleButton"));
+    auto *close = makeButton(QStringLiteral("close"), QStringLiteral("titleButtonClose"));
+    close->installEventFilter(this);
     m_titleLayout->addWidget(minimize);
     m_titleLayout->addWidget(m_maximizeButton);
     m_titleLayout->addWidget(close);
@@ -83,13 +90,24 @@ void FramelessWindow::toggleMaximize() {
 }
 
 void FramelessWindow::changeEvent(QEvent *event) {
-    if (event->type() == QEvent::WindowStateChange && m_maximizeButton)
-        m_maximizeButton->setText(isMaximized() ? QStringLiteral("❐")
-                                                : QStringLiteral("□"));
+    if (event->type() == QEvent::WindowStateChange && m_maximizeButton) {
+        m_maximizeButton->setIcon(Icons::icon(
+            isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
+            QColor(0x3c, 0x40, 0x48), 13));
+    }
     QMainWindow::changeEvent(event);
 }
 
 bool FramelessWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (auto *btn = qobject_cast<QPushButton *>(watched);
+        btn && btn->objectName() == QStringLiteral("titleButtonClose")) {
+        if (event->type() == QEvent::Enter) {
+            btn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0xff, 0xff, 0xff), 13));
+        } else if (event->type() == QEvent::Leave) {
+            btn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x3c, 0x40, 0x48), 13));
+        }
+        return false;
+    }
     if (watched == m_titleBar) {
         switch (event->type()) {
         case QEvent::MouseButtonPress: {
