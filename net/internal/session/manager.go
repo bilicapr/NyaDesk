@@ -122,6 +122,7 @@ type entry struct {
 
 type stateEvent struct {
 	SessionID   string     `json:"session_id"`
+	Role        string     `json:"role,omitempty"`
 	State       State      `json:"state"`
 	Transport   string     `json:"transport"`
 	Addr        string     `json:"addr,omitempty"`
@@ -174,10 +175,22 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault) bool {
 	}
 	m.log.Info("session state", attrs...)
 	recoverable := failure != nil && (failure.Code == NetworkLost || failure.Code == WriteTimeout || failure.Code == ProbeTimeout)
-	ev := stateEvent{SessionID: e.id, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
+	ev := stateEvent{SessionID: e.id, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
 	m.sink.Event(e.role, "session.state", ev)
-	if e.role == ipc.Host && e.uiNotified && !e.approved && (to == Failed || to == Closed) {
-		m.sink.Event(ipc.UI, "session.state", ev)
+	if e.role == ipc.Host && e.uiNotified {
+		// A controlled machine must stay visibly aware of the session, so once
+		// the user has approved it the UI needs the whole lifecycle: connected
+		// raises the "this computer is being controlled" banner and closed or
+		// failed takes it down. Sessions that were never approved only matter
+		// when they end, which is what the UI already relied on to dismiss the
+		// approval popup.
+		if e.approved {
+			if to == Connected || to == Closed || to == Failed {
+				m.sink.Event(ipc.UI, "session.state", ev)
+			}
+		} else if to == Failed || to == Closed {
+			m.sink.Event(ipc.UI, "session.state", ev)
+		}
 	}
 	return true
 }

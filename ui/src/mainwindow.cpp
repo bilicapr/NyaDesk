@@ -4,6 +4,7 @@
 #include <QCloseEvent>
 #include <QColor>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -112,14 +113,49 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     rootLayout->addWidget(sidebar);
 
     // --- 右侧页面 ---
-    m_pages = new QStackedWidget(central);
+    auto *rightPane = new QWidget(central);
+    auto *rightLayout = new QVBoxLayout(rightPane);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
+    rightLayout->setSpacing(0);
+
+    // 被控端常驻提示条：让用户随时知道本机正在被远程控制，并可直接断开。
+    m_controlledBar = new QWidget(rightPane);
+    m_controlledBar->setObjectName(QStringLiteral("controlledBar"));
+    m_controlledBar->setStyleSheet(QStringLiteral(
+        "#controlledBar{background:#2b6cf7;}"
+        "#controlledBar QLabel{color:#ffffff;background:transparent;font-size:13px;}"
+        "#controlledDisconnect{color:#ffffff;background:rgba(255,255,255,0.18);"
+        "border:1px solid rgba(255,255,255,0.55);border-radius:4px;padding:4px 14px;}"
+        "#controlledDisconnect:hover{background:rgba(255,255,255,0.32);}"));
+    auto *barLayout = new QHBoxLayout(m_controlledBar);
+    barLayout->setContentsMargins(16, 8, 16, 8);
+    barLayout->setSpacing(12);
+    auto *barDot = new QLabel(QStringLiteral("●"), m_controlledBar);
+    barDot->setStyleSheet(QStringLiteral("color:#7dd3fc;font-size:12px;background:transparent;"));
+    barLayout->addWidget(barDot);
+    m_controlledText = new QLabel(QStringLiteral("本机正被远程控制"), m_controlledBar);
+    barLayout->addWidget(m_controlledText, 1);
+    m_controlledDisconnect = new QPushButton(QStringLiteral("断开"), m_controlledBar);
+    m_controlledDisconnect->setObjectName(QStringLiteral("controlledDisconnect"));
+    m_controlledDisconnect->setCursor(Qt::PointingHandCursor);
+    connect(m_controlledDisconnect, &QPushButton::clicked, this, [this] {
+        if (!m_controlledSessionId.isEmpty() && m_net && m_net->isConnected())
+            m_net->closeSession(m_controlledSessionId);
+        hideControlledBanner();
+    });
+    barLayout->addWidget(m_controlledDisconnect);
+    m_controlledBar->setVisible(false);
+    rightLayout->addWidget(m_controlledBar);
+
+    m_pages = new QStackedWidget(rightPane);
     m_device = new DevicePage(m_pages);
     m_assist = new AssistPage(m_pages);
     m_settings = new SettingsPage(m_pages);
     m_pages->addWidget(m_device);   // 0
     m_pages->addWidget(m_assist);   // 1
     m_pages->addWidget(m_settings); // 2
-    rootLayout->addWidget(m_pages, 1);
+    rightLayout->addWidget(m_pages, 1);
+    rootLayout->addWidget(rightPane, 1);
 
     setCentralWidget(central);
 
@@ -622,20 +658,37 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
     if (event == QLatin1String("session.state")) {
         const QString state = data.value(QStringLiteral("state")).toString();
         const QString sessionId = data.value(QStringLiteral("session_id")).toString();
+        const bool asHost = data.value(QStringLiteral("role")).toString() == QLatin1String("host");
         if (state == QLatin1String("connected")) {
             closeApprovalPopup(sessionId);
-            if (sessionId == m_connectingSessionId)
-                m_connectingSessionId.clear();
-            m_assist->setBusy(false);
-            appendLog(QStringLiteral("会话 %1 已连接（%2 %3）")
-                          .arg(sessionId,
-                               data.value(QStringLiteral("transport")).toString(),
-                               data.value(QStringLiteral("addr")).toString()));
-            openRemoteWindow(sessionId, QStringLiteral("远程设备 %1").arg(sessionId));
+            if (asHost) {
+                // 本机是被控端：不打开远程窗口，改为常驻的被控提示条。
+                showControlledBanner(sessionId);
+                appendLog(QStringLiteral("本机开始被远程控制：%1（%2 %3）")
+                              .arg(m_incomingPeers.value(sessionId, sessionId),
+                                   data.value(QStringLiteral("transport")).toString(),
+                                   data.value(QStringLiteral("addr")).toString()));
+            } else {
+                if (sessionId == m_connectingSessionId)
+                    m_connectingSessionId.clear();
+                m_assist->setBusy(false);
+                appendLog(QStringLiteral("会话 %1 已连接（%2 %3）")
+                              .arg(sessionId,
+                                   data.value(QStringLiteral("transport")).toString(),
+                                   data.value(QStringLiteral("addr")).toString()));
+                openRemoteWindow(sessionId, QStringLiteral("远程设备 %1").arg(sessionId));
+            }
         } else if (state == QLatin1String("failed")) {
             const bool wasPopup = m_approvalPopups.contains(sessionId);
             closeApprovalPopup(sessionId);
             const QString errText = data.value(QStringLiteral("error")).toString();
+            if (asHost) {
+                if (sessionId == m_controlledSessionId)
+                    hideControlledBanner();
+                m_incomingPeers.remove(sessionId);
+                appendLog(QStringLiteral("被控会话异常结束：%1").arg(errText));
+                return;
+            }
             if (!wasPopup && (sessionId == m_connectingSessionId || m_connectingSessionId.isEmpty())) {
                 if (sessionId == m_connectingSessionId)
                     m_connectingSessionId.clear();
@@ -651,6 +704,13 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
         } else if (state == QLatin1String("closed")) {
             const bool wasPopup = m_approvalPopups.contains(sessionId);
             closeApprovalPopup(sessionId);
+            if (asHost) {
+                if (sessionId == m_controlledSessionId)
+                    hideControlledBanner();
+                m_incomingPeers.remove(sessionId);
+                appendLog(QStringLiteral("本机被控结束：%1").arg(sessionId));
+                return;
+            }
             if (!wasPopup && !sessionId.isEmpty() && sessionId == m_connectingSessionId) {
                 m_connectingSessionId.clear();
                 m_assist->setBusy(false);
@@ -779,6 +839,7 @@ void MainWindow::handleIncoming(const QJsonObject &data) {
     connect(popup, &ApprovalPopup::accepted, this,
             [this, displayFrom](const QString &sid, bool view, bool control) {
                 m_approvalPopups.remove(sid);
+                m_incomingPeers.insert(sid, displayFrom);
                 if (m_net && m_net->isConnected())
                     m_net->acceptSession(sid, view, control);
                 appendLog(control ? QStringLiteral("已同意远程控制：%1").arg(displayFrom)
@@ -810,6 +871,42 @@ void MainWindow::closeAllApprovalPopups() {
         if (popup)
             popup->dismissSilently();
     }
+}
+
+void MainWindow::showControlledBanner(const QString &sessionId) {
+    m_controlledSessionId = sessionId;
+    m_controlledSince.start();
+    if (!m_controlledTimer) {
+        m_controlledTimer = new QTimer(this);
+        m_controlledTimer->setInterval(1000);
+        connect(m_controlledTimer, &QTimer::timeout, this, &MainWindow::updateControlledBanner);
+    }
+    m_controlledTimer->start();
+    if (m_controlledBar)
+        m_controlledBar->setVisible(true);
+    updateControlledBanner();
+}
+
+void MainWindow::updateControlledBanner() {
+    if (!m_controlledText || m_controlledSessionId.isEmpty())
+        return;
+    const qint64 secs = m_controlledSince.elapsed() / 1000;
+    const QString clock = QStringLiteral("%1:%2:%3")
+                              .arg(secs / 3600, 2, 10, QLatin1Char('0'))
+                              .arg((secs % 3600) / 60, 2, 10, QLatin1Char('0'))
+                              .arg(secs % 60, 2, 10, QLatin1Char('0'));
+    const QString who = m_incomingPeers.value(m_controlledSessionId).trimmed();
+    m_controlledText->setText(QStringLiteral("本机正被远程控制  %1  ·  %2")
+                                  .arg(clock,
+                                       who.isEmpty() ? QStringLiteral("未知设备") : who));
+}
+
+void MainWindow::hideControlledBanner() {
+    if (m_controlledTimer)
+        m_controlledTimer->stop();
+    m_controlledSessionId.clear();
+    if (m_controlledBar)
+        m_controlledBar->setVisible(false);
 }
 
 void MainWindow::openRemoteWindow(const QString &sessionId, const QString &title) {
