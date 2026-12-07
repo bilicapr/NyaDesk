@@ -9,6 +9,7 @@ export { PairingDO } from "./pairing_do";
 export { RelayDO } from "./relay_do";
 
 const VERSION = "0.2.0";
+const RATE_SINGLETON = "rate";
 const SESSION_ID_PATTERN = /^[1-9]\d{0,19}$/;
 
 function pickPairingShard(): string {
@@ -114,6 +115,11 @@ async function route(request: Request, env: Env): Promise<Response> {
 
       // Cloudflare sets this header at the edge. Keep a shared fallback for local requests.
       const ip = request.headers.get("CF-Connecting-IP") || "local";
+      // Pairing codes are sharded for code-space headroom, but the rate limiter must
+      // see every request: a per-shard counter would divide each quota by ten.
+      const guard = await env.PAIRING_DO.getByName(RATE_SINGLETON).guard(bearer.deviceId, ip);
+      if (!guard.ok) return respond(guard);
+
       if (pathname === "/v1/pairings") {
         const shard = pickPairingShard();
         const pairings = env.PAIRING_DO.getByName(`shard-${shard}`);

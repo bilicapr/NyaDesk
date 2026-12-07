@@ -44,10 +44,20 @@ export class PairingDO extends DurableObject<Env> {
     `);
   }
 
+  /**
+   * Rate limits live in a single Durable Object named `rate` (see index.ts) so the
+   * per-device and per-IP quotas are not divided by the pairing shard count.
+   */
+  async guard(deviceId: string, ip: string): Promise<Result<null>> {
+    const now = Date.now();
+    const allowed = this.ctx.storage.transactionSync(() => this.takeRateSlot(deviceId, ip, now));
+    await this.scheduleCleanup();
+    return allowed ? ok(null) : fail("RATE_LIMITED", "Too many pairing requests", 429);
+  }
+
   async create(deviceId: string, ip: string, shardPrefix?: string): Promise<Result<{ code: string; expires_at: number }>> {
     const now = Date.now();
     const result = this.ctx.storage.transactionSync(() => {
-      if (!this.takeRateSlot(deviceId, ip, now)) return fail("RATE_LIMITED", "Too many pairing requests", 429);
       const expires_at = now + this.ttlMs;
       for (let attempts = 0; attempts < 16; attempts++) {
         const code = randomCode(shardPrefix);
@@ -65,7 +75,6 @@ export class PairingDO extends DurableObject<Env> {
   async lookup(requesterId: string, ip: string, code: unknown): Promise<Result<DeviceStatus>> {
     const now = Date.now();
     const target = this.ctx.storage.transactionSync(() => {
-      if (!this.takeRateSlot(requesterId, ip, now)) return fail("RATE_LIMITED", "Too many pairing requests", 429);
       if (typeof code !== "string" || code.length !== 6 || !CODE_PATTERN.test(code)) {
         return fail("PAIR_CODE_INVALID", "Invalid pairing code", 404);
       }
