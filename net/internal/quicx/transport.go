@@ -116,8 +116,16 @@ func quicConfig(server bool) *quic.Config {
 		streams = 3
 	}
 	return &quic.Config{
-		HandshakeIdleTimeout: 3 * time.Second, MaxIdleTimeout: 25 * time.Second, KeepAlivePeriod: 8 * time.Second,
-		MaxIncomingStreams: streams, MaxIncomingUniStreams: -1, Allow0RTT: false,
+		HandshakeIdleTimeout:           3 * time.Second,
+		MaxIdleTimeout:                 25 * time.Second,
+		KeepAlivePeriod:                8 * time.Second,
+		MaxIncomingStreams:             streams,
+		MaxIncomingUniStreams:          -1,
+		Allow0RTT:                      false,
+		InitialStreamReceiveWindow:     4 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 8 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -35,6 +36,10 @@ type Payload struct {
 	CertFingerprint  string      `json:"cert_fingerprint,omitempty"`
 	PasswordRequired *bool       `json:"password_required,omitempty"`
 	Reason           string      `json:"reason,omitempty"`
+	PairingCode      string      `json:"pairing_code,omitempty"`
+	FromName         string      `json:"from_name,omitempty"`
+	FromPlatform     string      `json:"from_platform,omitempty"`
+	FromPublicIP     string      `json:"from_public_ip,omitempty"`
 }
 
 type Message struct {
@@ -85,9 +90,25 @@ type Client struct {
 }
 
 func New(server string, identity *device.Identity) *Client {
+	dialer := &net.Dialer{
+		Timeout:       4 * time.Second,
+		KeepAlive:     30 * time.Second,
+		FallbackDelay: 150 * time.Millisecond,
+	}
+	transport := &http.Transport{
+		DialContext:         dialer.DialContext,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 4 * time.Second,
+		ForceAttemptHTTP2:   false, // Keep HTTP/1.1 pool warm for register + WS dial
+		DisableCompression:  true,
+	}
 	return &Client{
 		base: strings.TrimRight(server, "/"), identity: identity,
-		http: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		http: &http.Client{
+			Transport:     transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -235,9 +256,26 @@ func writeWS(ctx context.Context, conn *websocket.Conn, m Message) error {
 	return wsjson.Write(ctx, conn, m)
 }
 
+var reconnectBackoff = []time.Duration{
+	300 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	5 * time.Second,
+}
+
+func reconnectDelay(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(reconnectBackoff) {
+		return reconnectBackoff[len(reconnectBackoff)-1]
+	}
+	return reconnectBackoff[attempt]
+}
+
 // Run owns the current WebSocket and reconnects until the context is canceled.
 func (c *Client) Run(ctx context.Context, name, platform string, received func(Message), status func(bool, error)) {
-	delay := 250 * time.Millisecond
+	attempt := 0
 	for ctx.Err() == nil {
 		token := c.identity.Token(c.base)
 		var err error
@@ -248,7 +286,7 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 			var connected bool
 			connected, err = c.connection(ctx, token, received, status)
 			if connected {
-				delay = 250 * time.Millisecond
+				attempt = 0
 			}
 		}
 		if ctx.Err() != nil {
@@ -260,6 +298,8 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 			}
 		}
 		status(false, err)
+		delay := reconnectDelay(attempt)
+		attempt++
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -267,7 +307,6 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 			return
 		case <-timer.C:
 		}
-		delay = min(delay*2, 15*time.Second)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
@@ -62,19 +63,29 @@ func normalized(v *float64) bool { return v != nil && *v >= 0 && *v <= 1 }
 func (m *Manager) Frame(role string, kind byte, data []byte) {
 	switch {
 	case role == ipc.Host && kind == ipc.Video && len(data) >= ipc.VideoHeader:
-		m.mu.Lock()
-		defer m.mu.Unlock()
 		n := binary.LittleEndian.Uint64(data)
+		var (
+			ch  chan []byte
+			ctx context.Context
+		)
+		m.mu.Lock()
 		for _, e := range m.sessions {
-			if e.number != n || e.role != role || e.state != Connected {
-				continue
+			if e.number == n && e.role == role && e.state == Connected {
+				ch = e.video
+				ctx = e.ctx
+				break
 			}
-			select {
-			case e.video <- data:
-			default:
-			}
-			return
 		}
+		m.mu.Unlock()
+		if ch != nil {
+			// Apply true backpressure to the host IPC pipe instead of silently
+			// dropping P-frames mid-GOP and corrupting the H.264/HEVC stream.
+			select {
+			case ch <- data:
+			case <-ctx.Done():
+			}
+		}
+		return
 	case role == ipc.UI && kind == ipc.Input:
 		var frame inputFrame
 		if json.Unmarshal(data, &frame) != nil {
@@ -141,26 +152,117 @@ func (m *Manager) linkEnded(e *entry, err error) {
 }
 
 func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- error) {
+	var (
+		vidFrames   atomic.Uint64
+		vidBytes    atomic.Uint64
+		writeUsSum  atomic.Uint64
+		writeUsMax  atomic.Uint64
+	)
+	m.workers.Go(func() {
+		ticker := time.NewTicker(1 * time.Second)
+		defer ticker.Stop()
+		idleLogged := false
+		for {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-link.Conn.Context().Done():
+				return
+			case <-ticker.C:
+				frames := vidFrames.Swap(0)
+				bytes := vidBytes.Swap(0)
+				wSum := writeUsSum.Swap(0)
+				wMax := writeUsMax.Swap(0)
+				if frames == 0 {
+					if idleLogged {
+						continue
+					}
+					idleLogged = true
+				} else {
+					idleLogged = false
+				}
+				avgMs := 0.0
+				if frames > 0 {
+					avgMs = float64(wSum) / float64(frames) / 1000.0
+				}
+				m.log.Info("[NET-PERF]",
+					"session_id", e.id,
+					"role", e.role,
+					"addr", e.addr,
+					"vid_fps", frames,
+					"vid_kbps", int64(float64(bytes)*8.0/1000.0),
+					"q_len", len(e.video),
+					"quic_wr_avg_ms", math.Round(avgMs*10)/10,
+					"quic_wr_max_ms", math.Round(float64(wMax)/100.0)/10,
+				)
+			}
+		}
+	})
 	m.workers.Go(func() {
 		failures <- link.ServeControl(func(d time.Duration) {
-			m.log.Info("quic control pong", "session_id", e.id, "rtt", d)
 			m.sink.Event(e.role, "session.stats", struct {
 				SessionID string  `json:"session_id"`
 				RTTMs     float64 `json:"rtt_ms"`
-			}{e.id, float64(d.Microseconds()) / 1000.0})
+				Addr      string  `json:"addr,omitempty"`
+			}{e.id, float64(d.Microseconds()) / 1000.0, e.addr})
+		}, func(raw json.RawMessage) {
+			var payload map[string]any
+			if err := json.Unmarshal(raw, &payload); err != nil {
+				return
+			}
+			payload["session_id"] = e.id
+			m.sink.Event(e.role, "session.control", payload)
 		})
 	})
 	if e.role == ipc.UI {
-		m.workers.Go(func() { failures <- link.ReadVideo(func(data []byte) { m.deliverVideo(e, data) }) })
+		m.workers.Go(func() {
+			failures <- link.ReadVideo(func(data []byte) {
+				vidFrames.Add(1)
+				vidBytes.Add(uint64(len(data)))
+				m.deliverVideo(e, data)
+			})
+		})
 		if link.Permission.Control && !e.viewOnly {
 			m.workers.Go(func() { failures <- writeQueued(e, e.input, func(data []byte) error { return link.WriteInput(data) }) })
 		}
 	} else {
-		m.workers.Go(func() { failures <- writeQueued(e, e.video, link.WriteVideo) })
+		m.workers.Go(func() {
+			failures <- writeQueued(e, e.video, func(data []byte) error {
+				t0 := time.Now()
+				err := link.WriteVideo(data)
+				if err == nil {
+					us := uint64(time.Since(t0).Microseconds())
+					vidFrames.Add(1)
+					vidBytes.Add(uint64(len(data)))
+					writeUsSum.Add(us)
+					for {
+						cur := writeUsMax.Load()
+						if us <= cur || writeUsMax.CompareAndSwap(cur, us) {
+							break
+						}
+					}
+				}
+				return err
+			})
+		})
 		if link.Permission.Control {
 			m.workers.Go(func() { failures <- link.ReadInput(e.ctx, func(data json.RawMessage) { m.deliverInput(e, data) }) })
 		}
 	}
+}
+
+func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
+	m.mu.Lock()
+	e := m.sessions[id]
+	var link *quicx.Session
+	if e != nil && e.role == role && e.state == Connected {
+		link = e.link
+	}
+	m.mu.Unlock()
+	if link == nil {
+		return errors.New("session not connected")
+	}
+	return link.SendControl(data)
 }
 
 func writeQueued(e *entry, queue <-chan []byte, write func([]byte) error) error {

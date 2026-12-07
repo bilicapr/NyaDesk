@@ -2,13 +2,18 @@ package quicx
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"strconv"
 	"sync"
 	"time"
 
@@ -16,29 +21,75 @@ import (
 	"nyadesk/net/internal/ipc"
 )
 
+const (
+	capBinInput    = "bin_input"
+	capDeflateCtrl = "deflate_ctrl"
+
+	binInputMouseMove   byte = 0x01
+	binInputMouseButton byte = 0x02
+	binInputKey         byte = 0x03
+	binInputWheel       byte = 0x04
+
+	deflateCtrlMinBytes = 512
+	maxDecompressedCtrl = 1 << 20
+)
+
+var supportedCaps = []string{capBinInput, capDeflateCtrl}
+
 type Permission struct {
 	View    bool `json:"view"`
 	Control bool `json:"control"`
 }
 
 type controlMessage struct {
-	Type       string      `json:"type"`
-	SessionID  string      `json:"session_id,omitempty"`
-	Password   string      `json:"password,omitempty"`
-	Permission *Permission `json:"permission,omitempty"`
-	Reason     string      `json:"reason,omitempty"`
-	Time       int64       `json:"t,omitempty"`
+	Type       string          `json:"type"`
+	SessionID  string          `json:"session_id,omitempty"`
+	Password   string          `json:"password,omitempty"`
+	Permission *Permission     `json:"permission,omitempty"`
+	Reason     string          `json:"reason,omitempty"`
+	Time       int64           `json:"t,omitempty"`
+	Data       json.RawMessage `json:"data,omitempty"`
+	Caps       []string        `json:"caps,omitempty"`
+	Compressed string          `json:"z,omitempty"`
 }
 
 type Session struct {
-	Conn       *quic.Conn
-	Permission Permission
-	client     bool
-	control    *quic.Stream
-	reader     *bufio.Reader
-	video      *quic.Stream
-	input      *quic.Stream
-	controlMu  sync.Mutex
+	Conn          *quic.Conn
+	Permission    Permission
+	client        bool
+	binInput      bool
+	deflateCtrl   bool
+	control       *quic.Stream
+	reader        *bufio.Reader
+	video         *quic.Stream
+	videoWriteBuf []byte
+	input         *quic.Stream
+	controlMu     sync.Mutex
+}
+
+func intersectCaps(offered []string) []string {
+	if len(offered) == 0 {
+		return nil
+	}
+	var out []string
+	for _, sup := range supportedCaps {
+		for _, c := range offered {
+			if c == sup {
+				out = append(out, sup)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func hasCap(caps []string, name string) bool {
+	for _, c := range caps {
+		if c == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *expected) Accept(ctx context.Context) (handshake, error) {
@@ -59,7 +110,7 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 		return nil, ErrAuth
 	}
 	stream.SetDeadline(time.Now().Add(streamTimeout))
-	if err := writeJSON(stream, controlMessage{Type: "auth", SessionID: id, Password: password}); err != nil {
+	if err := writeJSON(stream, controlMessage{Type: "auth", SessionID: id, Password: password, Caps: supportedCaps}); err != nil {
 		return nil, err
 	}
 	r := lineReader(stream)
@@ -71,7 +122,15 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 		return nil, ErrAuth
 	}
 	stream.SetDeadline(time.Time{})
-	s := &Session{Conn: c, Permission: *reply.Permission, client: true, control: stream, reader: r}
+	s := &Session{
+		Conn:        c,
+		Permission:  *reply.Permission,
+		client:      true,
+		binInput:    hasCap(reply.Caps, capBinInput),
+		deflateCtrl: hasCap(reply.Caps, capDeflateCtrl),
+		control:     stream,
+		reader:      r,
+	}
 	video, err := c.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, err
@@ -115,7 +174,8 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 		}
 		return nil, ErrAuth
 	}
-	if err := writeJSON(h.stream, controlMessage{Type: "auth_ok", Permission: &allow}); err != nil {
+	negotiated := intersectCaps(h.request.Caps)
+	if err := writeJSON(h.stream, controlMessage{Type: "auth_ok", Permission: &allow, Caps: negotiated}); err != nil {
 		return nil, err
 	}
 	h.stream.SetWriteDeadline(time.Time{})
@@ -132,7 +192,15 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 	if n, err := video.Read(unexpected[:]); n != 0 || err != io.EOF {
 		return nil, ErrAuth
 	}
-	return &Session{Conn: h.conn, Permission: allow, control: h.stream, reader: h.reader, video: video}, nil
+	return &Session{
+		Conn:        h.conn,
+		Permission:  allow,
+		binInput:    hasCap(negotiated, capBinInput),
+		deflateCtrl: hasCap(negotiated, capDeflateCtrl),
+		control:     h.stream,
+		reader:      h.reader,
+		video:       video,
+	}, nil
 }
 
 func (s *Session) Close() { s.Conn.CloseWithError(0, "session closed") }
@@ -144,18 +212,22 @@ func (s *Session) WriteVideo(data []byte) error {
 		return ipc.ErrFrameSize
 	}
 	s.video.SetWriteDeadline(time.Now().Add(streamTimeout))
-	var n [4]byte
-	binary.LittleEndian.PutUint32(n[:], uint32(len(data)))
-	if err := ipc.WriteAll(s.video, n[:]); err != nil {
-		return err
+	need := 4 + len(data)
+	if cap(s.videoWriteBuf) < need {
+		s.videoWriteBuf = make([]byte, need)
+	} else {
+		s.videoWriteBuf = s.videoWriteBuf[:need]
 	}
-	return ipc.WriteAll(s.video, data)
+	binary.LittleEndian.PutUint32(s.videoWriteBuf[:4], uint32(len(data)))
+	copy(s.videoWriteBuf[4:], data)
+	return ipc.WriteAll(s.video, s.videoWriteBuf)
 }
 
 func (s *Session) ReadVideo(deliver func([]byte)) error {
+	r := bufio.NewReaderSize(s.video, 64*1024)
 	var header [4]byte
 	for {
-		if _, err := io.ReadFull(s.video, header[:]); err != nil {
+		if _, err := io.ReadFull(r, header[:]); err != nil {
 			return err
 		}
 		n := binary.LittleEndian.Uint32(header[:])
@@ -163,7 +235,7 @@ func (s *Session) ReadVideo(deliver func([]byte)) error {
 			return ipc.ErrFrameSize
 		}
 		data := make([]byte, n)
-		if _, err := io.ReadFull(s.video, data); err != nil {
+		if _, err := io.ReadFull(r, data); err != nil {
 			return err
 		}
 		deliver(data)
@@ -174,11 +246,153 @@ type inputMessage struct {
 	Event json.RawMessage `json:"event"`
 }
 
+type wireInputEvent struct {
+	Kind   string   `json:"kind"`
+	Code   *uint16  `json:"code,omitempty"`
+	Button *uint8   `json:"button,omitempty"`
+	Down   *bool    `json:"down,omitempty"`
+	X      *float64 `json:"x,omitempty"`
+	Y      *float64 `json:"y,omitempty"`
+	Screen *uint8   `json:"screen,omitempty"`
+	DX     *float64 `json:"dx,omitempty"`
+	DY     *float64 `json:"dy,omitempty"`
+}
+
+func encodeBinaryInput(event json.RawMessage, buf *[6]byte) ([]byte, bool) {
+	var in wireInputEvent
+	if json.Unmarshal(event, &in) != nil {
+		return nil, false
+	}
+	switch in.Kind {
+	case "mouse_move":
+		if in.Screen == nil || in.X == nil || in.Y == nil {
+			return nil, false
+		}
+		x, y := *in.X, *in.Y
+		if x < 0 || x > 1 || y < 0 || y > 1 || math.IsNaN(x) || math.IsNaN(y) {
+			return nil, false
+		}
+		buf[0] = binInputMouseMove
+		buf[1] = *in.Screen
+		binary.LittleEndian.PutUint16(buf[2:4], uint16(math.Round(x*65535.0)))
+		binary.LittleEndian.PutUint16(buf[4:6], uint16(math.Round(y*65535.0)))
+		return buf[:6], true
+	case "mouse_button":
+		if in.Button == nil || *in.Button == 0 || in.Down == nil {
+			return nil, false
+		}
+		buf[0] = binInputMouseButton
+		buf[1] = *in.Button
+		if *in.Down {
+			buf[2] = 1
+		} else {
+			buf[2] = 0
+		}
+		return buf[:3], true
+	case "key":
+		if in.Code == nil || in.Down == nil {
+			return nil, false
+		}
+		buf[0] = binInputKey
+		binary.LittleEndian.PutUint16(buf[1:3], *in.Code)
+		if *in.Down {
+			buf[3] = 1
+		} else {
+			buf[3] = 0
+		}
+		return buf[:4], true
+	case "wheel":
+		if in.DX == nil || in.DY == nil {
+			return nil, false
+		}
+		dx, dy := *in.DX, *in.DY
+		if math.IsNaN(dx) || math.IsInf(dx, 0) || math.IsNaN(dy) || math.IsInf(dy, 0) ||
+			math.Trunc(dx) != dx || math.Trunc(dy) != dy ||
+			dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 {
+			return nil, false
+		}
+		buf[0] = binInputWheel
+		binary.LittleEndian.PutUint16(buf[1:3], uint16(int16(dx)))
+		binary.LittleEndian.PutUint16(buf[3:5], uint16(int16(dy)))
+		return buf[:5], true
+	default:
+		return nil, false
+	}
+}
+
+func readBinaryInput(r *bufio.Reader, tag byte) (json.RawMessage, error) {
+	switch tag {
+	case binInputMouseMove:
+		var buf [6]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return nil, err
+		}
+		x := float64(binary.LittleEndian.Uint16(buf[2:4])) / 65535.0
+		y := float64(binary.LittleEndian.Uint16(buf[4:6])) / 65535.0
+		out := make([]byte, 0, 64)
+		out = append(out, `{"kind":"mouse_move","screen":`...)
+		out = strconv.AppendUint(out, uint64(buf[1]), 10)
+		out = append(out, `,"x":`...)
+		out = strconv.AppendFloat(out, x, 'f', 6, 64)
+		out = append(out, `,"y":`...)
+		out = strconv.AppendFloat(out, y, 'f', 6, 64)
+		out = append(out, '}')
+		return out, nil
+	case binInputMouseButton:
+		var buf [3]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return nil, err
+		}
+		out := make([]byte, 0, 48)
+		out = append(out, `{"kind":"mouse_button","button":`...)
+		out = strconv.AppendUint(out, uint64(buf[1]), 10)
+		out = append(out, `,"down":`...)
+		out = strconv.AppendBool(out, buf[2] != 0)
+		out = append(out, '}')
+		return out, nil
+	case binInputKey:
+		var buf [4]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return nil, err
+		}
+		code := binary.LittleEndian.Uint16(buf[1:3])
+		out := make([]byte, 0, 40)
+		out = append(out, `{"kind":"key","code":`...)
+		out = strconv.AppendUint(out, uint64(code), 10)
+		out = append(out, `,"down":`...)
+		out = strconv.AppendBool(out, buf[3] != 0)
+		out = append(out, '}')
+		return out, nil
+	case binInputWheel:
+		var buf [5]byte
+		if _, err := io.ReadFull(r, buf[:]); err != nil {
+			return nil, err
+		}
+		dx := int16(binary.LittleEndian.Uint16(buf[1:3]))
+		dy := int16(binary.LittleEndian.Uint16(buf[3:5]))
+		out := make([]byte, 0, 44)
+		out = append(out, `{"kind":"wheel","dx":`...)
+		out = strconv.AppendInt(out, int64(dx), 10)
+		out = append(out, `,"dy":`...)
+		out = strconv.AppendInt(out, int64(dy), 10)
+		out = append(out, '}')
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unknown binary input tag 0x%02x", tag)
+	}
+}
+
 func (s *Session) WriteInput(event json.RawMessage) error {
 	if !s.client || !s.Permission.Control || s.input == nil {
 		return ErrAuth
 	}
 	s.input.SetWriteDeadline(time.Now().Add(streamTimeout))
+	if s.binInput {
+		var buf [6]byte
+		if frame, ok := encodeBinaryInput(event, &buf); ok {
+			return ipc.WriteAll(s.input, frame)
+		}
+	}
 	return writeJSON(s.input, inputMessage{event})
 }
 
@@ -192,12 +406,64 @@ func (s *Session) ReadInput(ctx context.Context, deliver func(json.RawMessage)) 
 	}
 	r := lineReader(stream)
 	for {
+		b, err := r.Peek(1)
+		if err != nil {
+			return err
+		}
+		if s.binInput && b[0] >= binInputMouseMove && b[0] <= binInputWheel {
+			raw, err := readBinaryInput(r, b[0])
+			if err != nil {
+				return err
+			}
+			deliver(raw)
+			continue
+		}
 		var in inputMessage
 		if err := readJSON(r, &in); err != nil {
 			return err
 		}
 		deliver(in.Event)
 	}
+}
+
+func compressControl(data []byte) (string, bool) {
+	if len(data) < deflateCtrlMinBytes {
+		return "", false
+	}
+	var buf bytes.Buffer
+	fw, err := flate.NewWriter(&buf, flate.BestSpeed)
+	if err != nil {
+		return "", false
+	}
+	if _, err := fw.Write(data); err != nil {
+		_ = fw.Close()
+		return "", false
+	}
+	if err := fw.Close(); err != nil {
+		return "", false
+	}
+	b64 := base64.StdEncoding.EncodeToString(buf.Bytes())
+	if len(b64) >= len(data) {
+		return "", false
+	}
+	return b64, true
+}
+
+func decompressControl(b64 string) (json.RawMessage, error) {
+	compressed, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return nil, err
+	}
+	fr := flate.NewReader(bytes.NewReader(compressed))
+	defer fr.Close()
+	raw, err := io.ReadAll(io.LimitReader(fr, maxDecompressedCtrl+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) == 0 || len(raw) > maxDecompressedCtrl {
+		return nil, ipc.ErrFrameSize
+	}
+	return json.RawMessage(raw), nil
 }
 
 func (s *Session) writeControl(m controlMessage) error {
@@ -207,15 +473,57 @@ func (s *Session) writeControl(m controlMessage) error {
 	return writeJSON(s.control, m)
 }
 
-// ServeControl responds to application heartbeats on stream 0. An immediate
-// client heartbeat also exercises the already-authorized bidirectional stream.
-func (s *Session) ServeControl(onPong func(time.Duration)) error {
-	var sent time.Time
+// SendControl sends an application control payload (quality, monitor switch,
+// lock screen, clipboard, etc.) over stream 0 to the remote peer.
+func (s *Session) SendControl(data json.RawMessage) error {
+	if s.deflateCtrl {
+		if b64, ok := compressControl(data); ok {
+			return s.writeControl(controlMessage{Type: "control_z", Compressed: b64})
+		}
+	}
+	return s.writeControl(controlMessage{Type: "control", Data: data})
+}
+
+// ServeControl responds to application heartbeats and forwards control messages
+// on stream 0. On the client side it also sends periodic pings every second so
+// live RTT measurements stay fresh throughout the session.
+func (s *Session) ServeControl(onPong func(time.Duration), onControl func(json.RawMessage)) error {
+	var (
+		pingMu sync.Mutex
+		sent   time.Time
+		sentMs int64
+		stop   = make(chan struct{})
+	)
+	defer close(stop)
+	sendPing := func() error {
+		now := time.Now()
+		ms := now.UnixMilli()
+		pingMu.Lock()
+		sent = now
+		sentMs = ms
+		pingMu.Unlock()
+		return s.writeControl(controlMessage{Type: "ping", Time: ms})
+	}
 	if s.client {
-		sent = time.Now()
-		if err := s.writeControl(controlMessage{Type: "ping", Time: sent.UnixMilli()}); err != nil {
+		if err := sendPing(); err != nil {
 			return err
 		}
+		go func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-s.Conn.Context().Done():
+					return
+				case <-ticker.C:
+					if err := sendPing(); err != nil {
+						return
+					}
+				}
+			}
+		}()
 	}
 	for {
 		var msg controlMessage
@@ -228,9 +536,26 @@ func (s *Session) ServeControl(onPong func(time.Duration)) error {
 				return err
 			}
 		case "pong":
-			if !sent.IsZero() && msg.Time == sent.UnixMilli() {
-				onPong(time.Since(sent))
+			pingMu.Lock()
+			if !sent.IsZero() && msg.Time == sentMs {
+				d := time.Since(sent)
 				sent = time.Time{}
+				pingMu.Unlock()
+				if onPong != nil {
+					onPong(d)
+				}
+			} else {
+				pingMu.Unlock()
+			}
+		case "control":
+			if onControl != nil && len(msg.Data) > 0 {
+				onControl(msg.Data)
+			}
+		case "control_z":
+			if onControl != nil && msg.Compressed != "" {
+				if raw, err := decompressControl(msg.Compressed); err == nil {
+					onControl(raw)
+				}
 			}
 		}
 	}

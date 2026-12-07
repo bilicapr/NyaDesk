@@ -66,6 +66,7 @@ func Listen(family string, port int) (*Socket, error) {
 	if err != nil {
 		return nil, err
 	}
+	tuneUDPBuffers(conn)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Socket{
 		Transport: &quic.Transport{Conn: conn}, Family: family, conn: conn,
@@ -83,6 +84,15 @@ func Listen(family string, port int) (*Socket, error) {
 	}
 	go s.read(ctx)
 	return s, nil
+}
+
+func tuneUDPBuffers(conn *net.UDPConn) {
+	if err := conn.SetReadBuffer(4 << 20); err != nil {
+		_ = conn.SetReadBuffer(2 << 20)
+	}
+	if err := conn.SetWriteBuffer(4 << 20); err != nil {
+		_ = conn.SetWriteBuffer(2 << 20)
+	}
 }
 
 func (s *Socket) Close() {
