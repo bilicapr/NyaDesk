@@ -1,6 +1,6 @@
-# NyaDesk Protocol v0.1
+# NyaDesk Protocol v0.2
 
-Status: **frozen for M0**。三端（Go / Rust / C++）按本文档实现，改动需同步更新本文件与版本号。
+Status: **updated for v0.2 (backward-compatible with proto=1)**。三端（Go / Rust / C++）按本文档实现，改动需同步更新本文件与版本号。
 
 ## 1. 约定
 
@@ -68,23 +68,31 @@ role（ui/host）关联。
 | method | params | result |
 |---|---|---|
 | `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
-| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, server_connected, udp_addr?}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, enable_relay, relay_url, pairing_code, pairing_expires_at, server_connected}` |
 | `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
 | `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
-| `session.connect` | `{device_id, password?, mode:"view"\|"control"}` | `{session_id}` |
+| `session.connect` | `{device_id, password?, pairing_code?, mode:"view"\|"control"}` | `{session_id}` |
 | `session.accept` | `{session_id, allow:{view:bool, control:bool}}` | `{}` |
 | `session.reject` | `{session_id, reason}` | `{}` |
 | `session.close` | `{session_id}` | `{}` |
-| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool}` | `{}` |
+| `session.control` | `{session_id, action, ...}`（画质、切屏、锁屏、剪贴板、`force_idr` 等） | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, enable_relay?:bool, relay_url?:string}` | `{}` |
 
 事件：
 
 | event | data |
 |---|---|
-| `session.state` | `{session_id, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic", addr?, error?}` |
+| `session.state` | `{session_id, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic"\|"relay", addr?, error?, recoverable?:bool}` |
 | `session.permission` | `{session_id, view:bool, control:bool}` |
-| `session.incoming` | `{session_id, from_device_id, fingerprint, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec}`（host 侧收到连接请求；策略与画质是本机 net 设置，host 未用命令行显式指定时采用） |
+| `session.incoming` | `{session_id, from_device_id, from_name?, from_platform?, from_public_ip?, fingerprint, auto_accept, requires_approval, has_pairing_code, allow_control, fps, bitrate_kbps, resolution, codec}`（host 与需要审批时的本机 ui 侧收到连接请求） |
+| `session.approved` | `{session_id, allow:{view:bool, control:bool}}`（由本机 UI 审批通过时通知 host） |
+| `session.stats` | `{session_id, rtt_ms:number, addr?, transport?}`（每秒更新实时 RTT） |
+| `session.net_feedback` | `{session_id, rtt_ms:number, write_ms:number, video_queue_len:int, dropped:uint64, congested:bool}`（`nyadesk-net` 定期及拥塞时推给 `host` 控制管驱动 ABR） |
+| `session.control` | `{session_id, action, ...}`（对端或本地网络层转发的控制指令，含 `force_idr`） |
+| `pairing.updated` | `{code:"123456", expires_at:ms}` |
+| `device.status` | `{online:bool, error?:string}` |
 | `device.online` | `{device_id, online:bool}` |
+| `network.changed` | `{ok:true}`（本机网卡 IP 变化时触发） |
 | `error` | `{code, message}` |
 
 ### 2.2 输入事件（type 3，JSON）
@@ -108,13 +116,23 @@ role（ui/host）关联。
 ```
 u64 session_id      # net 分配的会话内部 id（host/ui 侧与 session 对应）
 u64 seq             # 帧序号，单调递增
-u8  flags           # bit0 keyframe, bit1 config(SPS/PPS), bit2 screen_changed
+u8  flags           # 位定义见下表（100% 向后兼容）
 u8  screen          # 屏幕序号
 u16 width
 u16 height
 u64 pts_us
-u8  nal[...]        # Annex-B H.264 access unit
+u8  nal[...]        # Annex-B H.264 / HEVC / AV1 access unit
 ```
+
+`flags`（偏移 16，`u8`）位定义：
+
+- `bit 0 (0x01)`：`FLAG_KEYFRAME` (IDR)
+- `bit 1 (0x02)`：`FLAG_CONFIG` (含 SPS/PPS/VPS)
+- `bit 2 (0x04)`：`FLAG_SCREEN_CHANGED`
+- `bits 3..4 (mask 0x18, shift 3)`：`CODEC_ID`：`0`=legacy/auto, `1`=H.264, `2`=HEVC, `3`=AV1
+- `bit 5 (0x20)`：`FLAG_COLOR_BT709`（`0`=BT.601, `1`=BT.709）
+- `bit 6 (0x40)`：`FLAG_COLOR_FULL_RANGE`（`0`=Limited, `1`=Full）
+- `bit 7 (0x80)`：reserved (0)
 
 ## 3. 信令（Cloudflare Worker）
 
@@ -130,6 +148,7 @@ u8  nal[...]        # Annex-B H.264 access unit
 | POST | `/v1/pairings/lookup` | `{code}` | `{device_id, fingerprint, online:bool}` |
 | POST | `/v1/token/revoke` | `{}` | `{ok:true}` |
 | GET | `/v1/ws` | `Authorization: Bearer` | WebSocket upgrade |
+| GET | `/v1/relay` | `Authorization: Bearer` + `?session_id=<id>&role=client\|host&peer=<device_id>` | WebSocket binary relay upgrade（对称 NAT 兜底承载端到端加密 QUIC 包，单帧 ≤ 4 KiB） |
 | GET | `/v1/health` | - | `{ok:true, version}` |
 
 签名消息：`NyaDesk-register:<device_id>:<challenge_b64>`，Ed25519，Base64。
@@ -148,9 +167,12 @@ u8  nal[...]        # Annex-B H.264 access unit
 {"type":"signal","to":"<device_id>","payload":{"kind":"offer","session_id":"...","candidates":[],"cert_fingerprint":"...","password_required":false}}
 {"type":"signal","to":"<device_id>","payload":{"kind":"answer","session_id":"...","candidates":[],"cert_fingerprint":"..."}}
 {"type":"signal","to":"<device_id>","payload":{"kind":"candidate","session_id":"...","candidate":{"addr":"...","family":"ipv4","type":"srflx"}}}
+{"type":"signal","to":"<device_id>","payload":{"kind":"relay","session_id":"..."}}
 {"type":"signal","to":"<device_id>","payload":{"kind":"reject","session_id":"...","reason":"..."}}
 {"type":"ping","t":0}
 ```
+
+> 注：WebSocket 心跳固定发送字面量 `{"type":"ping","t":0}` 以命中 Cloudflare Durable Object WebSocket Hibernation 自动响应（`{"type":"pong","t":0}`），避免唤醒休眠 DO。配对码 `PairingDO` 按首位数字（`shard-0`..`shard-9`）分片以水平扩展。
 
 服务端 → 客户端：
 
@@ -200,23 +222,29 @@ u8  nal[...]        # Annex-B H.264 access unit
 控制流首条消息：
 
 ```json
-{"type":"auth","session_id":"...","password":"..."}
+{"type":"auth","session_id":"...","password":"...","caps":["bin_input","deflate_ctrl"]}
 ```
 
 被控端回复：
 
 ```json
-{"type":"auth_ok","permission":{"view":true,"control":true}}
+{"type":"auth_ok","permission":{"view":true,"control":true},"caps":["bin_input","deflate_ctrl"]}
 {"type":"auth_fail","reason":"..."}
 ```
 
 `permission.control=false` 时仅传输视频，输入流不创建。
+
+- **能力协商（`caps`）**：
+  - `bin_input`：流 8 上支持紧凑二进制输入帧（`0x01` mouse_move 6B、`0x02` mouse_button 3B、`0x03` key 4B、`0x04` wheel 5B），复杂/浮点/文本事件自动回退 JSON 行。
+  - `deflate_ctrl`：流 0 上 ≥ 512 字节的控制消息可用 raw deflate + base64 封装为 `{"type":"control_z","z":"..."}`（解压上限 1 MiB）。
+- **流 0 心跳与 RTT 回传**：客户端每秒发送 `{"type":"ping","t":<ms>,"rtt_ms":<last_rtt_ms>}`，服务端回 `{"type":"pong","t":<ms>}` 并同步获取实时 `rtt_ms` 用于驱动 `session.net_feedback` ABR。
+- **对称 NAT Relay 兜底**：直连 UDP 打洞或拨号失败时，控制端发送 `kind:"relay"` 信令，双方连接 `/v1/relay` 建立二进制 WebSocket 隧道并作为 `net.PacketConn` 运行完全相同的端到端 TLS 1.3 + SPKI 钉扎 QUIC 会话（`transport:"relay"`）。
 
 ## 5. 错误码
 
 - 信令/授权：`AUTH_FAILED`, `PAIR_CODE_INVALID`, `PAIR_CODE_EXPIRED`, `DEVICE_OFFLINE`,
   `SIGNAL_REJECTED`, `RATE_LIMITED`, `PROTO_UNSUPPORTED`, `TOKEN_INVALID`
 - 网络：`CANDIDATES_EMPTY`, `PROBE_TIMEOUT`, `QUIC_HANDSHAKE_FAILED`,
-  `PEER_IDENTITY_MISMATCH`, `RELAY_UNAVAILABLE`
+  `PEER_IDENTITY_MISMATCH`, `RELAY_UNAVAILABLE`, `QUIC_WRITE_TIMEOUT`, `NETWORK_LOST`
 - 媒体/输入：`CAPTURE_FAILED`, `ENCODE_FAILED`, `DECODE_FAILED`, `PERMISSION_DENIED`,
   `NOT_SUPPORTED`
