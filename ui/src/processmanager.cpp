@@ -5,6 +5,8 @@
 #include <QFileInfo>
 #include <QProcessEnvironment>
 
+#include "debuglog.h"
+
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -21,7 +23,9 @@ QString ProcessManager::findExecutable(const QString &name) {
     // Installed layout keeps helper executables under bin\ next to the UI.
     candidates << QDir(appDir).filePath(QStringLiteral("bin/") + name);
     candidates << QDir(appDir).filePath(name);
-    // Development layout: <repo>/build/ui/Debug -> <repo>/target/debug.
+    // Development layout: prefer release binaries when available, then debug.
+    candidates << QDir(appDir).filePath(QStringLiteral("../../../target/release/") + name);
+    candidates << QDir(appDir).filePath(QStringLiteral("../../../../target/release/") + name);
     candidates << QDir(appDir).filePath(QStringLiteral("../../../target/debug/") + name);
     candidates << QDir(appDir).filePath(QStringLiteral("../../../../target/debug/") + name);
     for (const QString &candidate : candidates) {
@@ -55,29 +59,54 @@ bool ProcessManager::start(const QString &profile) {
                            environment.value(QStringLiteral("PATH")));
 
     m_net = new QProcess(this);
+    m_net->setProcessChannelMode(QProcess::MergedChannels);
     m_net->setProcessEnvironment(environment);
     m_net->setProgram(net);
     m_net->setArguments({QStringLiteral("--profile"), profile});
     m_net->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
+    connect(m_net, &QProcess::readyReadStandardOutput, this, [this] {
+        if (m_net)
+            DebugLog::instance()->appendProcessOutput(QStringLiteral("NET"), m_net->readAllStandardOutput());
+    });
+    connect(m_net, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [](int code, QProcess::ExitStatus status) {
+                DebugLog::instance()->append(
+                    QStringLiteral("NET"), QStringLiteral("WARN"),
+                    QStringLiteral("nyadesk-net exited (code=%1, status=%2)").arg(code).arg(int(status)));
+            });
+    DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                 QStringLiteral("Starting nyadesk-net: %1").arg(net));
     m_net->start();
-    if (!m_net->waitForStarted(3000)) {
-        m_lastError = QStringLiteral("启动 nyadesk-net 失败：%1").arg(m_net->errorString());
-        m_net->deleteLater();
-        m_net = nullptr;
-        return false;
-    }
 
     const QString host = findExecutable(QStringLiteral("nyadesk-host.exe"));
     if (!host.isEmpty()) {
         m_host = new QProcess(this);
+        m_host->setProcessChannelMode(QProcess::MergedChannels);
         m_host->setProcessEnvironment(environment);
         m_host->setProgram(host);
         // No --auto-accept / --mode here: the host follows the UI policy
         // forwarded by the daemon (allow remote assistance / keyboard).
         m_host->setArguments({QStringLiteral("--profile"), profile});
         m_host->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
+        connect(m_host, &QProcess::readyReadStandardOutput, this, [this] {
+            if (m_host)
+                DebugLog::instance()->appendProcessOutput(QStringLiteral("HOST"), m_host->readAllStandardOutput());
+        });
+        connect(m_host, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+                [](int code, QProcess::ExitStatus status) {
+                    DebugLog::instance()->append(
+                        QStringLiteral("HOST"), QStringLiteral("WARN"),
+                        QStringLiteral("nyadesk-host exited (code=%1, status=%2)").arg(code).arg(int(status)));
+                });
+        DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                     QStringLiteral("Starting nyadesk-host: %1").arg(host));
         m_host->start();
-        m_host->waitForStarted(3000);
+    }
+
+    if (!m_net->waitForStarted(1500)) {
+        m_lastError = QStringLiteral("启动 nyadesk-net 失败：%1").arg(m_net->errorString());
+        stop();
+        return false;
     }
     m_managed = true;
     return true;

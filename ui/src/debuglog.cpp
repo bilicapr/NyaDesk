@@ -1,0 +1,667 @@
+#include "debuglog.h"
+#include "icons.h"
+
+#include <QApplication>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QColor>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileDialog>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QRegularExpression>
+#include <QScrollBar>
+#include <QStandardPaths>
+#include <QTextCursor>
+#include <QTextStream>
+#include <QVBoxLayout>
+
+namespace {
+
+constexpr int kMaxDebugEntries = 4000;
+QtMessageHandler g_prevQtHandler = nullptr;
+
+void qtDebugMessageHandler(QtMsgType type, const QMessageLogContext &ctx,
+                           const QString &msg) {
+    QString level = QStringLiteral("INFO");
+    switch (type) {
+    case QtDebugMsg: level = QStringLiteral("DEBUG"); break;
+    case QtInfoMsg: level = QStringLiteral("INFO"); break;
+    case QtWarningMsg: level = QStringLiteral("WARN"); break;
+    case QtCriticalMsg:
+    case QtFatalMsg: level = QStringLiteral("ERR"); break;
+    }
+    DebugLog::instance()->append(QStringLiteral("UI"), level, msg);
+    if (g_prevQtHandler)
+        g_prevQtHandler(type, ctx, msg);
+}
+
+QString escapeHtml(const QString &s) {
+    QString out = s;
+    out.replace(QLatin1Char('&'), QStringLiteral("&amp;"));
+    out.replace(QLatin1Char('<'), QStringLiteral("&lt;"));
+    out.replace(QLatin1Char('>'), QStringLiteral("&gt;"));
+    return out;
+}
+
+} // namespace
+
+QString DebugEntry::formatted() const {
+    return QStringLiteral("[%1] [%2] [%3] %4").arg(time, source, level, message);
+}
+
+DebugLog *DebugLog::instance() {
+    static DebugLog *s_instance = new DebugLog();
+    return s_instance;
+}
+
+void DebugLog::installQtHandler() {
+    if (!g_prevQtHandler)
+        g_prevQtHandler = qInstallMessageHandler(qtDebugMessageHandler);
+}
+
+void DebugLog::showDialog(QWidget *parent) {
+    auto *log = instance();
+    if (!log->m_dialog) {
+        log->m_dialog = new DebugDialog(parent);
+        log->m_dialog->setAttribute(Qt::WA_DeleteOnClose);
+    }
+    log->m_dialog->show();
+    log->m_dialog->raise();
+    log->m_dialog->activateWindow();
+}
+
+DebugLog::DebugLog(QObject *parent) : QObject(parent) {
+    qRegisterMetaType<DebugEntry>("DebugEntry");
+}
+
+QString DebugLog::stripAnsi(const QString &s) {
+    static const QRegularExpression kAnsiRe(QStringLiteral("\x1b\\[[0-9;]*[A-Za-z]"));
+    QString out = s;
+    out.remove(kAnsiRe);
+    return out;
+}
+
+QString DebugLog::detectLevel(const QString &line) {
+    if (line.contains(QStringLiteral(" ERROR ")) || line.contains(QStringLiteral("level=ERROR")) ||
+        line.contains(QStringLiteral(" ERR ")) || line.contains(QStringLiteral("failed"), Qt::CaseInsensitive))
+        return QStringLiteral("ERR");
+    if (line.contains(QStringLiteral(" WARN ")) || line.contains(QStringLiteral("level=WARN")) ||
+        line.contains(QStringLiteral("dropped"), Qt::CaseInsensitive) ||
+        line.contains(QStringLiteral("expired"), Qt::CaseInsensitive))
+        return QStringLiteral("WARN");
+    if (line.contains(QStringLiteral(" DEBUG ")) || line.contains(QStringLiteral("level=DEBUG")))
+        return QStringLiteral("DEBUG");
+    return QStringLiteral("INFO");
+}
+
+void DebugLog::append(const QString &source, const QString &level, const QString &message) {
+    const QString cleaned = stripAnsi(message).trimmed();
+    if (cleaned.isEmpty())
+        return;
+
+    DebugEntry entry;
+    entry.time = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss.zzz"));
+    entry.source = source;
+    entry.level = level;
+    entry.message = cleaned;
+
+    {
+        QMutexLocker lock(&m_mutex);
+        while (static_cast<int>(m_entries.size()) >= kMaxDebugEntries)
+            m_entries.pop_front();
+        m_entries.push_back(entry);
+    }
+    emit entryAdded(entry);
+}
+
+void DebugLog::appendProcessOutput(const QString &source, const QByteArray &chunk) {
+    if (chunk.isEmpty())
+        return;
+    QStringList completedLines;
+    {
+        QMutexLocker lock(&m_mutex);
+        QString &buf = m_lineBuffers[source];
+        buf.append(QString::fromUtf8(chunk));
+        buf.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        buf.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        int nl = -1;
+        while ((nl = buf.indexOf(QLatin1Char('\n'))) >= 0) {
+            completedLines.append(buf.left(nl));
+            buf.remove(0, nl + 1);
+        }
+        if (buf.size() > 8192) {
+            completedLines.append(buf);
+            buf.clear();
+        }
+    }
+    for (const QString &raw : completedLines) {
+        const QString line = stripAnsi(raw).trimmed();
+        if (line.isEmpty())
+            continue;
+        const QString src = line.contains(QStringLiteral("-PERF]")) ? QStringLiteral("PERF") : source;
+        append(src, detectLevel(line), line);
+    }
+}
+
+void DebugLog::updateUiPerf(const UiPerfSnapshot &snap) {
+    {
+        QMutexLocker lock(&m_mutex);
+        m_uiPerf = snap;
+        m_uiPerf.valid = true;
+    }
+    const QString line = QStringLiteral(
+        "[UI-PERF] rx=%1fps dec=%2fps loss=%3% (lost=%4/%5) idr=%6 rate=%7kbps avg=%8KB "
+        "rtt=%9ms dec=%10/%11ms fail=%12 q=%13 drop(kf=%14,ovf=%15) %16 %17 %18%19")
+        .arg(snap.rxFps, 0, 'f', 1)
+        .arg(snap.decFps, 0, 'f', 1)
+        .arg(snap.lossPct, 0, 'f', 1)
+        .arg(snap.lostFrames)
+        .arg(snap.rxFrames + snap.lostFrames)
+        .arg(snap.idrCount)
+        .arg(qRound(snap.kbps))
+        .arg(snap.avgFrameKb, 0, 'f', 1)
+        .arg(snap.rttMs >= 0.0 ? QString::number(qRound(snap.rttMs)) : QStringLiteral("--"))
+        .arg(snap.decAvgMs, 0, 'f', 1)
+        .arg(snap.decMaxMs, 0, 'f', 1)
+        .arg(snap.decFailCount)
+        .arg(snap.queueLen)
+        .arg(snap.dropKfCount)
+        .arg(snap.dropOvfCount)
+        .arg(snap.hwDecode ? QStringLiteral("HW") : QStringLiteral("SW"),
+             snap.codec,
+             snap.resolution,
+             snap.remoteAddr.isEmpty() ? QString()
+                                       : QStringLiteral(" addr=%1").arg(snap.remoteAddr));
+    const QString lvl = (snap.lossPct > 1.0 || snap.decFailCount > 0 || snap.dropOvfCount > 0)
+                            ? QStringLiteral("WARN")
+                            : QStringLiteral("INFO");
+    append(QStringLiteral("PERF"), lvl, line);
+    emit perfUpdated();
+}
+
+void DebugLog::updateHostPerf(const QJsonObject &data) {
+    HostPerfSnapshot s;
+    s.valid = true;
+    s.capFps = data.value(QStringLiteral("cap_fps")).toDouble();
+    s.capIdle = static_cast<quint64>(data.value(QStringLiteral("cap_idle")).toInteger());
+    s.capAvgMs = data.value(QStringLiteral("cap_ms_avg")).toDouble();
+    s.capMaxMs = data.value(QStringLiteral("cap_ms_max")).toDouble();
+    s.encFps = data.value(QStringLiteral("enc_fps")).toDouble();
+    s.encSkip = static_cast<quint64>(data.value(QStringLiteral("enc_skip")).toInteger());
+    s.encIdr = static_cast<quint64>(data.value(QStringLiteral("enc_idr")).toInteger());
+    s.encAvgMs = data.value(QStringLiteral("enc_ms_avg")).toDouble();
+    s.encMaxMs = data.value(QStringLiteral("enc_ms_max")).toDouble();
+    s.encHw = data.value(QStringLiteral("enc_hw")).toBool();
+    s.encCodec = data.value(QStringLiteral("enc_codec")).toString();
+    s.width = data.value(QStringLiteral("width")).toInt();
+    s.height = data.value(QStringLiteral("height")).toInt();
+    s.targetFps = data.value(QStringLiteral("target_fps")).toInt();
+    s.targetKbps = data.value(QStringLiteral("target_kbps")).toInt();
+    const int abrRaw = data.value(QStringLiteral("abr_kbps")).toInt(0);
+    s.abrKbps = abrRaw > 0 ? abrRaw : s.targetKbps;
+    s.txFps = data.value(QStringLiteral("tx_fps")).toDouble();
+    s.txKbps = data.value(QStringLiteral("tx_kbps")).toDouble();
+    s.qWaitMs = static_cast<quint64>(data.value(QStringLiteral("q_wait_ms")).toInteger());
+    s.qWaitTimeout = static_cast<quint64>(data.value(QStringLiteral("q_wait_timeout")).toInteger());
+    s.qDrop = static_cast<quint64>(data.value(QStringLiteral("q_drop")).toInteger());
+    s.qDropFull = static_cast<quint64>(data.value(QStringLiteral("q_drop_full")).toInteger());
+    s.qDropAge = static_cast<quint64>(data.value(QStringLiteral("q_drop_age")).toInteger());
+    s.qDropIdr = static_cast<quint64>(data.value(QStringLiteral("q_drop_idr")).toInteger());
+    s.qPending = data.value(QStringLiteral("q_pending")).toInt();
+    s.ipcAvgMs = data.value(QStringLiteral("ipc_ms_avg")).toDouble();
+    s.ipcMaxMs = data.value(QStringLiteral("ipc_ms_max")).toDouble();
+    s.lastSeq = static_cast<quint64>(data.value(QStringLiteral("last_seq")).toInteger());
+
+    {
+        QMutexLocker lock(&m_mutex);
+        m_hostPerf = s;
+    }
+
+    const QString abrSuffix =
+        (s.abrKbps > 0 && s.abrKbps != s.targetKbps)
+            ? QStringLiteral(" abr=%1kbps").arg(s.abrKbps)
+            : QString();
+    const QString line = QStringLiteral(
+        "[REMOTE-HOST] cap=%1fps(idle=%2,ms=%3/%4) enc=%5fps(skip=%6,idr=%7,ms=%8/%9,%10,%11,%12x%13) "
+        "tx=%14fps(%15kbps%26) q(wait=%16ms,to=%17,drop=%18[full=%19,age=%20,idr=%21],pend=%22) ipc=%23/%24ms seq=%25")
+        .arg(s.capFps, 0, 'f', 1)
+        .arg(s.capIdle)
+        .arg(s.capAvgMs, 0, 'f', 1)
+        .arg(s.capMaxMs, 0, 'f', 1)
+        .arg(s.encFps, 0, 'f', 1)
+        .arg(s.encSkip)
+        .arg(s.encIdr)
+        .arg(s.encAvgMs, 0, 'f', 1)
+        .arg(s.encMaxMs, 0, 'f', 1)
+        .arg(s.encHw ? QStringLiteral("HW") : QStringLiteral("SW"), s.encCodec)
+        .arg(s.width)
+        .arg(s.height)
+        .arg(s.txFps, 0, 'f', 1)
+        .arg(qRound(s.txKbps))
+        .arg(s.qWaitMs)
+        .arg(s.qWaitTimeout)
+        .arg(s.qDrop)
+        .arg(s.qDropFull)
+        .arg(s.qDropAge)
+        .arg(s.qDropIdr)
+        .arg(s.qPending)
+        .arg(s.ipcAvgMs, 0, 'f', 1)
+        .arg(s.ipcMaxMs, 0, 'f', 1)
+        .arg(s.lastSeq)
+        .arg(abrSuffix);
+    const QString lvl = (s.qDrop > 0 || s.encSkip > 0 || s.qWaitTimeout > 2)
+                            ? QStringLiteral("WARN")
+                            : QStringLiteral("INFO");
+    append(QStringLiteral("REMOTE"), lvl, line);
+    emit perfUpdated();
+}
+
+void DebugLog::resetSessionPerf() {
+    {
+        QMutexLocker lock(&m_mutex);
+        m_uiPerf = UiPerfSnapshot{};
+        m_hostPerf = HostPerfSnapshot{};
+    }
+    emit perfUpdated();
+}
+
+QVector<DebugEntry> DebugLog::entries() const {
+    QMutexLocker lock(&m_mutex);
+    QVector<DebugEntry> out;
+    out.reserve(static_cast<qsizetype>(m_entries.size()));
+    for (const DebugEntry &e : m_entries)
+        out.push_back(e);
+    return out;
+}
+
+int DebugLog::entryCount() const {
+    QMutexLocker lock(&m_mutex);
+    return static_cast<int>(m_entries.size());
+}
+
+UiPerfSnapshot DebugLog::uiPerf() const {
+    QMutexLocker lock(&m_mutex);
+    return m_uiPerf;
+}
+
+HostPerfSnapshot DebugLog::hostPerf() const {
+    QMutexLocker lock(&m_mutex);
+    return m_hostPerf;
+}
+
+QString DebugLog::dumpAllText() const {
+    QMutexLocker lock(&m_mutex);
+    QString out;
+    out.reserve(static_cast<qsizetype>(m_entries.size()) * 96);
+    out += QStringLiteral("=== NyaDesk Debug Log (%1) ===\n")
+               .arg(QDateTime::currentDateTime().toString(Qt::ISODate));
+    for (const DebugEntry &e : m_entries) {
+        out += e.formatted();
+        out += QLatin1Char('\n');
+    }
+    return out;
+}
+
+void DebugLog::clear() {
+    {
+        QMutexLocker lock(&m_mutex);
+        m_entries.clear();
+    }
+    emit cleared();
+}
+
+// ============================================================================
+// DebugDialog
+// ============================================================================
+
+DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
+    setWindowTitle(QStringLiteral("NyaDesk 调试日志与性能诊断"));
+    resize(980, 660);
+    setStyleSheet(QStringLiteral(
+        "QDialog { background: #0f131a; color: #e6edf3; }"
+        "QLabel#perfCard { background: #161b24; border: 1px solid #262e3d; border-radius: 8px; "
+        "  padding: 10px 12px; color: #dbe4ef; font-family: 'MiSans', 'Microsoft YaHei UI', sans-serif; font-size: 12px; }"
+        "QPushButton { background: #1e2532; color: #dbe4ef; border: 1px solid #2f394a; "
+        "  border-radius: 6px; padding: 5px 11px; font-size: 12px; }"
+        "QPushButton:hover { background: #283244; border-color: #425068; }"
+        "QPushButton:checked { background: #2563eb; border-color: #3b82f6; color: #ffffff; }"
+        "QPushButton#accentBtn { background: #1d4ed8; border-color: #3b82f6; color: #ffffff; }"
+        "QPushButton#accentBtn:hover { background: #2563eb; }"
+        "QLineEdit { background: #161b24; color: #e6edf3; border: 1px solid #2a3342; "
+        "  border-radius: 6px; padding: 5px 10px; font-size: 12px; }"
+        "QCheckBox { color: #9fb0c7; font-size: 12px; spacing: 6px; }"
+        "QPlainTextEdit { background: #0a0d12; color: #d4dce7; border: 1px solid #232b38; "
+        "  border-radius: 8px; font-family: 'Cascadia Mono', 'Consolas', 'MiSans', monospace; font-size: 12px; }"));
+
+    auto *root = new QVBoxLayout(this);
+    root->setContentsMargins(14, 12, 14, 12);
+    root->setSpacing(10);
+
+    // --- Top Live Pipeline Diagnostic Cards ---
+    auto *cardsRow = new QHBoxLayout();
+    cardsRow->setSpacing(10);
+
+    m_uiCard = new QLabel(this);
+    m_uiCard->setObjectName(QStringLiteral("perfCard"));
+    m_uiCard->setTextFormat(Qt::RichText);
+    m_uiCard->setWordWrap(true);
+    m_uiCard->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    cardsRow->addWidget(m_uiCard, 1);
+
+    m_hostCard = new QLabel(this);
+    m_hostCard->setObjectName(QStringLiteral("perfCard"));
+    m_hostCard->setTextFormat(Qt::RichText);
+    m_hostCard->setWordWrap(true);
+    m_hostCard->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    cardsRow->addWidget(m_hostCard, 1);
+
+    root->addLayout(cardsRow);
+
+    // --- Filter & Search Bar ---
+    auto *filterRow = new QHBoxLayout();
+    filterRow->setSpacing(6);
+
+    struct FilterDef {
+        const char *id;
+        const char *label;
+    };
+    const FilterDef filters[] = {
+        {"ALL", "全部"},
+        {"PERF", "性能诊断"},
+        {"WARN", "警告 / 错误"},
+        {"UI", "UI"},
+        {"NET", "NET"},
+        {"HOST", "本机 HOST"},
+        {"REMOTE", "远端 HOST"},
+    };
+    for (const auto &f : filters) {
+        auto *btn = new QPushButton(QString::fromUtf8(f.label), this);
+        btn->setCheckable(true);
+        btn->setChecked(QString::fromLatin1(f.id) == m_activeFilter);
+        btn->setCursor(Qt::PointingHandCursor);
+        btn->setProperty("filterId", QString::fromLatin1(f.id));
+        connect(btn, &QPushButton::clicked, this, [this, btn] {
+            m_activeFilter = btn->property("filterId").toString();
+            for (QPushButton *other : m_filterButtons)
+                other->setChecked(other == btn);
+            rebuildLogView();
+        });
+        m_filterButtons.push_back(btn);
+        filterRow->addWidget(btn);
+    }
+
+    m_searchEdit = new QLineEdit(this);
+    m_searchEdit->setPlaceholderText(QStringLiteral("过滤关键字（如 loss / drop / NVENC / DXGI / QUIC）…"));
+    m_searchEdit->setClearButtonEnabled(true);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { rebuildLogView(); });
+    filterRow->addWidget(m_searchEdit, 1);
+
+    m_autoScroll = new QCheckBox(QStringLiteral("自动滚动"), this);
+    m_autoScroll->setChecked(true);
+    filterRow->addWidget(m_autoScroll);
+
+    root->addLayout(filterRow);
+
+    // --- Log Console ---
+    m_view = new QPlainTextEdit(this);
+    m_view->setReadOnly(true);
+    m_view->setMaximumBlockCount(kMaxDebugEntries);
+    m_view->setLineWrapMode(QPlainTextEdit::NoWrap);
+    root->addWidget(m_view, 1);
+
+    // --- Bottom Action Bar ---
+    auto *bottomRow = new QHBoxLayout();
+    bottomRow->setSpacing(8);
+
+    m_statusLabel = new QLabel(this);
+    m_statusLabel->setStyleSheet(QStringLiteral("color:#8b9bb0;font-size:12px;"));
+    bottomRow->addWidget(m_statusLabel, 1);
+
+    auto *idrBtn = new QPushButton(QStringLiteral("强制刷新关键帧 (IDR)"), this);
+    idrBtn->setIcon(Icons::icon(QStringLiteral("zap"), QColor(0xfb, 0xbf, 0x24), 14));
+    idrBtn->setIconSize(QSize(14, 14));
+    idrBtn->setCursor(Qt::PointingHandCursor);
+    connect(idrBtn, &QPushButton::clicked, this, [] {
+        emit DebugLog::instance()->forceIdrRequested();
+        DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                     QStringLiteral("手动请求刷新远端关键帧 (force_idr)"));
+    });
+    bottomRow->addWidget(idrBtn);
+
+    auto *copyBtn = new QPushButton(QStringLiteral("复制全部日志"), this);
+    copyBtn->setObjectName(QStringLiteral("accentBtn"));
+    copyBtn->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0xff, 0xff, 0xff), 14));
+    copyBtn->setIconSize(QSize(14, 14));
+    copyBtn->setCursor(Qt::PointingHandCursor);
+    connect(copyBtn, &QPushButton::clicked, this, &DebugDialog::copyAllLogs);
+    bottomRow->addWidget(copyBtn);
+
+    auto *exportBtn = new QPushButton(QStringLiteral("导出 .log 文件"), this);
+    exportBtn->setIcon(Icons::icon(QStringLiteral("download"), QColor(0xdb, 0xe4, 0xef), 14));
+    exportBtn->setIconSize(QSize(14, 14));
+    exportBtn->setCursor(Qt::PointingHandCursor);
+    connect(exportBtn, &QPushButton::clicked, this, &DebugDialog::exportLogs);
+    bottomRow->addWidget(exportBtn);
+
+    auto *clearBtn = new QPushButton(QStringLiteral("清空"), this);
+    clearBtn->setIcon(Icons::icon(QStringLiteral("trash"), QColor(0xf8, 0x71, 0x71), 14));
+    clearBtn->setIconSize(QSize(14, 14));
+    clearBtn->setCursor(Qt::PointingHandCursor);
+    connect(clearBtn, &QPushButton::clicked, this, [] { DebugLog::instance()->clear(); });
+    bottomRow->addWidget(clearBtn);
+
+    root->addLayout(bottomRow);
+
+    auto *log = DebugLog::instance();
+    connect(log, &DebugLog::entryAdded, this, &DebugDialog::appendSingleEntry, Qt::QueuedConnection);
+    connect(log, &DebugLog::cleared, this, &DebugDialog::rebuildLogView, Qt::QueuedConnection);
+    connect(log, &DebugLog::perfUpdated, this, &DebugDialog::refreshPerfCards, Qt::QueuedConnection);
+
+    refreshPerfCards();
+    rebuildLogView();
+}
+
+bool DebugDialog::matchesFilter(const DebugEntry &entry) const {
+    if (m_activeFilter == QStringLiteral("PERF")) {
+        if (entry.source != QStringLiteral("PERF") && entry.source != QStringLiteral("REMOTE"))
+            return false;
+    } else if (m_activeFilter == QStringLiteral("WARN")) {
+        if (entry.level != QStringLiteral("WARN") && entry.level != QStringLiteral("ERR"))
+            return false;
+    } else if (m_activeFilter != QStringLiteral("ALL")) {
+        if (entry.source != m_activeFilter)
+            return false;
+    }
+
+    const QString needle = m_searchEdit ? m_searchEdit->text().trimmed() : QString();
+    if (!needle.isEmpty()) {
+        if (!entry.message.contains(needle, Qt::CaseInsensitive) &&
+            !entry.source.contains(needle, Qt::CaseInsensitive) &&
+            !entry.level.contains(needle, Qt::CaseInsensitive))
+            return false;
+    }
+    return true;
+}
+
+QString DebugDialog::formatEntryHtml(const DebugEntry &entry) const {
+    QString color = QStringLiteral("#c9d4e3");
+    if (entry.level == QStringLiteral("ERR"))
+        color = QStringLiteral("#f87171");
+    else if (entry.level == QStringLiteral("WARN"))
+        color = QStringLiteral("#fbbf24");
+    else if (entry.source == QStringLiteral("PERF"))
+        color = QStringLiteral("#38bdf8");
+    else if (entry.source == QStringLiteral("REMOTE"))
+        color = QStringLiteral("#4ade80");
+    else if (entry.source == QStringLiteral("NET"))
+        color = QStringLiteral("#93c5fd");
+    else if (entry.source == QStringLiteral("HOST"))
+        color = QStringLiteral("#c4b5fd");
+
+    return QStringLiteral("<span style='color:#64748b'>%1</span> "
+                          "<span style='color:%2;font-weight:600'>[%3/%4]</span> "
+                          "<span style='color:%2'>%5</span>")
+        .arg(escapeHtml(entry.time), color, escapeHtml(entry.source),
+             escapeHtml(entry.level), escapeHtml(entry.message));
+}
+
+void DebugDialog::rebuildLogView() {
+    m_view->clear();
+    m_displayedCount = 0;
+    const auto all = DebugLog::instance()->entries();
+    for (const DebugEntry &e : all) {
+        if (matchesFilter(e)) {
+            m_view->appendHtml(formatEntryHtml(e));
+            ++m_displayedCount;
+        }
+    }
+    if (m_autoScroll->isChecked()) {
+        auto *bar = m_view->verticalScrollBar();
+        bar->setValue(bar->maximum());
+    }
+    m_statusLabel->setText(QStringLiteral("显示 %1 / 共 %2 条日志")
+                               .arg(m_displayedCount)
+                               .arg(all.size()));
+}
+
+void DebugDialog::appendSingleEntry(const DebugEntry &entry) {
+    if (!matchesFilter(entry))
+        return;
+    const bool atBottom =
+        m_view->verticalScrollBar()->value() >= m_view->verticalScrollBar()->maximum() - 4;
+    m_view->appendHtml(formatEntryHtml(entry));
+    ++m_displayedCount;
+    if (m_autoScroll->isChecked() && atBottom) {
+        auto *bar = m_view->verticalScrollBar();
+        bar->setValue(bar->maximum());
+    }
+    m_statusLabel->setText(QStringLiteral("显示 %1 / 共 %2 条日志")
+                               .arg(m_displayedCount)
+                               .arg(DebugLog::instance()->entryCount()));
+}
+
+void DebugDialog::refreshPerfCards() {
+    const auto ui = DebugLog::instance()->uiPerf();
+    if (!ui.valid) {
+        m_uiCard->setText(QStringLiteral(
+            "<b style='color:#38bdf8'>主控端 (接收 / 解码 / 渲染)</b><br>"
+            "<span style='color:#64748b'>尚未建立远控画面连接</span>"));
+    } else {
+        const QString lossColor = ui.lossPct > 1.0 ? QStringLiteral("#f87171") : QStringLiteral("#4ade80");
+        const QString fpsColor = ui.decFps < 15.0 ? QStringLiteral("#fbbf24") : QStringLiteral("#4ade80");
+        const QString decColor = ui.decAvgMs > 12.0 ? QStringLiteral("#fbbf24") : QStringLiteral("#cbd5e1");
+        m_uiCard->setText(QStringLiteral(
+            "<b style='color:#38bdf8'>主控端 (接收 / 解码)</b> &nbsp; "
+            "<span style='color:#94a3b8'>%1 · %2 · %3</span><br>"
+            "接收/解码：<b style='color:%4'>%5 / %6 fps</b> &nbsp;|&nbsp; "
+            "丢帧率：<b style='color:%7'>%8%</b> (缺序 %9 帧)<br>"
+            "码率：%10 kbps (均帧 %11 KB, IDR=%12) &nbsp;|&nbsp; RTT：%13 ms<br>"
+            "解码耗时：<span style='color:%14'>%15 / %16 ms</span> (失败=%17) &nbsp;|&nbsp; "
+            "队列=%18 丢弃(KF=%19, 溢出=%20)")
+            .arg(ui.resolution.isEmpty() ? QStringLiteral("--") : ui.resolution,
+                 ui.hwDecode ? QStringLiteral("硬解") : QStringLiteral("软解"),
+                 ui.codec.isEmpty() ? QStringLiteral("--") : ui.codec,
+                 fpsColor)
+            .arg(ui.rxFps, 0, 'f', 1)
+            .arg(ui.decFps, 0, 'f', 1)
+            .arg(lossColor)
+            .arg(ui.lossPct, 0, 'f', 1)
+            .arg(ui.lostFrames)
+            .arg(qRound(ui.kbps))
+            .arg(ui.avgFrameKb, 0, 'f', 1)
+            .arg(ui.idrCount)
+            .arg(ui.rttMs >= 0.0 ? QString::number(qRound(ui.rttMs)) : QStringLiteral("--"))
+            .arg(decColor)
+            .arg(ui.decAvgMs, 0, 'f', 1)
+            .arg(ui.decMaxMs, 0, 'f', 1)
+            .arg(ui.decFailCount)
+            .arg(ui.queueLen)
+            .arg(ui.dropKfCount)
+            .arg(ui.dropOvfCount));
+    }
+
+    const auto host = DebugLog::instance()->hostPerf();
+    if (!host.valid) {
+        m_hostCard->setText(QStringLiteral(
+            "<b style='color:#4ade80'>被控端 (DXGI 采集 / 编码 / 队列)</b><br>"
+            "<span style='color:#64748b'>等待被控端回报性能数据（若被控端为旧版本，升级至最新版安装包后自动显示）</span>"));
+    } else {
+        const QString dropColor = (host.qDrop > 0 || host.encSkip > 0)
+                                      ? QStringLiteral("#f87171")
+                                      : QStringLiteral("#4ade80");
+        const QString hwColor = host.encHw ? QStringLiteral("#4ade80") : QStringLiteral("#fbbf24");
+        const QString bitrateInfo =
+            (host.abrKbps > 0 && host.abrKbps != host.targetKbps)
+                ? QStringLiteral("ABR %1 / 目标 %2 kbps").arg(host.abrKbps).arg(host.targetKbps)
+                : QStringLiteral("%1kbps").arg(host.targetKbps);
+        m_hostCard->setText(QStringLiteral(
+            "<b style='color:#4ade80'>被控端 (采集 / 编码 / 发送)</b> &nbsp; "
+            "<span style='color:%1'>%2</span> · %3 · %4x%5 (目标 %6fps, %7)<br>"
+            "采集：<b>%8 fps</b> (静帧=%9, 耗时 %10/%11 ms) &nbsp;|&nbsp; "
+            "编码：<b>%12 fps</b> (耗时 %13/%14 ms, IDR=%15)<br>"
+            "发送：<b>%16 fps</b> (%17 kbps, IPC写 %18/%19 ms)<br>"
+            "背压等待：%20 ms (超时 %21 次) &nbsp;|&nbsp; "
+            "<b style='color:%22'>被控端丢帧=%23</b> (满=%24, 超时=%25, 等IDR=%26, 编码跳过=%27)")
+            .arg(hwColor,
+                 host.encHw ? QStringLiteral("硬编") : QStringLiteral("软编(CPU)"),
+                 host.encCodec)
+            .arg(host.width)
+            .arg(host.height)
+            .arg(host.targetFps)
+            .arg(bitrateInfo)
+            .arg(host.capFps, 0, 'f', 1)
+            .arg(host.capIdle)
+            .arg(host.capAvgMs, 0, 'f', 1)
+            .arg(host.capMaxMs, 0, 'f', 1)
+            .arg(host.encFps, 0, 'f', 1)
+            .arg(host.encAvgMs, 0, 'f', 1)
+            .arg(host.encMaxMs, 0, 'f', 1)
+            .arg(host.encIdr)
+            .arg(host.txFps, 0, 'f', 1)
+            .arg(qRound(host.txKbps))
+            .arg(host.ipcAvgMs, 0, 'f', 1)
+            .arg(host.ipcMaxMs, 0, 'f', 1)
+            .arg(host.qWaitMs)
+            .arg(host.qWaitTimeout)
+            .arg(dropColor)
+            .arg(host.qDrop)
+            .arg(host.qDropFull)
+            .arg(host.qDropAge)
+            .arg(host.qDropIdr)
+            .arg(host.encSkip));
+    }
+}
+
+void DebugDialog::copyAllLogs() {
+    QApplication::clipboard()->setText(DebugLog::instance()->dumpAllText());
+    m_statusLabel->setText(QStringLiteral("已复制全部日志到剪贴板（%1 条）")
+                               .arg(DebugLog::instance()->entryCount()));
+}
+
+void DebugDialog::exportLogs() {
+    QString dir = QStandardPaths::writableLocation(QStandardPaths::DesktopLocation);
+    if (dir.isEmpty())
+        dir = QDir::homePath();
+    const QString defaultPath =
+        QDir(dir).filePath(QStringLiteral("NyaDesk_debug_%1.log")
+                               .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("导出调试日志"), defaultPath, QStringLiteral("Log Files (*.log *.txt)"));
+    if (path.isEmpty())
+        return;
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        QTextStream out(&file);
+        out << DebugLog::instance()->dumpAllText();
+        m_statusLabel->setText(QStringLiteral("日志已导出：%1").arg(path));
+    } else {
+        m_statusLabel->setText(QStringLiteral("导出失败：%1").arg(file.errorString()));
+    }
+}
