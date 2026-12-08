@@ -486,8 +486,12 @@ QLabel#favName {
     color: #1f2329;
     background: transparent;
 }
-QDialog#favDialog {
-    background: #ffffff;
+QDialog[nyadeskDialog="true"] QLabel#hint { color: #687684; }
+QDialog[nyadeskDialog="true"] QPushButton:focus {
+    border: 1px solid #2b6cf7;
+}
+QDialog[nyadeskDialog="true"] QPushButton#primary:focus {
+    border: 1px solid #182033;
 }
 QScrollArea#settingsScroll {
     background: transparent;
@@ -631,6 +635,7 @@ QDialog#debugDialog QLabel#perfCard {
     font-size: 12px;
 }
 QDialog#debugDialog QPushButton { padding: 5px 10px; font-size: 12px; }
+QDialog#debugDialog QPushButton#titleButtonClose { padding: 0; font-size: 14px; }
 QDialog#debugDialog QPushButton:checked, QDialog#debugDialog QPushButton#accentBtn {
     background: #3370ff;
     color: @button-ink@;

@@ -12,22 +12,39 @@ add_executable(nyadesk-ui WIN32
     src/controlcenter.h
     src/debuglog.cpp
     src/debuglog.h
+    src/framelessdialog.cpp
+    src/framelessdialog.h
     src/framelesswindow.cpp
     src/framelesswindow.h
     src/icons.cpp
     src/icons.h
     src/appstyle.h
     src/mainwindow.cpp
+    src/mainwindow_ipc.cpp
+    src/mainwindow_session.cpp
     src/mainwindow.h
+    src/mediareader.cpp
+    src/mediareader.h
+    src/ipcwire.h
     src/netclient.cpp
     src/netclient.h
-    src/pages.cpp
+    src/assistpage.cpp
+    src/favoritespage.cpp
+    src/devicestore.cpp
+    src/pagewidgets.cpp
+    src/settingspage.cpp
+    src/settings_general.cpp
+    src/settings_network.cpp
+    src/settings_security.cpp
     src/preferences.cpp
     src/preferences.h
     src/processmanager.cpp
     src/processmanager.h
     src/pages.h
     src/remoteview.cpp
+    src/remoteview_decode.cpp
+    src/remoteview_input.cpp
+    src/remoteview_render.cpp
     src/remoteview.h
     src/remoteviewwindow.cpp
     src/remoteviewwindow.h

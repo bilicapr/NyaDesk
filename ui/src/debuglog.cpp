@@ -13,7 +13,6 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFrame>
 #include <QHBoxLayout>
@@ -513,12 +512,12 @@ void DebugLog::clear() {
 // ============================================================================
 
 DebugDialog::DebugDialog(QWidget *parent, const QString &sessionId)
-    : QDialog(parent), m_sessionId(sessionId) {
+    : FramelessDialog(parent, Frame::Resizable), m_sessionId(sessionId) {
     I18n::bind(this, &QWidget::setWindowTitle, QT_TRANSLATE_NOOP("NyaDesk", "NyaDesk 调试日志与性能诊断"));
     resize(980, 660);
     setObjectName(QStringLiteral("debugDialog"));
 
-    auto *root = new QVBoxLayout(this);
+    auto *root = bodyLayout();
     root->setContentsMargins(14, 12, 14, 12);
     root->setSpacing(10);
 
@@ -841,8 +840,9 @@ void DebugDialog::exportLogs() {
     const QString defaultPath =
         QDir(dir).filePath(QStringLiteral("NyaDesk_debug_%1.log")
                                .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
-    const QString path = QFileDialog::getSaveFileName(
-        this, I18n::tr("导出调试日志"), defaultPath, QStringLiteral("Log Files (*.log *.txt)"));
+    const QString path = FramelessDialog::chooseSaveFile(
+        this, QT_TRANSLATE_NOOP("NyaDesk", "导出调试日志"), defaultPath,
+        QStringLiteral("Log Files (*.log *.txt)"));
     if (path.isEmpty())
         return;
     QFile file(path);

@@ -1,9 +1,10 @@
 #pragma once
 
+#include "framelessdialog.h"
+
 #include <deque>
 
 #include <QDateTime>
-#include <QDialog>
 #include <QJsonObject>
 #include <QMutex>
 #include <QObject>
@@ -136,7 +137,7 @@ private:
     qint64 m_logFileSize = 0;
 };
 
-class DebugDialog : public QDialog {
+class DebugDialog : public FramelessDialog {
     Q_OBJECT
 
 public:

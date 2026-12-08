@@ -131,16 +131,12 @@ func TestIPCMediaVideoDropCallback(t *testing.T) {
 }
 
 func TestIPCIdleReadOnlyMediaAndControlSurviveBeyondIOTimeout(t *testing.T) {
-	prev := ioTimeout
-	ioTimeout = 150 * time.Millisecond
-	t.Cleanup(func() { ioTimeout = prev })
-
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	profile := fmt.Sprintf("test-idle-%d", os.Getpid())
 	h := &testIPCHandler{}
-	srv, err := Start(ctx, profile, h)
+	srv, err := start(ctx, profile, h, 150*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}

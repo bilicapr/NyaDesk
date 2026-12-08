@@ -69,46 +69,44 @@ func PutBuffer(b []byte) {
 	}
 }
 
-func ReadFrame(r io.Reader) (byte, []byte, error) {
+// readHeader validates the declared frame length without allocating the payload.
+func readHeader(r io.Reader) (byte, int, error) {
 	var h [5]byte
 	if _, err := io.ReadFull(r, h[:4]); err != nil {
-		return 0, nil, err
+		return 0, 0, err
 	}
 	n := binary.LittleEndian.Uint32(h[:4])
 	if n == 0 || n > MaxFrame {
-		return 0, nil, ErrFrameSize
+		return 0, 0, ErrFrameSize
 	}
-	if _, err := io.ReadFull(r, h[4:5]); err != nil {
+	if _, err := io.ReadFull(r, h[4:]); err != nil {
+		return 0, 0, err
+	}
+	kind, size := h[4], int(n)-1
+	if !validSize(kind, size) {
+		return 0, 0, ErrFrameSize
+	}
+	return kind, size, nil
+}
+
+func ReadFrame(r io.Reader) (byte, []byte, error) {
+	kind, size, err := readHeader(r)
+	if err != nil {
 		return 0, nil, err
 	}
-	kind := h[4]
-	if !validSize(kind, int(n)-1) {
-		return 0, nil, ErrFrameSize
-	}
-	data := make([]byte, n-1)
-	_, err := io.ReadFull(r, data)
+	data := make([]byte, size)
+	_, err = io.ReadFull(r, data)
 	return kind, data, err
 }
 
 // ReadFramePooled reads a frame into a pooled buffer. Callers must call PutBuffer(data)
 // once the frame is no longer referenced, or copy it out.
 func ReadFramePooled(r io.Reader) (byte, []byte, error) {
-	var h [5]byte
-	if _, err := io.ReadFull(r, h[:4]); err != nil {
+	kind, size, err := readHeader(r)
+	if err != nil {
 		return 0, nil, err
 	}
-	n := binary.LittleEndian.Uint32(h[:4])
-	if n == 0 || n > MaxFrame {
-		return 0, nil, ErrFrameSize
-	}
-	if _, err := io.ReadFull(r, h[4:5]); err != nil {
-		return 0, nil, err
-	}
-	kind := h[4]
-	if !validSize(kind, int(n)-1) {
-		return 0, nil, ErrFrameSize
-	}
-	data := GetBuffer(int(n) - 1)
+	data := GetBuffer(size)
 	if _, err := io.ReadFull(r, data); err != nil {
 		PutBuffer(data)
 		return 0, nil, err

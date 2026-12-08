@@ -135,6 +135,10 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    void buildGeneralTab();
+    void buildSecurityTab();
+    void buildQualityTab();
+    void buildNetworkTab();
     void saveQuality();
     void queueNetworkSettings(const QJsonObject &settings);
     void sendNetworkSettings();

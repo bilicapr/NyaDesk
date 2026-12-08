@@ -1,9 +1,5 @@
 #pragma once
 
-#include <atomic>
-#include <functional>
-#include <mutex>
-
 #include <QByteArray>
 #include <QJsonObject>
 #include <QHash>
@@ -11,83 +7,9 @@
 #include <QObject>
 #include <QString>
 #include <QThread>
+
+#include "mediareader.h"
 #include <QTimer>
-
-// Zero-extra-copy parsed video frame packet produced on the dedicated Media IO
-// thread. `buffer` owns the raw IPC payload and the Annex-B/OBU bitstream
-// begins at `buffer.constData() + nalOffset` (length `nalLength`).
-struct VideoPacket {
-    QByteArray buffer;
-    int nalOffset = 0;
-    int nalLength = 0;
-    quint64 sessionId = 0;
-    quint64 seq = 0;
-    quint64 ptsUs = 0;
-    quint16 width = 0;
-    quint16 height = 0;
-    quint8 flags = 0;
-    quint8 screen = 0;
-    qint64 rxSteadyUs = 0;
-
-    bool keyframe() const { return (flags & 0x01u) != 0; }
-    bool hasConfig() const { return (flags & 0x02u) != 0; }
-    uint32_t codecId() const { return uint32_t((flags & 0x18u) >> 3u); }
-    uint32_t colorFlags() const { return uint32_t(flags & 0x60u); }
-    const uint8_t *nalData() const {
-        return reinterpret_cast<const uint8_t *>(buffer.constData() + nalOffset);
-    }
-};
-
-class MediaReaderWorker : public QObject {
-    Q_OBJECT
-
-public:
-    using VideoSink = std::function<void(VideoPacket &&)>;
-
-    explicit MediaReaderWorker(QObject *parent = nullptr);
-    ~MediaReaderWorker() override;
-
-    void setVideoSink(quint64 sessionId, VideoSink sink);
-    void clearVideoSinks();
-    void dispatchVideo(const char *payload, qsizetype size);
-
-public slots:
-    void startConnection(const QString &serverName);
-    void stopConnection();
-
-signals:
-    void mediaError(const QString &message);
-
-private slots:
-    void onConnected();
-    void onReadyRead();
-    void onDisconnected();
-    void onErrorOccurred(QLocalSocket::LocalSocketError error);
-    void attemptReconnect();
-
-private:
-    void processMediaBuffer();
-    void sendMediaHello();
-
-    QLocalSocket *m_socket = nullptr;
-    QTimer *m_reconnectTimer = nullptr;
-    QString m_serverName;
-    QByteArray m_buffer;
-    int m_backoffMs = 200;
-    bool m_active = false;
-
-    // Aggregated traffic counters: one log line per second instead of one per
-    // frame, so a long session stays readable.
-    quint64 m_rxFrames = 0;
-    quint64 m_rxBytes = 0;
-    quint64 m_rxFramesWindow = 0;
-    quint64 m_rxBytesWindow = 0;
-    qint64 m_lastStatsUs = 0;
-    qint64 m_connectStartedUs = 0;
-
-    std::mutex m_sinkMutex;
-    QHash<quint64, VideoSink> m_videoSinks;
-};
 
 // NetClient speaks the NyaDesk local IPC protocol (proto/protocol.md §2)
 // to the nyadesk-net daemon: a control connection (JSON-RPC + input events)
@@ -103,10 +25,6 @@ public:
     // Starts an asynchronous connection attempt to control + media sockets.
     // Emits daemonConnected() on success or connectFailed() on failure.
     void connectToDaemonAsync(const QString &profile = QStringLiteral("default"));
-
-    // Synchronous convenience helper for control attach (media stays async).
-    bool connectToDaemon(const QString &profile = QStringLiteral("default"),
-                         int timeoutMs = 3000);
 
     bool isConnected() const;
     // Detach the sockets so no signal reaches a half-destroyed receiver.
@@ -152,10 +70,12 @@ private slots:
 
 private:
     QString sendRpc(const QString &method, const QJsonObject &params);
-    static void sendFrame(QLocalSocket *socket, quint8 type,
-                          const QByteArray &payload, bool flushNow);
-    void processBuffer(QLocalSocket *socket, QByteArray &buffer);
-    void finishControlHandshake();
+    void processBuffer();
+    bool finishControlHandshake(const QJsonObject &message);
+    QString allocateRequestId();
+    bool writeRequest(const QString &id, const QString &method, const QJsonObject &params);
+    void failAttach(const QString &reason);
+    void closeMalformedControl(const QString &reason);
 
     static QString controlServerName(const QString &profile);
     static QString mediaServerName(const QString &profile);
@@ -163,8 +83,11 @@ private:
     QLocalSocket m_control;
     QByteArray m_controlBuffer;
     QString m_profile;
-    bool m_connecting = false;
-    bool m_asyncConnecting = false;
+    enum class State { Idle, Connecting, AwaitingHello, Ready };
+    State m_state = State::Idle;
+    QString m_helloId;
+    QTimer m_attachTimeout;
+    bool m_processingControl = false;
     quint64 m_nextId = 1;
 
     // Same idea as the media counters: coalesce the high-frequency input

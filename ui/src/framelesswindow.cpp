@@ -6,15 +6,17 @@
 #include <QColor>
 #include <QEvent>
 #include <QHBoxLayout>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSize>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWindow>
+#include <QtMath>
 
 #ifdef Q_OS_WIN
-#include <QAbstractNativeEventFilter>
 #include <QApplication>
 #include <QDebug>
 #include <QHash>
@@ -174,7 +176,7 @@ private:
 // documented DWMWA_COLOR_NONE value to suppress it while preserving the
 // rounded corners and drop shadow. DWM expects applications to apply their
 // border policy again when the window activation state changes.
-void applyDwmFrameAttributes(HWND hwnd) {
+void applyDwmFrameAttributes(HWND hwnd, bool diagnostics = true) {
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
@@ -191,19 +193,24 @@ void applyDwmFrameAttributes(HWND hwnd) {
 #define DWMNCRP_DISABLED 1
 #endif
     static int applyCount = 0;
-    ++applyCount;
+    if (diagnostics)
+        ++applyCount;
     const DWORD preference = 2; // DWMWCP_ROUND
     const HRESULT cornerResult =
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
-    qInfo().nospace() << "[dwm] apply #" << applyCount
-                      << " set DWMWA_WINDOW_CORNER_PREFERENCE(33)=" << preference
-                      << " hr=" << hexValue(static_cast<quint32>(cornerResult), 8);
+    if (diagnostics) {
+        qInfo().nospace() << "[dwm] apply #" << applyCount
+                          << " set DWMWA_WINDOW_CORNER_PREFERENCE(33)=" << preference
+                          << " hr=" << hexValue(static_cast<quint32>(cornerResult), 8);
+    }
     const DWORD borderColor = DWMWA_COLOR_NONE;
     const HRESULT borderResult =
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
-    qInfo().nospace() << "[dwm] apply #" << applyCount << " set DWMWA_BORDER_COLOR(34)="
-                      << hexValue(borderColor, 6) << " hr="
-                      << hexValue(static_cast<quint32>(borderResult), 8);
+    if (diagnostics) {
+        qInfo().nospace() << "[dwm] apply #" << applyCount << " set DWMWA_BORDER_COLOR(34)="
+                          << hexValue(borderColor, 6) << " hr="
+                          << hexValue(static_cast<quint32>(borderResult), 8);
+    }
     if (FAILED(borderResult)) {
         // Windows builds that predate the border colour attribute still draw
         // the frame; turning off non-client rendering removes it (the drop
@@ -211,11 +218,51 @@ void applyDwmFrameAttributes(HWND hwnd) {
         const DWORD ncPolicy = DWMNCRP_DISABLED;
         const HRESULT ncResult =
             DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
-        qWarning().nospace() << "[dwm] apply #" << applyCount
-                             << " DWMWA_BORDER_COLOR failed hr="
-                             << hexValue(static_cast<quint32>(borderResult), 8)
-                             << ", set DWMWA_NCRENDERING_POLICY=" << ncPolicy
-                             << " hr=" << hexValue(static_cast<quint32>(ncResult), 8);
+        if (diagnostics) {
+            qWarning().nospace() << "[dwm] apply #" << applyCount
+                                 << " DWMWA_BORDER_COLOR failed hr="
+                                 << hexValue(static_cast<quint32>(borderResult), 8)
+                                 << ", set DWMWA_NCRENDERING_POLICY=" << ncPolicy
+                                 << " hr=" << hexValue(static_cast<quint32>(ncResult), 8);
+        }
+    }
+}
+
+int resizeHit(const QWidget *window, HWND hwnd, LPARAM position) {
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect))
+        return HTCLIENT;
+    const int x = GET_X_LPARAM(position);
+    const int y = GET_Y_LPARAM(position);
+    if (x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom)
+        return HTCLIENT;
+    const int border = qMax(6, qRound(6.0 * window->devicePixelRatioF()));
+    const bool left = x < rect.left + border;
+    const bool right = x >= rect.right - border;
+    const bool top = y < rect.top + border;
+    const bool bottom = y >= rect.bottom - border;
+    if (top && left) return HTTOPLEFT;
+    if (top && right) return HTTOPRIGHT;
+    if (bottom && left) return HTBOTTOMLEFT;
+    if (bottom && right) return HTBOTTOMRIGHT;
+    if (left) return HTLEFT;
+    if (right) return HTRIGHT;
+    if (top) return HTTOP;
+    if (bottom) return HTBOTTOM;
+    return HTCLIENT;
+}
+
+const char *resizeHitName(int hit) {
+    switch (hit) {
+    case HTTOPLEFT: return "HTTOPLEFT";
+    case HTTOPRIGHT: return "HTTOPRIGHT";
+    case HTBOTTOMLEFT: return "HTBOTTOMLEFT";
+    case HTBOTTOMRIGHT: return "HTBOTTOMRIGHT";
+    case HTLEFT: return "HTLEFT";
+    case HTRIGHT: return "HTRIGHT";
+    case HTTOP: return "HTTOP";
+    case HTBOTTOM: return "HTBOTTOM";
+    default: return "none";
     }
 }
 
@@ -482,6 +529,221 @@ void logEdgeProbe(HWND hwnd, const QWidget *widget) {
 } // namespace
 #endif
 
+FramelessTitleBar::FramelessTitleBar(QWidget *window, Mode mode, QWidget *leftContent)
+    : QWidget(window), m_window(window), m_mode(mode) {
+    setObjectName(QStringLiteral("titleBar"));
+    setFixedHeight(40);
+    m_layout = new QHBoxLayout(this);
+    m_layout->setContentsMargins(10, 0, 0, 0);
+    m_layout->setSpacing(8);
+    if (mode != Mode::Window) {
+        auto *caption = new QLabel(window->windowTitle(), this);
+        caption->setObjectName(QStringLiteral("titleText"));
+        caption->setTextFormat(Qt::PlainText);
+        caption->setAttribute(Qt::WA_TransparentForMouseEvents);
+        connect(window, &QWidget::windowTitleChanged, caption, &QLabel::setText);
+        leftContent = caption;
+    }
+    if (leftContent)
+        m_layout->addWidget(leftContent);
+    m_layout->addStretch();
+
+    const auto makeButton = [this](const QString &name) {
+        auto *button = new QPushButton(this);
+        button->setObjectName(name);
+        button->setIconSize(QSize(13, 13));
+        button->setCursor(Qt::ArrowCursor);
+        button->setFixedSize(46, 32);
+        button->setFocusPolicy(Qt::NoFocus);
+        button->setAutoDefault(false);
+        m_layout->addWidget(button);
+        return button;
+    };
+    if (mode == Mode::Window) {
+        m_minimizeButton = makeButton(QStringLiteral("titleButton"));
+        AppStyle::bindColorIcon(m_minimizeButton, QStringLiteral("minimize"), QColor(0x3c, 0x40, 0x48), 13);
+        connect(m_minimizeButton, &QPushButton::clicked, window, &QWidget::showMinimized);
+        m_maximizeButton = makeButton(QStringLiteral("titleButton"));
+        connect(m_maximizeButton, &QPushButton::clicked, this, &FramelessTitleBar::toggleMaximize);
+        updateMaximizeIcon();
+    }
+    m_closeButton = makeButton(QStringLiteral("titleButtonClose"));
+    if (mode != Mode::Window) {
+        I18n::bind(m_closeButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "关闭窗口"));
+        I18n::bind(m_closeButton, &QWidget::setAccessibleName, QT_TRANSLATE_NOOP("NyaDesk", "关闭窗口"));
+    }
+    connect(m_closeButton, &QPushButton::clicked, window, &QWidget::close);
+    m_closeButton->installEventFilter(this);
+    updateCloseIcon(false);
+    connect(Preferences::instance(), &Preferences::themeChanged, this, [this] {
+        updateCloseIcon(m_closeButton->underMouse());
+        updateMaximizeIcon();
+    });
+    window->installEventFilter(this);
+#ifdef Q_OS_WIN
+    // Scope native handling to this dialog's HWND. This also works on Qt's
+    // own QMessageBox instances, which cannot forward a nativeEvent override.
+    if (mode != Mode::Window)
+        qApp->installNativeEventFilter(this);
+#endif
+}
+
+void FramelessTitleBar::addAction(QWidget *action) {
+    const int index = m_layout->indexOf(m_minimizeButton ? m_minimizeButton : m_closeButton);
+    m_layout->insertWidget(index, action);
+}
+
+void FramelessTitleBar::toggleMaximize() {
+    if (m_window->isMaximized())
+        m_window->showNormal();
+    else
+        m_window->showMaximized();
+}
+
+void FramelessTitleBar::updateMaximizeIcon() {
+    if (m_maximizeButton) {
+        m_maximizeButton->setIcon(Icons::icon(
+            m_window->isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
+            QColor(0x3c, 0x40, 0x48), 13));
+    }
+}
+
+void FramelessTitleBar::updateCloseIcon(bool hovered) {
+    m_closeButton->setIcon(Icons::icon(QStringLiteral("close"),
+                                      hovered ? QColor(Qt::white) : QColor(0x3c, 0x40, 0x48), 13));
+}
+
+bool FramelessTitleBar::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_closeButton) {
+        if (event->type() == QEvent::Enter)
+            updateCloseIcon(true);
+        else if (event->type() == QEvent::Leave)
+            updateCloseIcon(false);
+    } else if (watched == m_window) {
+        if (event->type() == QEvent::WindowStateChange)
+            updateMaximizeIcon();
+#ifdef Q_OS_WIN
+        if (m_mode != Mode::Window) {
+            const auto hwnd = reinterpret_cast<HWND>(m_window->internalWinId());
+            if (hwnd && event->type() == QEvent::Show) {
+                const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                const LONG_PTR frameStyle = (style & ~WS_POPUP) | WS_THICKFRAME;
+                if (style != frameStyle) {
+                    // Keep DWM's shadow/rounding, but let the native hit test
+                    // below choose which dialogs may actually be resized.
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, frameStyle);
+                    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                                     SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    if (m_mode == Mode::CompactDialog) {
+                        if (HMENU menu = GetSystemMenu(hwnd, FALSE))
+                            EnableMenuItem(menu, SC_SIZE, MF_BYCOMMAND | MF_GRAYED);
+                    }
+                }
+                applyDwmFrameAttributes(hwnd, false);
+                // Reapply after Qt finishes showing the window and setting its geometry.
+                QTimer::singleShot(0, this, [this] {
+                    if (const auto handle = reinterpret_cast<HWND>(m_window->internalWinId()))
+                        applyDwmFrameAttributes(handle, false);
+                });
+            } else if (hwnd && m_window->isVisible() &&
+                       (event->type() == QEvent::ActivationChange ||
+                        event->type() == QEvent::WindowStateChange)) {
+                applyDwmFrameAttributes(hwnd, false);
+            }
+        }
+#endif
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void FramelessTitleBar::mousePressEvent(QMouseEvent *event) {
+    if (event->button() != Qt::LeftButton) {
+        QWidget::mousePressEvent(event);
+        return;
+    }
+    if (m_mode != Mode::Window) {
+        // On Windows the caption will normally be handled by WM_NCHITTEST.
+        if (auto *handle = m_window->windowHandle(); handle && handle->startSystemMove())
+            return;
+    }
+    m_dragging = true;
+    m_dragOffset = event->globalPosition().toPoint() - m_window->pos();
+}
+
+void FramelessTitleBar::mouseMoveEvent(QMouseEvent *event) {
+    if (m_dragging && (event->buttons() & Qt::LeftButton)) {
+        if (m_mode == Mode::Window && m_window->isMaximized())
+            m_window->showNormal();
+        m_window->move(event->globalPosition().toPoint() - m_dragOffset);
+    }
+}
+
+void FramelessTitleBar::mouseReleaseEvent(QMouseEvent *event) {
+    m_dragging = false;
+    QWidget::mouseReleaseEvent(event);
+}
+
+void FramelessTitleBar::mouseDoubleClickEvent(QMouseEvent *event) {
+    if (m_mode == Mode::Window && event->button() == Qt::LeftButton)
+        toggleMaximize();
+    else
+        QWidget::mouseDoubleClickEvent(event);
+}
+
+bool FramelessTitleBar::nativeEventFilter(const QByteArray &eventType, void *message,
+                                         qintptr *result) {
+#ifdef Q_OS_WIN
+    if (eventType == "windows_generic_MSG") {
+        const auto *msg = static_cast<const MSG *>(message);
+        if (!msg->hwnd || msg->hwnd != reinterpret_cast<HWND>(m_window->internalWinId()))
+            return false;
+        switch (msg->message) {
+        case WM_NCCALCSIZE:
+            *result = 0;
+            return true;
+        case WM_NCACTIVATE:
+            if (!IsIconic(msg->hwnd)) {
+                *result = DefWindowProcW(msg->hwnd, WM_NCACTIVATE, msg->wParam, -1);
+                return true;
+            }
+            break;
+        case WM_SYSCOMMAND:
+            if (m_mode == Mode::CompactDialog && (msg->wParam & 0xfff0) == SC_SIZE) {
+                *result = 0;
+                return true;
+            }
+            break;
+        case WM_NCHITTEST: {
+            const int hit = m_mode == Mode::ResizableDialog && !m_window->isMaximized()
+                                ? resizeHit(m_window, msg->hwnd, msg->lParam) : HTCLIENT;
+            // Convert native pixels in this HWND to Qt widget coordinates;
+            // this also handles secondary monitors with different scaling.
+            POINT point{GET_X_LPARAM(msg->lParam), GET_Y_LPARAM(msg->lParam)};
+            if (hit == HTCLIENT && isVisible() && ScreenToClient(msg->hwnd, &point)) {
+                const qreal dpr = m_window->devicePixelRatioF();
+                const QPoint local = mapFrom(m_window, QPoint(qFloor(point.x / dpr), qFloor(point.y / dpr)));
+                if (rect().contains(local) && !childAt(local)) {
+                    *result = HTCAPTION;
+                    return true;
+                }
+            }
+            *result = hit;
+            return true;
+        }
+        default:
+            break;
+        }
+    }
+#else
+    Q_UNUSED(eventType);
+    Q_UNUSED(message);
+    Q_UNUSED(result);
+#endif
+    return false;
+}
+
+
 FramelessWindow::FramelessWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowFlag(Qt::FramelessWindowHint, true);
 }
@@ -503,48 +765,7 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(0);
 
-    m_titleBar = new QWidget(root);
-    m_titleBar->setObjectName(QStringLiteral("titleBar"));
-    m_titleBar->setFixedHeight(40);
-    m_titleLayout = new QHBoxLayout(m_titleBar);
-    m_titleLayout->setContentsMargins(10, 0, 0, 0);
-    m_titleLayout->setSpacing(8);
-    if (leftContent) {
-        leftContent->setParent(m_titleBar);
-        m_titleLayout->addWidget(leftContent);
-    }
-    m_titleLayout->addStretch();
-
-    const QColor iconColor(0x3c, 0x40, 0x48);
-    auto makeButton = [this, iconColor](const QString &iconName, const QString &name) {
-        auto *button = new QPushButton(QString(), m_titleBar);
-        button->setObjectName(name);
-        button->setIcon(Icons::icon(iconName, iconColor, 13));
-        button->setIconSize(QSize(13, 13));
-        button->setCursor(Qt::ArrowCursor);
-        button->setFixedSize(46, 32);
-        button->setFocusPolicy(Qt::NoFocus);
-        return button;
-    };
-    auto *minimize = makeButton(QStringLiteral("minimize"), QStringLiteral("titleButton"));
-    m_minimizeButton = minimize;
-    AppStyle::bindColorIcon(minimize, QStringLiteral("minimize"), iconColor, 13);
-    m_maximizeButton = makeButton(QStringLiteral("maximize"), QStringLiteral("titleButton"));
-    auto *close = makeButton(QStringLiteral("close"), QStringLiteral("titleButtonClose"));
-    close->installEventFilter(this);
-    m_titleLayout->addWidget(minimize);
-    m_titleLayout->addWidget(m_maximizeButton);
-    m_titleLayout->addWidget(close);
-    connect(Preferences::instance(), &Preferences::themeChanged, this, [this, close] {
-        close->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x3c, 0x40, 0x48), 13));
-        m_maximizeButton->setIcon(Icons::icon(isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
-                                            QColor(0x3c, 0x40, 0x48), 13));
-    });
-    connect(minimize, &QPushButton::clicked, this, &FramelessWindow::showMinimized);
-    connect(m_maximizeButton, &QPushButton::clicked, this, &FramelessWindow::toggleMaximize);
-    connect(close, &QPushButton::clicked, this, &FramelessWindow::close);
-    m_titleBar->installEventFilter(this);
-
+    m_titleBar = new FramelessTitleBar(this, FramelessTitleBar::Mode::Window, leftContent);
     layout->addWidget(m_titleBar);
     if (content) {
         content->setParent(root);
@@ -554,10 +775,8 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
 }
 
 void FramelessWindow::addTitleAction(QWidget *action) {
-    if (!m_titleLayout)
-        return;
-    const int index = m_titleLayout->indexOf(m_minimizeButton);
-    m_titleLayout->insertWidget(index >= 0 ? index : m_titleLayout->count(), action);
+    if (m_titleBar)
+        m_titleBar->addAction(action);
 }
 
 void FramelessWindow::setTitleBarVisible(bool visible) {
@@ -565,19 +784,7 @@ void FramelessWindow::setTitleBarVisible(bool visible) {
         m_titleBar->setVisible(visible);
 }
 
-void FramelessWindow::toggleMaximize() {
-    if (isMaximized())
-        showNormal();
-    else
-        showMaximized();
-}
-
 void FramelessWindow::changeEvent(QEvent *event) {
-    if (event->type() == QEvent::WindowStateChange && m_maximizeButton) {
-        m_maximizeButton->setIcon(Icons::icon(
-            isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
-            QColor(0x3c, 0x40, 0x48), 13));
-    }
 #ifdef Q_OS_WIN
     // Maximising/restoring rebuilds the DWM frame. Activation changes also
     // make DWM choose its active/inactive border, so reapply COLOR_NONE for
@@ -632,48 +839,6 @@ void FramelessWindow::showEvent(QShowEvent *event) {
         }
     }
 #endif
-}
-
-bool FramelessWindow::eventFilter(QObject *watched, QEvent *event) {
-    if (auto *btn = qobject_cast<QPushButton *>(watched);
-        btn && btn->objectName() == QStringLiteral("titleButtonClose")) {
-        if (event->type() == QEvent::Enter) {
-            btn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0xff, 0xff, 0xff), 13));
-        } else if (event->type() == QEvent::Leave) {
-            btn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x3c, 0x40, 0x48), 13));
-        }
-        return false;
-    }
-    if (watched == m_titleBar) {
-        switch (event->type()) {
-        case QEvent::MouseButtonPress: {
-            auto *mouse = static_cast<QMouseEvent *>(event);
-            if (mouse->button() == Qt::LeftButton) {
-                m_dragging = true;
-                m_dragOffset = mouse->globalPosition().toPoint() - pos();
-            }
-            return false;
-        }
-        case QEvent::MouseMove: {
-            auto *mouse = static_cast<QMouseEvent *>(event);
-            if (m_dragging && (mouse->buttons() & Qt::LeftButton)) {
-                if (isMaximized())
-                    showNormal();
-                move(mouse->globalPosition().toPoint() - m_dragOffset);
-            }
-            return false;
-        }
-        case QEvent::MouseButtonRelease:
-            m_dragging = false;
-            return false;
-        case QEvent::MouseButtonDblClick:
-            toggleMaximize();
-            return true;
-        default:
-            break;
-        }
-    }
-    return QMainWindow::eventFilter(watched, event);
 }
 
 bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
@@ -737,29 +902,13 @@ bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
             }
         }
         if (msg->message == WM_NCHITTEST && !isMaximized()) {
-            const int border = qMax(6, qRound(6.0 * devicePixelRatioF()));
-            RECT rect{};
-            GetWindowRect(HWND(winId()), &rect);
-            const int x = GET_X_LPARAM(msg->lParam);
-            const int y = GET_Y_LPARAM(msg->lParam);
-            const bool left = x >= rect.left && x < rect.left + border;
-            const bool right = x <= rect.right && x > rect.right - border;
-            const bool top = y >= rect.top && y < rect.top + border;
-            const bool bottom = y <= rect.bottom && y > rect.bottom - border;
-            // Log-only: record whether this hit test landed on a resize edge.
-            const auto reportHit = [](const char *edge) {
-                logNativeMessageOnce(MsgOrigin::Widget, WM_NCHITTEST,
-                                     QStringLiteral("hit=%1").arg(QString::fromLatin1(edge)));
-            };
-            if (top && left) { reportHit("HTTOPLEFT"); *result = HTTOPLEFT; return true; }
-            if (top && right) { reportHit("HTTOPRIGHT"); *result = HTTOPRIGHT; return true; }
-            if (bottom && left) { reportHit("HTBOTTOMLEFT"); *result = HTBOTTOMLEFT; return true; }
-            if (bottom && right) { reportHit("HTBOTTOMRIGHT"); *result = HTBOTTOMRIGHT; return true; }
-            if (left) { reportHit("HTLEFT"); *result = HTLEFT; return true; }
-            if (right) { reportHit("HTRIGHT"); *result = HTRIGHT; return true; }
-            if (top) { reportHit("HTTOP"); *result = HTTOP; return true; }
-            if (bottom) { reportHit("HTBOTTOM"); *result = HTBOTTOM; return true; }
-            reportHit("none");
+            const int hit = resizeHit(this, msg->hwnd, msg->lParam);
+            logNativeMessageOnce(MsgOrigin::Widget, WM_NCHITTEST,
+                                 QStringLiteral("hit=%1").arg(QString::fromLatin1(resizeHitName(hit))));
+            if (hit != HTCLIENT) {
+                *result = hit;
+                return true;
+            }
         }
     }
 #endif

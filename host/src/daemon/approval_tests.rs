@@ -1,0 +1,354 @@
+use std::collections::VecDeque;
+
+use clap::Parser;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, watch};
+
+use crate::input::{Event, InputState};
+use crate::ipc::{self, CONTROL, INPUT};
+use crate::session::{Permission, RemoteState};
+use crate::{CaptureOptions, Cli};
+
+use super::Host;
+
+fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
+    let (active_queue, _queue_rx) = watch::channel(None);
+    let (stats_tx, _stats_rx) = mpsc::channel(8);
+    Host {
+        cli,
+        options: CaptureOptions {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+            max_width: 1920,
+            max_height: 1200,
+            codec: nyadesk_core::encode::h264::Codec::H264,
+            screen: 0,
+        },
+        session: None,
+        pending_offer: None,
+        capture: None,
+        inputs: InputState::default(),
+        active_queue,
+        stats_tx,
+    }
+}
+
+fn offer_event(session_id: &str, auto_accept: bool, requires_approval: bool) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "event": "session.incoming",
+        "data": {
+            "session_id": session_id,
+            "from_device_id": "CTRL12345",
+            "fingerprint": "a".repeat(64),
+            "auto_accept": auto_accept,
+            "requires_approval": requires_approval,
+            "allow_control": true,
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn manual_approval_waits_for_session_approved_and_activates() {
+    // Even with --auto-accept on CLI, requires_approval=true must wait for UI approval.
+    let cli = Cli::try_parse_from(["nyadesk-host", "--auto-accept"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+    let payload = offer_event("100", false, true);
+    assert!(!host.control_message(&mut writer, &payload).await.unwrap());
+    assert!(host.session.is_none());
+    assert!(host.pending_offer.is_some());
+
+    // Second concurrent offer must be rejected while pending_offer is held.
+    let second = offer_event("101", true, false);
+    assert!(!host.control_message(&mut writer, &second).await.unwrap());
+    let (kind, frame) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+    assert_eq!(kind, CONTROL);
+    let msg: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(msg["method"], "session.reject");
+    assert_eq!(msg["params"]["session_id"], "101");
+
+    // UI approves session 100 with control=true.
+    let approved = serde_json::to_vec(&json!({
+        "event": "session.approved",
+        "data": {
+            "session_id": "100",
+            "allow": {"view": true, "control": true}
+        }
+    }))
+    .unwrap();
+    assert!(!host.control_message(&mut writer, &approved).await.unwrap());
+    assert!(host.pending_offer.is_none());
+    let active = host.session.as_mut().expect("session should be active");
+    assert_eq!(active.state.id, 100);
+    // accept_reply(true) was already called; once connected + permission arrives, control is enabled.
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert_eq!(
+        active.state.effective(),
+        Permission {
+            view: true,
+            control: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn manual_approval_respects_view_only_and_cli_mode_cap() {
+    let cli = Cli::try_parse_from(["nyadesk-host", "--mode", "view"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    let payload = offer_event("200", false, true);
+    host.control_message(&mut writer, &payload).await.unwrap();
+    let approved = serde_json::to_vec(&json!({
+        "event": "session.approved",
+        "data": {
+            "session_id": "200",
+            "allow": {"view": true, "control": true}
+        }
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &approved).await.unwrap();
+
+    let active = host.session.as_mut().expect("session should be active");
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert_eq!(
+        active.state.effective(),
+        Permission {
+            view: true,
+            control: false
+        }
+    );
+}
+
+#[tokio::test]
+async fn manual_approval_requires_matching_id_and_view_permission() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    let offer = offer_event("202", false, true);
+    host.control_message(&mut writer, &offer).await.unwrap();
+    let approval = |session_id, view| {
+        serde_json::to_vec(&json!({
+            "event": "session.approved",
+            "data": {"session_id": session_id, "allow": {"view": view, "control": true}}
+        }))
+        .unwrap()
+    };
+    for unrelated_id in ["203", "0202"] {
+        host.control_message(&mut writer, &approval(unrelated_id, true))
+            .await
+            .unwrap();
+        assert!(host.session.is_none());
+        assert_eq!(host.pending_offer.as_ref().unwrap().session_id, "202");
+    }
+
+    host.control_message(&mut writer, &approval("202", false))
+        .await
+        .unwrap();
+    assert!(host.session.is_none());
+    assert!(host.pending_offer.is_none());
+}
+
+#[tokio::test]
+async fn pending_offer_cleared_on_failed_or_closed_state() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    let payload = offer_event("300", false, true);
+    host.control_message(&mut writer, &payload).await.unwrap();
+    assert!(host.pending_offer.is_some());
+
+    let failed = serde_json::to_vec(&json!({
+        "event": "session.state",
+        "data": {"session_id": "300", "state": "failed"}
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &failed).await.unwrap();
+    assert!(host.pending_offer.is_none());
+
+    // Subsequent offer is accepted as a new pending offer.
+    let payload2 = offer_event("301", false, true);
+    host.control_message(&mut writer, &payload2).await.unwrap();
+    assert_eq!(
+        host.pending_offer.as_ref().map(|o| o.session_id.as_str()),
+        Some("301")
+    );
+    host.teardown().await;
+    assert!(host.pending_offer.is_none());
+}
+
+#[tokio::test]
+async fn auto_accept_without_requires_approval_sends_session_accept_immediately() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, mut reader) = tokio::io::duplex(4096);
+
+    let payload = offer_event("400", true, false);
+    host.control_message(&mut writer, &payload).await.unwrap();
+    assert!(host.pending_offer.is_none());
+    assert_eq!(host.session.as_ref().map(|s| s.state.id), Some(400));
+
+    let (kind, frame) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+    assert_eq!(kind, CONTROL);
+    let msg: Value = serde_json::from_slice(&frame).unwrap();
+    assert_eq!(msg["method"], "session.accept");
+    assert_eq!(msg["params"]["session_id"], "400");
+    assert_eq!(
+        msg["params"]["allow"],
+        json!({"view": true, "control": true})
+    );
+}
+
+#[tokio::test]
+async fn input_burst_requires_effective_control_and_stops_at_control_frame() {
+    let cli = Cli::try_parse_from(["nyadesk-host", "--dry-run-input"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+    host.control_message(&mut writer, &offer_event("401", true, false))
+        .await
+        .unwrap();
+
+    let key_down = |session_id, code| {
+        serde_json::to_vec(&json!({
+            "session_id": session_id,
+            "event": {"kind": "key", "code": code, "down": true}
+        }))
+        .unwrap()
+    };
+    let release_events = |host: &mut Host<'_>| {
+        let mut events = Vec::new();
+        host.inputs.release(|event| {
+            events.push(event);
+            Ok(())
+        });
+        events
+    };
+    let (frames, mut inbox) = mpsc::channel(4);
+    let mut pending_control = VecDeque::new();
+    let active = host.session.as_mut().unwrap();
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    host.handle_input_burst(key_down("401", 4), &mut inbox, &mut pending_control);
+    assert!(release_events(&mut host).is_empty());
+
+    // Set readiness directly so this test does not start desktop capture.
+    let active = host.session.as_mut().unwrap();
+    assert!(active.state.accept_reply(true));
+    assert!(active.state.state(RemoteState::Connected));
+    let revoke = br#"{"event":"session.permission","data":{"session_id":"401","view":true,"control":false}}"#.to_vec();
+    let later = key_down("401", 6);
+    frames.try_send((INPUT, key_down("401", 5))).unwrap();
+    frames.try_send((CONTROL, revoke.clone())).unwrap();
+    frames.try_send((INPUT, later.clone())).unwrap();
+
+    host.handle_input_burst(key_down("402", 7), &mut inbox, &mut pending_control);
+    assert_eq!(
+        release_events(&mut host),
+        [Event::Key {
+            code: 5,
+            down: false
+        }]
+    );
+    assert_eq!(pending_control.pop_front(), Some(revoke));
+    assert_eq!(inbox.try_recv().unwrap(), (INPUT, later));
+}
+
+#[tokio::test]
+async fn relay_session_caps_initial_capture_quality_only_once() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    let offer = offer_event("600", true, false);
+    host.control_message(&mut writer, &offer).await.unwrap();
+    let active = host.session.as_ref().expect("session active");
+    assert_eq!(active.options.fps, 60);
+    assert_eq!(active.options.bitrate_bps, 8_000_000);
+    assert_eq!(
+        (active.options.max_width, active.options.max_height),
+        (1920, 1200)
+    );
+
+    let connected = serde_json::to_vec(&json!({
+        "event": "session.state",
+        "data": {"session_id": "600", "state": "connected", "transport": "relay"}
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &connected).await.unwrap();
+
+    let active = host.session.as_ref().expect("session active");
+    assert_eq!(active.options.fps, 30);
+    assert_eq!(active.options.bitrate_bps, 1_200_000);
+    assert_eq!(
+        (active.options.max_width, active.options.max_height),
+        (1280, 720)
+    );
+    assert_eq!(active.live_options.borrow().bitrate_bps, 1_200_000);
+
+    // A later UI quality choice must not be clobbered by repeated state.
+    let mut chosen = *active.live_options.borrow();
+    chosen.fps = 60;
+    chosen.bitrate_bps = 4_000_000;
+    active.live_options.send_replace(chosen);
+    host.control_message(&mut writer, &connected).await.unwrap();
+    let active = host.session.as_ref().expect("session active");
+    assert_eq!(active.live_options.borrow().fps, 60);
+    assert_eq!(active.live_options.borrow().bitrate_bps, 4_000_000);
+
+    // Direct QUIC sessions keep the user's quality untouched.
+    let (mut writer2, _reader2) = tokio::io::duplex(4096);
+    let mut host2 = test_host(&cli);
+    let offer2 = offer_event("601", true, false);
+    host2.control_message(&mut writer2, &offer2).await.unwrap();
+    let quic = serde_json::to_vec(&json!({
+        "event": "session.state",
+        "data": {"session_id": "601", "state": "connected", "transport": "quic"}
+    }))
+    .unwrap();
+    host2.control_message(&mut writer2, &quic).await.unwrap();
+    let active = host2.session.as_ref().expect("session active");
+    assert_eq!(active.options.fps, 60);
+    assert_eq!(active.options.bitrate_bps, 8_000_000);
+}
+
+#[tokio::test]
+async fn parses_float_net_feedback_and_updates_channel() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    let offer = offer_event("500", true, false);
+    host.control_message(&mut writer, &offer).await.unwrap();
+    let fb_rx = host
+        .session
+        .as_ref()
+        .expect("session active")
+        .net_feedback
+        .subscribe();
+
+    // Exact wire shape emitted by nyadesk-net (float rtt_ms/write_ms + cumulative dropped).
+    let payload = br#"{"event":"session.net_feedback","data":{"session_id":"500","rtt_ms":12.5,"write_ms":0.4,"video_queue_len":2,"dropped":3,"congested":false}}"#;
+    assert!(!host.control_message(&mut writer, payload).await.unwrap());
+
+    let got = *fb_rx.borrow();
+    assert_eq!(got.seq, 1);
+    assert!((got.rtt_ms - 12.5).abs() < 1e-6);
+    assert!((got.write_ms - 0.4).abs() < 1e-6);
+    assert_eq!(got.video_queue_len, 2);
+    assert_eq!(got.dropped, 3);
+    assert!(!got.congested);
+}

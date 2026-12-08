@@ -48,10 +48,24 @@ private slots:
 private:
     void setupTrayIcon();
     void updateNavIcons();
-    void startDaemonConnection();
-    void tryAttachDaemon();
     void setSignalingBadge(bool online, bool connecting, const QString &error = {});
     void appendLog(const QString &text);
+    void activateMainWindow();
+    void handleIncoming(const QJsonObject &data);
+    void closeApprovalPopup(const QString &sessionId);
+    void closeAllApprovalPopups();
+    void showControlledBanner(const QString &sessionId);
+    void hideControlledBanner();
+    void updateControlledBanner();
+
+    void setupDaemonConnection();
+    void startDaemonConnection();
+    void tryAttachDaemon();
+    void shutdownDaemonConnection();
+    void stopDaemonProcesses();
+    void quitAfterSavingSettings();
+    QString logRequestError(const QJsonObject &error);
+
     struct RemoteTarget {
         QString deviceId;
         QString pairingCode;
@@ -61,18 +75,16 @@ private:
         QPointer<RemoteViewWindow> window;
     };
 
+    void autoConnectFromEnvironment();
     bool connectToTarget(const QString &deviceId, const QString &pairingCode = {});
     void finishConnectAttempt();
     void openRemoteWindow(const QString &sessionId, const RemoteTarget &target);
     void closeRemoteWindows();
-    void activateMainWindow();
-    void quitAfterSavingSettings();
-    void handleIncoming(const QJsonObject &data);
-    void closeApprovalPopup(const QString &sessionId);
-    void closeAllApprovalPopups();
-    void showControlledBanner(const QString &sessionId);
-    void hideControlledBanner();
-    void updateControlledBanner();
+    void notifyRemoteWindowsDisconnected();
+    bool handleOutgoingResponse(const QString &kind, const QString &id, bool ok,
+                                const QJsonObject &result, const QJsonObject &error);
+    void handleSessionEvent(const QString &event, const QJsonObject &data);
+    void handleSessionState(const QJsonObject &data);
 
     NetClient *m_net = nullptr;
     ProcessManager *m_procs = nullptr;
