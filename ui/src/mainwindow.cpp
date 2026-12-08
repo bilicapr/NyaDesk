@@ -127,7 +127,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         "#controlledBar{background:#2b6cf7;}"
         "#controlledBar QLabel{color:#ffffff;background:transparent;font-size:13px;}"
         "#controlledDisconnect{color:#ffffff;background:rgba(255,255,255,0.18);"
-        "border:1px solid rgba(255,255,255,0.55);border-radius:4px;padding:4px 14px;}"
+        "border:1px solid rgba(255,255,255,0.55);border-radius:6px;padding:4px 14px;}"
         "#controlledDisconnect:hover{background:rgba(255,255,255,0.32);}"));
     auto *barLayout = new QHBoxLayout(m_controlledBar);
     barLayout->setContentsMargins(16, 8, 16, 8);

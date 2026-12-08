@@ -28,7 +28,7 @@ QMenu {
 QMenu::item {
     padding: 8px 24px 8px 12px;
     margin: 1px 4px;
-    border-radius: 6px;
+    border-radius: 8px;
     min-width: 170px;
     color: #1f2329;
 }
@@ -117,7 +117,7 @@ public:
 
 protected:
     void enterEvent(QEnterEvent *) override {
-        setStyleSheet(QStringLiteral("RichMenuRow { background:#eef2f7; border-radius:6px; }"));
+        setStyleSheet(QStringLiteral("RichMenuRow { background:#eef2f7; border-radius:8px; }"));
     }
     void leaveEvent(QEvent *) override {
         setStyleSheet(QStringLiteral("RichMenuRow { background:transparent; }"));
@@ -357,7 +357,7 @@ void ControlCenterMenu::rebuild() {
             QColor(0x4e, 0x59, 0x69), 15));
         muteBtn->setCursor(Qt::PointingHandCursor);
         muteBtn->setStyleSheet(QStringLiteral("QPushButton{background:transparent;border:none;}"
-                                              "QPushButton:hover{background:#eef2f7;border-radius:6px;}"));
+                                              "QPushButton:hover{background:#eef2f7;border-radius:8px;}"));
         row->addWidget(muteBtn);
 
         auto *lbl = new QLabel(QStringLiteral("音量"), panel);

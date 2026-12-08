@@ -387,7 +387,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
     m_hudLabel->setAlignment(Qt::AlignLeft | Qt::AlignTop);
     m_hudLabel->setStyleSheet(QStringLiteral(
         "background:rgba(14,17,22,205);color:#eef2f7;"
-        "border:1px solid rgba(255,255,255,0.10);border-radius:8px;"
+        "border:1px solid rgba(255,255,255,0.10);border-radius:10px;"
         "padding:8px 11px;"
         "font-family:'HarmonyOS Sans SC','HarmonyOS Sans SC Medium','Microsoft YaHei UI',sans-serif;font-size:11px;"));
     m_hudLabel->setVisible(m_overlayVisible);

@@ -12,6 +12,7 @@
 #include <QVector>
 
 class QCheckBox;
+class QFile;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -88,6 +89,10 @@ class DebugLog : public QObject {
 public:
     static DebugLog *instance();
     static void installQtHandler();
+    static void installCrashHandler();
+    // %APPDATA%\NyaDesk\logs on Windows, the same folder the daemons use
+    // for settings.json / device.json.
+    static QString logDirectory();
     static void showDialog(QWidget *parent = nullptr);
 
     void append(const QString &source, const QString &level, const QString &message);
@@ -113,6 +118,11 @@ private:
     explicit DebugLog(QObject *parent = nullptr);
     static QString stripAnsi(const QString &s);
     static QString detectLevel(const QString &line);
+    // The *Locked helpers are called with m_mutex held. Logs rotate at 5 MiB
+    // and only the ten newest files are kept.
+    void writeLogFileLocked(const DebugEntry &entry);
+    bool openLogFileLocked();
+    void pruneLogFilesLocked();
 
     mutable QMutex m_mutex;
     std::deque<DebugEntry> m_entries;
@@ -120,6 +130,9 @@ private:
     UiPerfSnapshot m_uiPerf;
     HostPerfSnapshot m_hostPerf;
     QPointer<class DebugDialog> m_dialog;
+    QFile *m_logFile = nullptr;
+    QString m_logFilePath;
+    qint64 m_logFileSize = 0;
 };
 
 class DebugDialog : public QDialog {

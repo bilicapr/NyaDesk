@@ -11,12 +11,64 @@
 #include <QWidget>
 
 #ifdef Q_OS_WIN
+#include <QAbstractNativeEventFilter>
+#include <QApplication>
+#include <dwmapi.h>
 #include <windows.h>
 #include <windowsx.h>
+
+namespace {
+// The thick frame that enables DWM corner rounding normally eats 8px on
+// every side. This filter runs before Qt's own message handling (a plain
+// nativeEvent() override arrives too late for WM_NCCALCSIZE) and restores
+// the whole window rectangle as client area.
+class FramelessNativeFilter : public QAbstractNativeEventFilter {
+public:
+    explicit FramelessNativeFilter(HWND hwnd) : m_hwnd(hwnd) {}
+
+    bool nativeEventFilter(const QByteArray &, void *message, qintptr *result) override {
+        auto *msg = static_cast<MSG *>(message);
+        if (msg->hwnd != m_hwnd)
+            return false;
+        if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
+            *result = 0;
+            return true;
+        }
+        if (msg->message == WM_GETMINMAXINFO) {
+            auto *info = reinterpret_cast<MINMAXINFO *>(msg->lParam);
+            HMONITOR monitor = MonitorFromWindow(m_hwnd, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO monitorInfo{};
+            monitorInfo.cbSize = sizeof(monitorInfo);
+            if (GetMonitorInfoW(monitor, &monitorInfo)) {
+                info->ptMaxPosition.x = monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
+                info->ptMaxPosition.y = monitorInfo.rcWork.top - monitorInfo.rcMonitor.top;
+                info->ptMaxSize.x = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
+                info->ptMaxSize.y = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
+                *result = 0;
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    HWND m_hwnd;
+};
+} // namespace
 #endif
 
 FramelessWindow::FramelessWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowFlag(Qt::FramelessWindowHint, true);
+}
+
+FramelessWindow::~FramelessWindow() {
+#ifdef Q_OS_WIN
+    if (m_nativeFilter) {
+        qApp->removeNativeEventFilter(m_nativeFilter);
+        delete m_nativeFilter;
+        m_nativeFilter = nullptr;
+    }
+#endif
 }
 
 void FramelessWindow::installTitleBar(QWidget *leftContent) {
@@ -98,6 +150,37 @@ void FramelessWindow::changeEvent(QEvent *event) {
     QMainWindow::changeEvent(event);
 }
 
+void FramelessWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+#ifdef Q_OS_WIN
+    if (!m_dwmRounded) {
+        m_dwmRounded = true;
+        const HWND hwnd = reinterpret_cast<HWND>(winId());
+        // DWM only rounds resizable top-level windows, so give this
+        // popup-style frameless window the thick-frame bit; WM_NCCALCSIZE
+        // below removes the non-client area again, and WM_GETMINMAXINFO keeps
+        // a maximised window inside the work area.
+        LONG_PTR style = GetWindowLongPtr(hwnd, GWL_STYLE);
+        style &= ~WS_POPUP;
+        style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+        SetWindowLongPtr(hwnd, GWL_STYLE, style);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        // Ask DWM for the standard Windows 11 corner rounding.
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+        const DWORD preference = 2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference,
+                              sizeof(preference));
+        if (!m_nativeFilter) {
+            m_nativeFilter = new FramelessNativeFilter(hwnd);
+            qApp->installNativeEventFilter(m_nativeFilter);
+        }
+    }
+#endif
+}
+
 bool FramelessWindow::eventFilter(QObject *watched, QEvent *event) {
     if (auto *btn = qobject_cast<QPushButton *>(watched);
         btn && btn->objectName() == QStringLiteral("titleButtonClose")) {
@@ -145,6 +228,28 @@ bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
 #ifdef Q_OS_WIN
     if (eventType == "windows_generic_MSG") {
         auto *msg = static_cast<MSG *>(message);
+        if (msg->message == WM_NCCALCSIZE && msg->wParam == TRUE) {
+            // The thick frame added above must not eat into the client area;
+            // the whole window rectangle is content.
+            *result = 0;
+            return true;
+        }
+        if (msg->message == WM_GETMINMAXINFO) {
+            // Maximised, a thick-framed window would otherwise hang past the
+            // screen edge by the frame thickness.
+            auto *info = reinterpret_cast<MINMAXINFO *>(msg->lParam);
+            HMONITOR monitor = MonitorFromWindow(HWND(winId()), MONITOR_DEFAULTTONEAREST);
+            MONITORINFO monitorInfo{};
+            monitorInfo.cbSize = sizeof(monitorInfo);
+            if (GetMonitorInfoW(monitor, &monitorInfo)) {
+                info->ptMaxPosition.x = monitorInfo.rcWork.left - monitorInfo.rcMonitor.left;
+                info->ptMaxPosition.y = monitorInfo.rcWork.top - monitorInfo.rcMonitor.top;
+                info->ptMaxSize.x = monitorInfo.rcWork.right - monitorInfo.rcWork.left;
+                info->ptMaxSize.y = monitorInfo.rcWork.bottom - monitorInfo.rcWork.top;
+                *result = 0;
+                return true;
+            }
+        }
         if (msg->message == WM_NCHITTEST && !isMaximized()) {
             const int border = qMax(6, qRound(6.0 * devicePixelRatioF()));
             RECT rect{};

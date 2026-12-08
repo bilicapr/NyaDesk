@@ -435,13 +435,13 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     m_disconnectBanner->setObjectName(QStringLiteral("disconnectBanner"));
     m_disconnectBanner->setStyleSheet(QStringLiteral(
         "QFrame#disconnectBanner{background:rgba(20,24,32,238);border:1px solid rgba(255,255,255,0.14);"
-        "border-radius:12px;}"
+        "border-radius:14px;}"
         "QLabel{background:transparent;color:#f3f6fb;}"
-        "QPushButton#reconnectBtn{background:#2b6cf7;color:#ffffff;border:none;border-radius:7px;"
+        "QPushButton#reconnectBtn{background:#2b6cf7;color:#ffffff;border:none;border-radius:8px;"
         "padding:7px 16px;font-size:13px;font-weight:600;}"
         "QPushButton#reconnectBtn:hover{background:#1e5ce0;}"
         "QPushButton#closeDiscBtn{background:rgba(255,255,255,0.12);color:#e6edf3;border:none;"
-        "border-radius:7px;padding:7px 16px;font-size:13px;}"
+        "border-radius:8px;padding:7px 16px;font-size:13px;}"
         "QPushButton#closeDiscBtn:hover{background:rgba(255,255,255,0.20);}"));
     auto *discCol = new QVBoxLayout(m_disconnectBanner);
     discCol->setContentsMargins(24, 20, 24, 20);
