@@ -125,6 +125,8 @@ pub struct CaptureError {
     /// Runtime context such as the texture format that was actually returned.
     detail: Option<String>,
     source: Option<WinError>,
+    /// The desktop texture used a format this backend cannot read (HDR/10-bit).
+    unsupported_format: bool,
 }
 
 impl CaptureError {
@@ -133,15 +135,31 @@ impl CaptureError {
             operation,
             detail: None,
             source: None,
+            unsupported_format: false,
         }
     }
 
+    #[allow(dead_code)]
     fn message_detail(operation: &'static str, detail: impl Into<String>) -> Self {
         Self {
             operation,
             detail: Some(detail.into()),
             source: None,
+            unsupported_format: false,
         }
+    }
+
+    fn unsupported_format(operation: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            operation,
+            detail: Some(detail.into()),
+            source: None,
+            unsupported_format: true,
+        }
+    }
+
+    fn is_unsupported_format(&self) -> bool {
+        self.unsupported_format
     }
 
     fn from_win(operation: &'static str, source: WinError) -> Self {
@@ -149,6 +167,7 @@ impl CaptureError {
             operation,
             detail: None,
             source: Some(source),
+            unsupported_format: false,
         }
     }
 
@@ -403,6 +422,26 @@ impl DesktopCapture {
                 &mut self.scratch,
             );
             match result {
+                Err(error) if error.is_unsupported_format() => {
+                    // HDR / 10-bit desktop: duplication can only hand back its
+                    // native format, which the CPU path cannot read. BitBlt
+                    // composites the desktop to SDR, so switch capture to GDI
+                    // for good and deliver this frame from there.
+                    self.pipeline = None;
+                    let gdi = GdiFallback::open(self.screen)?;
+                    self.gdi_fallback = Some(gdi);
+                    let pts_us = self.start.elapsed().as_micros() as u64;
+                    let seq = self.next_seq;
+                    let frame = self.gdi_fallback.as_mut().unwrap().grab(
+                        self.screen,
+                        pts_us,
+                        seq,
+                        cap_target,
+                        &mut self.scratch,
+                    )?;
+                    self.next_seq += 1;
+                    return Ok(Some(frame));
+                }
                 Err(error) if error.is_access_lost() => {
                     self.pipeline = None;
                     if attempt == 1 {
@@ -1236,8 +1275,8 @@ impl Pipeline {
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
             // Report what came back: an HDR/10-bit desktop texture (or a 0x0
             // frame while the monitor sleeps) is the usual culprit.
-            return Err(CaptureError::message_detail(
-                "expected a nonempty BGRA8 desktop texture",
+            return Err(CaptureError::unsupported_format(
+                "desktop texture format is not BGRA8",
                 format!("format={}, {}x{}", desc.Format.0, desc.Width, desc.Height),
             ));
         }
