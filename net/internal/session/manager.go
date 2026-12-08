@@ -5,9 +5,11 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -500,18 +502,62 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 	return local
 }
 
+// candidateSummary renders address families and candidate types so a relay
+// fallback can be explained from the log alone: v6-only peers against a v4-only
+// host, or a missing srflx mapping, look completely different here.
+func candidateSummary(candidates []signal.Candidate) string {
+	v4, v6, srflx, host := 0, 0, 0, 0
+	sample := make([]string, 0, 8)
+	for _, c := range candidates {
+		switch c.Family {
+		case "ipv4":
+			v4++
+		case "ipv6":
+			v6++
+		}
+		if c.Type == "srflx" {
+			srflx++
+		} else {
+			host++
+		}
+		if len(sample) < 8 {
+			sample = append(sample, c.Type+"/"+c.Family+"="+c.Addr)
+		}
+	}
+	return fmt.Sprintf("v4=%d v6=%d srflx=%d host=%d [%s]",
+		v4, v6, srflx, host, strings.Join(sample, " "))
+}
+
+func addrList(addrs []netip.AddrPort) string {
+	out := make([]string, 0, len(addrs))
+	for i, a := range addrs {
+		if i >= 8 {
+			break
+		}
+		out = append(out, a.String())
+	}
+	return strings.Join(out, " ")
+}
+
 func (m *Manager) probe(ctx context.Context, e *entry, candidates []signal.Candidate) ([]netip.AddrPort, error) {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
+	m.log.Info("peer candidates", "session_id", e.id, "role", e.role,
+		"count", len(candidates), "summary", candidateSummary(candidates))
 	endpoints, err := m.sockets.Probe(pctx, e.number, candidates, e.updates)
 	if err == nil {
-		m.log.Info("udp probes received", "session_id", e.id, "role", e.role, "candidates", len(endpoints))
+		m.log.Info("udp probes received", "session_id", e.id, "role", e.role,
+			"candidates", len(endpoints), "endpoints", addrList(endpoints))
+	} else {
+		m.log.Info("udp probes failed", "session_id", e.id, "role", e.role, "error", err)
 	}
 	return endpoints, err
 }
 
 func (m *Manager) offer(e *entry) {
 	local := m.gatherImmediateAndTrickle(e)
+	m.log.Info("local candidates", "session_id", e.id, "role", e.role,
+		"count", len(local), "summary", candidateSummary(local))
 	if len(local) == 0 {
 		m.finish(e, fault(CandidatesEmpty, punch.ErrEmpty))
 		return
