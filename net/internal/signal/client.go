@@ -97,9 +97,9 @@ type Client struct {
 	candidateSent  uint64
 	candidateBytes uint64
 	candidateMaxUs uint64
-	candidateLast  time.Time
 	candidateSess  string
 	candidatePeer  string
+	candidateTimer *time.Timer
 }
 
 func componentLogger() *slog.Logger { return slog.Default().With("component", "signal") }
@@ -374,12 +374,13 @@ func (c *Client) Send(ctx context.Context, to string, payload Payload) error {
 
 // recordCandidateSend aggregates trickled ICE candidates (the only high-rate
 // signaling payload) into one line per second instead of one line per candidate.
+// A deferred one-shot timer guarantees the window is reported even when only a
+// single candidate is sent.
 func (c *Client) recordCandidateSend(sessionID, peer string, bytes int, elapsed time.Duration, err error) {
-	now := time.Now()
+	log := c.logger()
+	log.Debug("candidate sent", "session_id", sessionID, "peer", peer, "bytes", bytes,
+		"elapsed_ms", elapsed.Milliseconds(), "error", err)
 	c.statsMu.Lock()
-	if c.candidateLast.IsZero() {
-		c.candidateLast = now
-	}
 	c.candidateSent++
 	c.candidateBytes += uint64(bytes)
 	us := uint64(elapsed.Microseconds())
@@ -387,25 +388,24 @@ func (c *Client) recordCandidateSend(sessionID, peer string, bytes int, elapsed 
 		c.candidateMaxUs = us
 	}
 	c.candidateSess, c.candidatePeer = sessionID, peer
-	maxUs := c.candidateMaxUs
-	flush := now.Sub(c.candidateLast) >= time.Second
-	var sent, total uint64
-	if flush {
-		sent, total = c.candidateSent, c.candidateBytes
-		c.candidateSent, c.candidateBytes, c.candidateMaxUs = 0, 0, 0
-		c.candidateLast = now
+	if c.candidateTimer == nil {
+		c.candidateTimer = time.AfterFunc(time.Second, c.flushCandidateStats)
 	}
 	c.statsMu.Unlock()
-	if !flush {
-		if err != nil {
-			c.logger().Warn("candidate send failed", "session_id", sessionID, "peer", peer,
-				"bytes", bytes, "error", err)
-		}
+}
+
+func (c *Client) flushCandidateStats() {
+	c.statsMu.Lock()
+	sent, total, maxUs := c.candidateSent, c.candidateBytes, c.candidateMaxUs
+	sessionID, peer := c.candidateSess, c.candidatePeer
+	c.candidateSent, c.candidateBytes, c.candidateMaxUs = 0, 0, 0
+	c.candidateTimer = nil
+	c.statsMu.Unlock()
+	if sent == 0 {
 		return
 	}
 	c.logger().Info("signal candidates sent", "count", sent, "bytes", total,
-		"session_id", sessionID, "peer", peer, "max_ms", float64(maxUs)/1000.0,
-		"last_error", err)
+		"session_id", sessionID, "peer", peer, "max_ms", float64(maxUs)/1000.0)
 }
 
 // hibernationPing matches NyaDesk_SERVER's Cloudflare DO WebSocketRequestResponsePair
@@ -571,8 +571,22 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 	var rxCandidates, rxCandidateBytes int
 	rxLast := time.Now()
 	rxSession, rxPeer := "", ""
+	flushRx := func() {
+		if rxCandidates == 0 {
+			return
+		}
+		now := time.Now()
+		log.Info("signal candidates received", "count", rxCandidates, "bytes", rxCandidateBytes,
+			"session_id", rxSession, "peer", rxPeer,
+			"interval_ms", now.Sub(rxLast).Milliseconds())
+		rxCandidates, rxCandidateBytes = 0, 0
+		rxLast = now
+	}
+	defer flushRx()
 	rxLog := func(msg Message, size int) {
 		if msg.Type == "signal" && msg.Payload != nil && msg.Payload.Kind == "candidate" {
+			log.Debug("candidate received", "session_id", msg.Payload.SessionID, "peer", msg.From,
+				"addr", msg.Payload.Candidate, "bytes", size)
 			rxCandidates++
 			rxCandidateBytes += size
 			if msg.Payload.SessionID != "" {
@@ -580,11 +594,7 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			}
 			rxPeer = msg.From
 			if now := time.Now(); now.Sub(rxLast) >= time.Second {
-				log.Info("signal candidates received", "count", rxCandidates, "bytes", rxCandidateBytes,
-					"session_id", rxSession, "peer", rxPeer,
-					"interval_ms", now.Sub(rxLast).Milliseconds())
-				rxCandidates, rxCandidateBytes = 0, 0
-				rxLast = now
+				flushRx()
 			}
 			return
 		}
@@ -624,6 +634,7 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
 			return true, errors.New("signaling pong timed out")
 		case <-ticker.C:
+			flushRx()
 			if pongPending {
 				log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
 				return true, errors.New("signaling pong timed out")
