@@ -8,9 +8,18 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
 [ -d dist/NyaDesk ] || {
-  echo "[installer] dist/NyaDesk missing; run 'make dist' first" >&2
+  echo "[installer] dist/NyaDesk missing; run scripts/dist.sh first" >&2
   exit 1
 }
+
+# The installer bundles the same runtime-only tree as the portable ZIP.
+# Refuse a staging directory produced by an older packager instead of shipping its docs.
+for entry in docs README.md '使用说明.txt'; do
+  if [[ -e "dist/NyaDesk/$entry" || -L "dist/NyaDesk/$entry" ]]; then
+    echo "[installer] stale dist/NyaDesk payload contains $entry; rebuild it with scripts/dist.sh" >&2
+    exit 1
+  fi
+done
 
 VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
 VERSION=${VERSION:-0.0.0}

@@ -2,7 +2,7 @@
 # Assemble a Windows distribution folder and zip it.
 # Layout: nyadesk.exe and the Qt runtime live at the root (as windeployqt
 # expects); the helper executables ship under bin\ next to it.
-# Expects: target/debug/{nyadesk-net,nyadesk-host}.exe,
+# Expects: target/<debug|release>/{nyadesk-net,nyadesk-host}.exe,
 #          build/ui/<CONFIG>/nyadesk.exe with Qt runtime deployed by windeployqt.
 set -euo pipefail
 
@@ -24,7 +24,7 @@ for f in "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" \
 done
 
 rm -rf "$OUT" "$ZIP"
-mkdir -p "$OUT/docs" "$OUT/bin"
+mkdir -p "$OUT/bin"
 
 cp "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" "$OUT/bin/"
 cp "$SRC_UI/nyadesk.exe" "$SRC_UI/nyadesk_core.dll" "$OUT/"
@@ -74,32 +74,6 @@ for lib in avcodec avutil swresample swscale; do
     [ -f "$dll" ] && cp "$dll" "$OUT/"
   done
 done
-
-cp README.md "$OUT/"
-cp docs/*.md "$OUT/docs/"
-
-VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
-VERSION=${VERSION:-0.0.0}
-
-cat > "$OUT/使用说明.txt" <<EOF
-NyaDesk ${VERSION}（Windows x64）
-
-组件：
-  nyadesk.exe        主控端界面（启动时会自动拉起 bin 下的守护进程）
-  bin\nyadesk-net.exe   网络守护进程（P2P 打洞 + QUIC）
-  bin\nyadesk-host.exe  被控端（采集/编码/输入注入）
-
-快速开始：
-  直接双击 nyadesk.exe。它会自动启动本机服务并生成配对码；
-  在被控端界面打开「允许他人远程协助」，把 9 位设备 ID 或 6 位配对码发给对方，
-  控制端填入后点「连接」即可。
-
-说明：
-  - 默认信令服务器为 http://127.0.0.1:8787（本地开发）；生产环境请在
-    nyadesk 的“设置 → 连接设置”里改成 https:// 地址。
-  - 首次运行时 Windows 防火墙可能弹窗，请允许 bin\nyadesk-net.exe 的 UDP 入站。
-  - 视频与键鼠始终端到端加密（QUIC + 自签证书指纹绑定）。
-EOF
 
 powershell -NoProfile -Command "Compress-Archive -Path '$(cygpath -w "$OUT")' -DestinationPath '$(cygpath -w "$ZIP")' -Force" >/dev/null
 echo "[dist] $ZIP"

@@ -70,7 +70,8 @@ make ui dist
 | `nyadesk_core.dll` | Rust 核心（捕获/编解码/注入） |
 | `platforms/`、`styles/`、`tls/`、`imageformats/` 等 | windeployqt 部署的 Qt 插件 |
 | `Qt6*.dll`、`vc_redist` 相关 DLL | Qt 运行库 |
-| `docs/`、`使用说明.txt` | 文档 |
+
+安装包和便携 ZIP 均不附带 `使用说明.txt`、`docs/` 或 `README.md`；文档保留在源码仓库。
 
 `make dist` 默认出 Debug 包；正式分发按 [README 的 Release 打包流程](../README.md#为非开发机打包-release-版)。
 交付时保留 `dist/NyaDesk-win64-<version>.zip`，避免后续打包覆盖同名便携包。
