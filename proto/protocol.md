@@ -68,7 +68,7 @@ role（ui/host）关联。
 | method | params | result |
 |---|---|---|
 | `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
-| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, enable_relay, relay_url, pairing_code, pairing_expires_at, server_connected}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, prefer_physical_udp, enable_relay, relay_url, pairing_code, pairing_expires_at, server_connected}` |
 | `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
 | `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
 | `session.connect` | `{device_id, password?, pairing_code?, mode:"view"\|"control"}` | `{session_id}` |
@@ -76,7 +76,7 @@ role（ui/host）关联。
 | `session.reject` | `{session_id, reason}` | `{}` |
 | `session.close` | `{session_id}` | `{}` |
 | `session.control` | `{session_id, action, ...}`（画质、切屏、锁屏、剪贴板、`force_idr` 等） | `{}` |
-| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, enable_relay?:bool, relay_url?:string}` | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, prefer_physical_udp?:bool, enable_relay?:bool, relay_url?:string}` | `{}` |
 
 事件：
 

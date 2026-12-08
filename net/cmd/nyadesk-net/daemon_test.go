@@ -249,3 +249,44 @@ func TestUISessionRejectTransitionsHostToFailed(t *testing.T) {
 	}
 	t.Fatal("did not observe host session.state=failed after UI reject")
 }
+
+func TestPhysicalUDPPreferencePersists(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	id, err := device.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(dir)
+	if err != nil || cfg.PreferPhysicalUDP {
+		t.Fatalf("expected the default system route: %+v, %v", cfg, err)
+	}
+	app, err := newDaemon(ctx, dir, "test", cfg, id, slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		got, err := config.Load(dir)
+		if err != nil || got.PreferPhysicalUDP != want {
+			t.Fatalf("saved preference = %t, want %t (error %v)", got.PreferPhysicalUDP, want, err)
+		}
+		info, fault := app.Call(ctx, ipc.UI, ipc.Request{Method: "device.info"})
+		if fault != nil || info.(map[string]any)["prefer_physical_udp"] != want {
+			t.Fatalf("device.info does not report the saved preference %t: %+v (%+v)", want, info, fault)
+		}
+	}
+	update := func(params string) {
+		t.Helper()
+		_, fault := app.Call(ctx, ipc.UI, ipc.Request{Method: "settings.update", Params: json.RawMessage(params)})
+		if fault != nil {
+			t.Fatal(fault)
+		}
+	}
+	update(`{"prefer_physical_udp":true}`)
+	check(true)
+	update(`{"fps":30}`)
+	check(true)
+	update(`{"prefer_physical_udp":false}`)
+	check(false)
+}
