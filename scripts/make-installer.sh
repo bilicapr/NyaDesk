@@ -67,7 +67,6 @@ fi
 
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@RUNPROGRAM@|$RUNPROGRAM|g" \
   scripts/installer/qifw/config/config.xml > "$STAGE/config/config.xml"
-cp scripts/installer/qifw/config/controller.qs "$STAGE/config/controller.qs"
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@DATE@|$DATE|g" \
   scripts/installer/qifw/packages/org.nyadesk.app/meta/package.xml \
   > "$STAGE/packages/org.nyadesk.app/meta/package.xml"

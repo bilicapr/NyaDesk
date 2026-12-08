@@ -72,3 +72,28 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 
 锁屏、UAC 安全桌面、Session 0 不保证可控；首版不做 Windows 服务，按图形会话运行。
 Linux 侧仅有编译与设计文档（`docs/wayland.md`），尚未实机验证。
+
+## 8. 客户端分层与模块边界
+
+NyaDesk 桌面 UI、网络守护进程和被控端是三个独立进程。Qt 不直接访问公网信令或操作被控端资源；Go 不依赖 Qt 或 Rust 的类型；Rust 被控端通过 IPC 上报采集数据并接收经过会话和权限校验的指令。跨进程结构与帧类型统一定义在 [`proto/protocol.md`](../proto/protocol.md)。
+
+| 层 | 位置 | 负责 |
+|---|---|---|
+| 桌面表现 | `ui/src` | 窗口、设置、远程画面和输入。`assistpage`、`favoritespage` 和 `settings_*` 独立；`devicestore` 管理收藏持久化。`remoteview_*` 分离解码、渲染和输入；`framelessdialog` 统一应用弹窗窗口边框。 |
+| 本地客户端 | `ui/src/netclient.cpp`、`mediareader.cpp` | 分离控制与媒体。控制连接收到匹配的 `hello` 成功回包后才通知 UI；媒体线程按会话号分发帧，不经过 GUI 消息队列。 |
+| IPC 路由 | `net/internal/ipc` | `codec` 读写帧，`router` 校验握手、帧类型、请求和响应，`peer`/`broadcast` 管理有界队列和回压。 |
+| 守护进程业务 | `net/cmd/nyadesk-net` | 本地 RPC、配置、配对和信令生命周期；会话协商由 `net/internal/session` 的控制端／被控端模块分别处理。 |
+| 被控端 | `host/src/daemon` | 事件循环编排会话；生命周期、屏幕采集协调、剪贴板和远端控制各自维护。 |
+
+### 路由约束
+
+- 控制端和媒体端分别握手。录入错误参数不会调用实际业务；可识别请求 ID 的错误关联到该请求回复。
+- 服务停止会关闭监听及连接，并取消正在使用上下文的 RPC。等待中的读连接不占用业务线程；半截帧有独立超时。
+- 视频包和控制事件包含会话 ID。新连接、关闭某个窗口或窗口外观变化不会复用其他会话的视频接收器。
+- IPC 角色用于固定角色与会话路由，不是替代本地 OS 访问控制的安全边界；网络对端仍需原有 QUIC 和设备／配对验证。
+
+### 回归检查
+
+- `cd net && go test ./...`；路由附加检查：`go test -race ./internal/ipc ./cmd/nyadesk-net ./internal/session`。
+- `cargo test -p nyadesk-host`；如本机有 FFmpeg 依赖，设置 `FFMPEG_DIR` 并将其 `bin` 加入 `PATH`。
+- 以浅色、深色分别打开新增收藏、自定义验证码、安全密码、邀请确认、选择目录、调试日志和导出日志；确认无 Windows 标题栏、可拖动、Esc／关闭按钮均不提交。UAC、资源管理器和安装器是独立应用，不受客户端自绘窗口影响。

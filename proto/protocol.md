@@ -23,7 +23,7 @@ Status: **updated for v0.2 (backward-compatible with proto=1)**。三端（Go / 
 - Windows：`\\.\pipe\nyadesk-net-<profile>`（控制）、`\\.\pipe\nyadesk-net-<profile>-media`（媒体）
 - Linux：`$XDG_RUNTIME_DIR/nyadesk/<profile>/net.sock`（控制）、`net-media.sock`（媒体）
 
-连接建立后客户端首先发送 `hello`（控制连接）。每条消息的帧格式：
+连接建立后客户端首先发送 `hello`（控制连接），必须收到相同 `id` 的成功响应后才可调用业务方法。每条消息的帧格式：
 
 ```
 u32 length      # = 1 (type) + payload length
@@ -56,6 +56,8 @@ role（ui/host）关联。
 {"id":"req-1","ok":true,"result":{}}
 {"id":"req-1","ok":false,"error":{"code":"AUTH_FAILED","message":"..."}}
 ```
+
+路由层在调用业务代码前校验消息和角色：控制、键鼠输入不超过 64 KiB，仅 UI 控制端可发键鼠，仅 Host 媒体端可发视频。已认证连接上的单条无效请求若有合法 `id`，返回关联的 `INVALID_REQUEST`；非法帧长度或持续的错误流量会断开该客户端。空闲连接保持打开，不完整的帧才会超时。
 
 事件（无 id）：
 

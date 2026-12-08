@@ -1,0 +1,270 @@
+package session
+
+import (
+	"crypto/subtle"
+	"errors"
+	"net"
+	"net/netip"
+
+	"nyadesk/net/internal/device"
+	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/quicx"
+	"nyadesk/net/internal/signal"
+)
+
+// StartOption configures optional parameters such as relay fallback for Start.
+type StartOption struct {
+	RequestID    string
+	RelayEnabled bool
+	RelayURL     string
+}
+
+func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, fromName, fromPlatform string, stun []string, opts ...StartOption) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	number, id := newID()
+	relayEnabled := true
+	relayURL := ""
+	requestID := ""
+	if len(opts) > 0 {
+		requestID = opts[0].RequestID
+		relayEnabled = opts[0].RelayEnabled
+		relayURL = opts[0].RelayURL
+	}
+	e := &entry{
+		id:           id,
+		number:       number,
+		requestID:    requestID,
+		role:         ipc.UI,
+		peer:         peer,
+		devicePin:    pin,
+		password:     password,
+		pairingCode:  pairingCode,
+		fromName:     fromName,
+		fromPlatform: fromPlatform,
+		viewOnly:     mode == "view",
+		relayEnabled: relayEnabled,
+		relayURL:     relayURL,
+		signaler:     s,
+		stun:         stun,
+	}
+	if err := m.add(e); err != nil {
+		return "", err
+	}
+	m.runNegotiation(e, func() { m.offer(e) })
+	return id, nil
+}
+
+// Policy is the local acceptance policy forwarded to the host with each offer.
+type Policy struct {
+	AutoAccept        bool
+	AllowControl      bool
+	FPS               int
+	BitrateKbps       int
+	Resolution        string
+	Codec             string
+	ActivePairingCode string
+	UIOnline          bool
+	RelayEnabled      bool
+	RelayURL          string
+}
+
+func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
+	number, ok := parseID(p.SessionID)
+	if !ok || !device.ValidID(from) || from == m.id.ID {
+		m.log.Debug("signal ignored", "kind", p.Kind, "session_id", p.SessionID, "from", from,
+			"reason", "invalid session id, peer id, or self-addressed signal")
+		return
+	}
+	count := len(p.Candidates)
+	if p.Candidate != nil {
+		count++
+	}
+	summary := candidateSummary(p.Candidates)
+	if p.Candidate != nil {
+		summary = p.Candidate.Type + "/" + p.Candidate.Family + "=" + p.Candidate.Addr
+	}
+	attrs := []any{"kind", p.Kind, "session_id", p.SessionID, "peer", from, "candidates", count,
+		"summary", summary, "pairing_code", p.PairingCode != ""}
+	if p.Kind == "reject" {
+		attrs = append(attrs, "reason_text", p.Reason)
+	}
+	if p.Kind == "offer" {
+		m.log.Info("signal received", attrs...)
+	} else {
+		m.log.Debug("signal received", attrs...)
+	}
+	if reason := m.handleSignal(s, from, number, p, knownPin, stun, policy); reason != "" {
+		m.log.Warn("signal rejected", "kind", p.Kind, "session_id", p.SessionID, "peer", from,
+			"reason", reason)
+		_ = s.Send(m.ctx, from, signal.Payload{Kind: "reject", SessionID: p.SessionID, Reason: reason})
+	}
+}
+
+func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.Payload, knownPin string, stun []string, policy Policy) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.sessions[p.SessionID]
+	if e != nil && (e.peer != from || e.signaler != s) {
+		return ""
+	}
+	switch p.Kind {
+	case "offer":
+		if e != nil {
+			m.log.Debug("duplicate offer ignored", "session_id", p.SessionID, "peer", from)
+			return ""
+		}
+		if !device.ValidFingerprint(p.CertFingerprint) {
+			m.log.Warn("offer rejected", "session_id", p.SessionID, "peer", from,
+				"reason", "invalid certificate fingerprint")
+			m.sink.Event(ipc.Host, "error", fault(IdentityMismatch, quicx.ErrPeerIdentity))
+			return ""
+		}
+		var autoAccept, requiresApproval, hasPairingCode bool
+		if p.PairingCode != "" {
+			if policy.ActivePairingCode == "" || subtle.ConstantTimeCompare([]byte(p.PairingCode), []byte(policy.ActivePairingCode)) != 1 {
+				return "配对码无效或已过期"
+			}
+			hasPairingCode = true
+			autoAccept = policy.AutoAccept
+			requiresApproval = !policy.AutoAccept
+		} else {
+			if !policy.UIOnline {
+				return "需要被控端确认，但对方未开启桌面端界面"
+			}
+			hasPairingCode = false
+			autoAccept = false
+			requiresApproval = true
+		}
+		m.log.Info("offer accepted for negotiation", "session_id", p.SessionID, "peer", from,
+			"from_name", p.FromName, "from_platform", p.FromPlatform,
+			"from_public_ip", p.FromPublicIP, "auto_accept", autoAccept,
+			"requires_approval", requiresApproval, "has_pairing_code", hasPairingCode,
+			"relay_enabled", policy.RelayEnabled, "allow_control", policy.AllowControl)
+		e = &entry{
+			id:           p.SessionID,
+			number:       number,
+			role:         ipc.Host,
+			peer:         from,
+			devicePin:    knownPin,
+			certPin:      p.CertFingerprint,
+			initial:      p.Candidates,
+			signaler:     s,
+			stun:         stun,
+			uiNotified:   requiresApproval,
+			relayEnabled: policy.RelayEnabled,
+			relayURL:     policy.RelayURL,
+		}
+		if err := m.add(e); err != nil {
+			return ""
+		}
+		m.sink.Event(ipc.Host, "session.incoming", map[string]any{
+			"session_id":        e.id,
+			"from_device_id":    from,
+			"from_name":         p.FromName,
+			"from_platform":     p.FromPlatform,
+			"from_public_ip":    p.FromPublicIP,
+			"fingerprint":       p.CertFingerprint,
+			"auto_accept":       autoAccept,
+			"requires_approval": requiresApproval,
+			"has_pairing_code":  hasPairingCode,
+			"allow_control":     policy.AllowControl,
+			"fps":               policy.FPS,
+			"bitrate_kbps":      policy.BitrateKbps,
+			"resolution":        policy.Resolution,
+			"codec":             policy.Codec,
+		})
+		if requiresApproval {
+			m.sink.Event(ipc.UI, "session.incoming", map[string]any{
+				"session_id":        e.id,
+				"from_device_id":    from,
+				"from_name":         p.FromName,
+				"from_platform":     p.FromPlatform,
+				"from_public_ip":    p.FromPublicIP,
+				"fingerprint":       p.CertFingerprint,
+				"requires_approval": true,
+				"has_pairing_code":  hasPairingCode,
+				"allow_control":     policy.AllowControl,
+			})
+		}
+		m.workers.Go(func() { m.awaitApproval(e) })
+	case "answer":
+		if e == nil || e.role != ipc.UI || e.state != Connecting {
+			m.log.Debug("answer ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no matching connecting ui session")
+			return ""
+		}
+		m.log.Info("answer received", "session_id", e.id, "role", e.role,
+			"candidates", len(p.Candidates), "summary", candidateSummary(p.Candidates))
+		select {
+		case e.answers <- p:
+		default:
+			m.log.Warn("answer dropped", "session_id", e.id, "reason", "answer channel full")
+		}
+	case "candidate":
+		if e == nil || e.state != Connecting || p.Candidate == nil {
+			m.log.Debug("trickle candidate ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no connecting session for candidate")
+			return ""
+		}
+		m.log.Debug("trickle candidate received", "session_id", e.id, "role", e.role,
+			"addr", p.Candidate.Addr, "family", p.Candidate.Family, "type", p.Candidate.Type)
+		select {
+		case e.updates <- *p.Candidate:
+		default:
+			m.log.Warn("trickle candidate dropped", "session_id", e.id, "addr", p.Candidate.Addr,
+				"reason", "candidate queue full")
+		}
+	case "relay":
+		if e == nil || e.state != Connecting {
+			m.log.Debug("relay request ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no connecting session")
+			return ""
+		}
+		m.log.Info("relay requested by peer", "session_id", e.id, "role", e.role,
+			"relay_url", e.relayURL, "relay_enabled", e.relayEnabled)
+		select {
+		case e.relayReq <- struct{}{}:
+		default:
+			m.log.Debug("relay request coalesced", "session_id", e.id)
+		}
+	case "reject":
+		if e != nil && e.state == Connecting {
+			m.log.Info("peer rejected session", "session_id", e.id, "role", e.role,
+				"reason", p.Reason)
+			m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(p.Reason)))
+		}
+	}
+	return ""
+}
+
+// Offline can arrive at any time, including after direct QUIC has started.
+func (m *Manager) Offline(peer string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range m.sessions {
+		if e.peer == peer && e.role == ipc.UI && e.state == Connecting {
+			m.finishLocked(e, fault("DEVICE_OFFLINE", errors.New("peer is offline")))
+		}
+	}
+}
+
+func pickPublicIP(candidates []signal.Candidate) string {
+	for _, c := range candidates {
+		if c.Type == "srflx" {
+			if host, _, err := net.SplitHostPort(c.Addr); err == nil && host != "" {
+				return host
+			}
+		}
+	}
+	for _, c := range candidates {
+		host, _, err := net.SplitHostPort(c.Addr)
+		if err != nil || host == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(host); err == nil && !addr.IsLoopback() {
+			return host
+		}
+	}
+	return ""
+}
