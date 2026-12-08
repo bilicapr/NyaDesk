@@ -75,4 +75,6 @@ NyaDesk_Android/
 
 ## APK versioning
 
-For each completed product change, increment both `versionName` and `versionCode` in `app/build.gradle.kts`. Run `.\scripts\package-debug.ps1` to run tests, rebuild and produce a versioned APK and SHA-256 file under `dist/`. Verify the package manifest, commit the source changes, then push the tracked branch to GitHub (see `AGENTS.md`). Build outputs are intentionally not committed to Git history.
+Download versioned APKs and their SHA-256 checksums from [GitHub Releases](https://github.com/bilicapr/NyaDesk_Android/releases). Debug-signed builds are marked as pre-releases.
+
+For each completed product change, increment both `versionName` and `versionCode` in `app/build.gradle.kts`. Run `.\scripts\package-debug.ps1` to run tests, rebuild, and produce a versioned APK and SHA-256 file under `dist/`. Verify the package manifest, commit and push the source, then tag the exact source commit as `v<versionName>` and publish the APK and checksum on GitHub Releases (see `AGENTS.md`). Build outputs are intentionally not committed to Git history.
