@@ -35,6 +35,37 @@ for d in platforms styles tls imageformats iconengines networkinformation generi
   [ -d "$SRC_UI/$d" ] && cp -r "$SRC_UI/$d" "$OUT/"
 done
 
+# MSVC runtime: Qt and the Rust binaries link the VC143 CRT. Machines that
+# never installed the Visual C++ redistributable cannot start nyadesk.exe at
+# all (and then not even a log folder is created), so ship the app-local CRT
+# DLLs next to the exe. windeployqt only copies them from a VS developer shell.
+find_msvc_crt() {
+  local vswhere vs_path crt
+  for vswhere in \
+    "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" \
+    "/c/Program Files/Microsoft Visual Studio/Installer/vswhere.exe"; do
+    [ -x "$vswhere" ] || continue
+    vs_path=$("$vswhere" -latest -products '*' -property installationPath 2>/dev/null | tr -d '\r\n')
+    if [ -n "$vs_path" ]; then
+      crt=$(ls -d "$(cygpath -u "$vs_path")"/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT 2>/dev/null | sort -V | tail -1)
+      [ -n "$crt" ] && { echo "$crt"; return 0; }
+    fi
+  done
+  # Fallback for machines without vswhere: scan the usual install roots.
+  crt=$(ls -d \
+    "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT \
+    "/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT \
+    2>/dev/null | sort -V | tail -1)
+  [ -n "$crt" ] && { echo "$crt"; return 0; }
+  return 1
+}
+CRT_DIR=$(find_msvc_crt || true)
+if [ -n "$CRT_DIR" ] && [ -d "$CRT_DIR" ]; then
+  cp "$CRT_DIR"/*.dll "$OUT/"
+else
+  echo "[dist] warning: MSVC runtime DLLs not found; target machines must install the VC++ redistributable" >&2
+fi
+
 # FFmpeg runtime (hardware decode). The kit is patched for images without
 # the UCRT API-set mapping; see scripts/patch-ffmpeg-ucrt.py.
 FFMPEG_KIT=${FFMPEG_DIR:-$(cygpath -u "${LOCALAPPDATA:-$HOME/AppData/Local}")/Programs/NyaDeskTools/ffmpeg}
