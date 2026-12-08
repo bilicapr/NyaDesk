@@ -507,10 +507,18 @@ void RemoteView::initWglDxInterop() {
     m_wglDx->unlockObjects = loadWgl.operator()<WglDxFns::PfnUnlockObjects>("wglDXUnlockObjectsNV");
     m_wglDx->swapInterval = loadWgl.operator()<WglDxFns::PfnSwapInterval>("wglSwapIntervalEXT");
 
+    // The zero-copy path shares one ID3D11DeviceContext between the decode thread
+    // (ID3D11VideoContext::VideoProcessorBlt) and the GUI thread
+    // (wglDXLockObjectsNV). The NVIDIA UMD faults inside nvwgf2umx.dll under that
+    // concurrency while a session tears down, so the path is opt-in until the
+    // shared immediate context is properly serialised. Falling back to the PBO
+    // YUV upload still decodes on the GPU via D3D11VA, only the transfer is CPU.
+    const bool enabledByEnv = qEnvironmentVariableIntValue("NYADESK_D3D11_INTEROP") != 0;
     const bool disabledByEnv =
         qEnvironmentVariableIntValue("NYADESK_DISABLE_D3D11_INTEROP") != 0;
-    const bool ok = !disabledByEnv && m_wglDx->hasDxInterop();
+    const bool ok = enabledByEnv && !disabledByEnv && m_wglDx->hasDxInterop();
     m_d3d11InteropSupported.store(ok, std::memory_order_release);
+    qInfo() << "D3D11 GPU zero-copy interop" << (ok ? "enabled" : "disabled (PBO YUV path)");
 }
 
 void RemoteView::cleanupWglDxInterop() {
