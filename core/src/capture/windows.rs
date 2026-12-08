@@ -122,6 +122,8 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 #[derive(Debug)]
 pub struct CaptureError {
     operation: &'static str,
+    /// Runtime context such as the texture format that was actually returned.
+    detail: Option<String>,
     source: Option<WinError>,
 }
 
@@ -129,6 +131,15 @@ impl CaptureError {
     fn message(operation: &'static str) -> Self {
         Self {
             operation,
+            detail: None,
+            source: None,
+        }
+    }
+
+    fn message_detail(operation: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            operation,
+            detail: Some(detail.into()),
             source: None,
         }
     }
@@ -136,6 +147,7 @@ impl CaptureError {
     fn from_win(operation: &'static str, source: WinError) -> Self {
         Self {
             operation,
+            detail: None,
             source: Some(source),
         }
     }
@@ -174,6 +186,9 @@ impl CaptureError {
 impl fmt::Display for CaptureError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.operation)?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
         if let Some(error) = &self.source {
             write!(f, ": {error}")?;
             match error.code() {
@@ -982,15 +997,23 @@ impl Pipeline {
             let _ = unsafe { mt.SetMultithreadProtected(true) };
         }
 
-        // Prefer IDXGIOutput5::DuplicateOutput1 so Windows HDR / 10-bit desktops
-        // (R10G10B10A2 / R16G16B16A16_FLOAT) duplicate cleanly without failing.
-        let supported_formats: [DXGI_FORMAT; 3] = [
+        // Ask for SDR BGRA8 only first: Windows tone-maps an HDR / 10-bit
+        // desktop for a BGRA8 request, which keeps the CPU fallback in
+        // copy_texture usable. Handing back a native HDR texture there fails on
+        // every frame ("expected a nonempty BGRA8 desktop texture") whenever the
+        // GPU NV12 converter is unavailable, and the viewer sees no picture.
+        let sdr_formats: [DXGI_FORMAT; 1] = [DXGI_FORMAT_B8G8R8A8_UNORM];
+        let native_formats: [DXGI_FORMAT; 3] = [
             DXGI_FORMAT_B8G8R8A8_UNORM,
             DXGI_FORMAT_R10G10B10A2_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT,
         ];
         let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-            match unsafe { output5.DuplicateOutput1(&device, 0, &supported_formats) } {
+            let dup = unsafe { output5.DuplicateOutput1(&device, 0, &sdr_formats) }.or_else(|_| {
+                // Some drivers refuse a single-format list; accept native HDR.
+                unsafe { output5.DuplicateOutput1(&device, 0, &native_formats) }
+            });
+            match dup {
                 Ok(dup) => dup,
                 Err(_) => {
                     let output1: IDXGIOutput1 = output.cast().at("query IDXGIOutput1")?;
@@ -1211,8 +1234,11 @@ impl Pipeline {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
-            return Err(CaptureError::message(
+            // Report what came back: an HDR/10-bit desktop texture (or a 0x0
+            // frame while the monitor sleeps) is the usual culprit.
+            return Err(CaptureError::message_detail(
                 "expected a nonempty BGRA8 desktop texture",
+                format!("format={}, {}x{}", desc.Format.0, desc.Width, desc.Height),
             ));
         }
         let source_size = (desc.Width as usize, desc.Height as usize);
