@@ -75,6 +75,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+        // Local time keeps host lines in the same clock as the UI and the Go
+        // daemon logs; the default RFC 3339 UTC stamps are 8 hours off here.
+        .with_timer(tracing_subscriber::fmt::time::LocalTime::rfc_3339())
         .with_max_level(cli.log_level)
         .with_target(false)
         .try_init()
