@@ -72,17 +72,18 @@ make ui dist
 | `Qt6*.dll`、`vc_redist` 相关 DLL | Qt 运行库 |
 | `docs/`、`使用说明.txt` | 文档 |
 
-`make dist` 依赖 `make deploy`（windeployqt）。当前 dist 使用 Debug 配置（体积较大）；
-后续若切换 Release，需要同步调整 CMake 的 cargo 产物路径（见根 `CMakeLists.txt` 注释）。
+`make dist` 默认出 Debug 包；正式分发按 [README 的 Release 打包流程](../README.md#为非开发机打包-release-版)。
+交付时保留 `dist/NyaDesk-win64-<version>.zip`，避免后续打包覆盖同名便携包。
 
 ## 安装与首次运行
 
-**0.2.5 版本说明**：本构建是包含最新客户端改造的 0.2.5 安装包，版本号低于 0.2.14；离线安装器不再强制结束现有进程或递归清理旧安装目录。若已装 0.2.14，请从托盘退出，先使用旧版卸载程序，再运行 0.2.5 安装包；只想试用可将便携包解压到新目录。设备身份与配置位于安装目录之外（`%APPDATA%\NyaDesk`）。
+安装前请从托盘退出 NyaDesk。若安装器提示不能使用已有安装目录，请先用旧版维护工具卸载，
+或把便携包解压到单独目录试用。设备身份和配置独立存放在 `%APPDATA%\NyaDesk`。
 
-1. 运行 `NyaDesk-Setup-*.exe`，或解压 zip 到任意目录（都不需要管理员权限）。
+1. 运行 `NyaDesk-Setup-*.exe`，或把便携 ZIP 解压到有写权限的目录。默认安装到 Program Files 时可能触发 UAC。
 2. 首次运行 `nyadesk-net.exe` 时 Windows 防火墙会询问 UDP 入站，需允许。
    若误点拒绝，去“高级安全 Windows Defender 防火墙 → 入站规则”删除阻止规则。
-3. 被控端与主控端都需要先运行 `nyadesk-net.exe`（`--profile` 默认 `default`）。
+3. 启动 `nyadesk.exe`，界面会自动启动随包的守护进程。
 
 ## 运行时布局
 
