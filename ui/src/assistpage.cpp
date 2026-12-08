@@ -19,6 +19,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QPainter>
 #include <QPushButton>
 #include <QRegularExpressionValidator>
 #include <QSettings>
@@ -30,6 +31,57 @@
 using namespace PageWidgets;
 
 using namespace DeviceStore;
+
+class AssistPage::PairCodeLabel final : public QLabel {
+public:
+    using QLabel::QLabel;
+
+    void setMasked(bool masked) {
+        if (m_masked == masked)
+            return;
+        m_masked = masked;
+        setTextInteractionFlags(masked ? Qt::NoTextInteraction : Qt::TextSelectableByMouse);
+        if (masked)
+            setText(QString(kDotCount, QChar(0x2022))); // Masked text for accessibility.
+        updateGeometry();
+        update();
+    }
+
+    QSize sizeHint() const override {
+        if (!m_masked)
+            return QLabel::sizeHint();
+        return {kDotCount * kDotDiameter + (kDotCount - 1) * kDotGap, minimumHeight()};
+    }
+
+    QSize minimumSizeHint() const override {
+        return m_masked ? sizeHint() : QLabel::minimumSizeHint();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *event) override {
+        if (!m_masked) {
+            QLabel::paintEvent(event);
+            return;
+        }
+
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(palette().windowText());
+        const QRect area = contentsRect();
+        const qreal y = area.y() + (area.height() - kDotDiameter) / 2.0;
+        for (int i = 0; i < kDotCount; ++i) {
+            const qreal x = area.x() + i * (kDotDiameter + kDotGap);
+            painter.drawEllipse(QRectF(x, y, kDotDiameter, kDotDiameter));
+        }
+    }
+
+private:
+    static constexpr int kDotCount = 8;
+    static constexpr int kDotDiameter = 6;
+    static constexpr int kDotGap = 5;
+    bool m_masked = false;
+};
 
 QString AssistPage::deviceDisplayName(const QString &id) {
     const auto favorites = loadFavorites();
@@ -170,7 +222,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *codeRow = new QHBoxLayout();
     codeRow->setContentsMargins(0, 0, 0, 0);
     codeRow->setSpacing(8);
-    m_pairCode = new QLabel(selfBody);
+    m_pairCode = new PairCodeLabel(selfBody);
     QFont codeFont = m_pairCode->font();
     codeFont.setPointSize(16);
     codeFont.setBold(true);
@@ -476,6 +528,7 @@ void AssistPage::emitPairingPolicy() {
 void AssistPage::updatePairDisplay() {
     if (!m_pairCode)
         return;
+    m_pairCode->setMasked(!m_pairCodeRaw.isEmpty() && !m_pairVisible);
     if (m_pairToggleButton) {
         m_pairToggleButton->setIcon(Icons::icon(
             m_pairVisible ? QStringLiteral("eye") : QStringLiteral("eye-closed"),
@@ -496,9 +549,7 @@ void AssistPage::updatePairDisplay() {
     if (m_pairToggleButton)
         m_pairToggleButton->setEnabled(true);
     if (!m_pairVisible) {
-        m_pairCode->setStyleSheet(
-            QStringLiteral("font-size:19px;font-weight:700;letter-spacing:3px;"));
-        m_pairCode->setText(QString(8, QChar(0x2022)));
+        m_pairCode->setStyleSheet(QString());
         return;
     }
     m_pairCode->setStyleSheet(

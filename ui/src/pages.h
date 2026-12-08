@@ -57,7 +57,8 @@ private:
     void emitPairingPolicy();
 
     QLabel *m_deviceId = nullptr;
-    QLabel *m_pairCode = nullptr;
+    class PairCodeLabel;
+    PairCodeLabel *m_pairCode = nullptr;
     QLabel *m_pairHint = nullptr;
     QLineEdit *m_input = nullptr;
     QPushButton *m_connectButton = nullptr;
