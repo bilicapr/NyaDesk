@@ -36,13 +36,14 @@ private func rpc(_ handle: Int64, _ method: String) throws -> Reply {
 }
 
 private func run(in directory: URL) throws {
-    let config = try JSONSerialization.data(withJSONObject: [
+    let options: [String: Any] = [
         "data_dir": directory.path,
         "device_name": "iOS Bridge Smoke",
         "platform": "ios",
         "friendly_platform": "iOS",
         "disable_signal": true,
-    ])
+    ]
+    let config = try JSONSerialization.data(withJSONObject: options)
     var failure: UnsafeMutablePointer<CChar>?
     let handle = String(decoding: config, as: UTF8.self).withCString { value in
         nyadesk_start(UnsafeMutablePointer(mutating: value), nil, nil, nil, nil, &failure)
