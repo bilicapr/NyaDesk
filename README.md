@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="ui/assets/nyadesk-128.png" width="80" height="80" alt="NyaDesk 图标">
-</p>
+<img src="./LOGO.png" width="112" alt="NyaDesk 标志" align="right">
 
 # NyaDesk
 
