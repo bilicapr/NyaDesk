@@ -42,6 +42,9 @@ type Settings struct {
 	// AllowInsecureHTTP permits plain http to non-loopback signaling servers.
 	// Testing only: device tokens would travel unencrypted.
 	AllowInsecureHTTP bool `json:"allow_insecure_http"`
+	// PreferPhysicalUDP opts in to binding P2P/STUN sockets to hardware on Windows.
+	// Read at daemon startup; signaling and relay do not use these sockets.
+	PreferPhysicalUDP bool `json:"prefer_physical_udp,omitempty"`
 	// PairingRefresh decides when the temporary pairing code rotates:
 	// after_session (default), 1h, 12h, 24h or off.
 	PairingRefresh string `json:"pairing_refresh"`

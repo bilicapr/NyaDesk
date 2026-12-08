@@ -88,6 +88,14 @@ make ui dist
 - 每个 profile 独立目录与 IPC 端点；多实例测试用不同 `--profile`。
 - `nyadesk-net.exe --data-dir <path>` 可覆盖数据目录（测试用）。
 
+### Windows：让 P2P 优先使用实体网卡
+
+在 **设置 → 网络 → P2P 优先使用实体网卡** 打开选项并保存，再从托盘彻底退出并重启 NyaDesk。切换 Wi-Fi / 网线后如需重新选卡，也请重启。该选项默认关闭，对应 `settings.json` 的 `"prefer_physical_udp": true`。
+
+开启后，每个地址族的 STUN、UDP 打洞和直连 QUIC 共用绑定到实体网卡的 UDP 套接字，只公布实际绑定的本地地址。没有可用的实体默认路由或绑定失败时，仍走系统路由；信令和中继不绑定网卡。可在日志中查找 `p2p udp bound to physical interface` 或 `p2p physical interface unavailable`。
+
+直连会向 STUN 服务和经信令交换候选的对端暴露真实网络出口。只在允许绕开本机 TUN 的网络上启用；受 VPN 锁网、防火墙、NAT 策略限制时不保证打洞成功。
+
 ## Linux（草稿，未实机验证）
 
 - 需要系统提供 `libpipewire-0.3-dev`、`pkg-config`、SPA 头文件；X11 需要 `libxcb` 开发包。

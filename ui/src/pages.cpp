@@ -1719,6 +1719,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
         connLayout->addWidget(m_stun);
 
+#ifdef Q_OS_WIN
+        auto *physicalUdpControl = makeSwitchControl(connCard, &m_preferPhysicalUdp, false);
+        m_preferPhysicalUdp->setAccessibleName(QStringLiteral("P2P 优先使用实体网卡"));
+        connLayout->addWidget(makeSettingsRow(
+            connCard, {}, QStringLiteral("P2P 优先使用实体网卡"),
+            QStringLiteral("仅用于 STUN 和 P2P UDP，可能绕过 TUN 并向对端暴露实际出口 IP。信令和中继不受影响。保存后从托盘退出并重启 NyaDesk 生效。"),
+            physicalUdpControl, false));
+#endif
+
         auto *saveRow = new QHBoxLayout();
         m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
         saveRow->addWidget(m_status, 1);
@@ -1764,8 +1773,11 @@ void SettingsPage::selectTab(int index) {
 
 void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun, int fps,
                                int bitrateKbps, const QString &resolution,
-                               const QString &codec, bool allowInsecureHttp) {
+                               const QString &codec, bool allowInsecureHttp,
+                               bool preferPhysicalUdp) {
     setSwitchCheckedSilent(m_allowInsecureHttp, allowInsecureHttp);
+    if (m_preferPhysicalUdp)
+        setSwitchCheckedSilent(m_preferPhysicalUdp, preferPhysicalUdp);
     m_server->setText(serverUrl);
     m_stun->setPlainText(stun.join(QLatin1Char('\n')));
     const int fpsIndex = m_fps->findData(fps);
@@ -1961,5 +1973,6 @@ void SettingsPage::save() {
                        m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
                        m_resolution->currentData().toString(),
                        m_codec->currentData().toString(),
-                       m_allowInsecureHttp ? m_allowInsecureHttp->isChecked() : false);
+                       m_allowInsecureHttp && m_allowInsecureHttp->isChecked(),
+                       m_preferPhysicalUdp && m_preferPhysicalUdp->isChecked());
 }

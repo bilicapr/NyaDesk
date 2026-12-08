@@ -79,6 +79,7 @@ func run() error {
 		"listen_port", *port,
 		"server", cfg.ServerURL,
 		"signaling", !*noSignal,
+		"prefer_physical_udp", cfg.PreferPhysicalUDP,
 		"log_level", *logLevel,
 		"pid", os.Getpid(),
 	)
@@ -101,7 +102,7 @@ func run() error {
 		stop()
 		<-app.signalDone
 	}()
-	sockets, err := punch.Open(*port, log)
+	sockets, err := punch.OpenWithOptions(*port, punch.OpenOptions{PreferPhysicalUDP: cfg.PreferPhysicalUDP}, log)
 	if err != nil {
 		return fmt.Errorf("open UDP sockets: %w", err)
 	}

@@ -111,7 +111,7 @@ public:
     explicit SettingsPage(QWidget *parent = nullptr);
     void setSettings(const QString &serverUrl, const QStringList &stun, int fps,
                      int bitrateKbps, const QString &resolution, const QString &codec,
-                     bool allowInsecureHttp);
+                     bool allowInsecureHttp, bool preferPhysicalUdp);
     void setPolicy(bool autoAccept);
     void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void appendLog(const QString &text);
@@ -124,7 +124,7 @@ public:
 signals:
     void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
                        int bitrateKbps, const QString &resolution, const QString &codec,
-                       bool allowInsecureHttp);
+                       bool allowInsecureHttp, bool preferPhysicalUdp);
     void policyChanged(bool autoAccept);
     void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
@@ -162,6 +162,7 @@ private:
     // 画质 & 网络
     QLineEdit *m_server = nullptr;
     QPlainTextEdit *m_stun = nullptr;
+    SwitchButton *m_preferPhysicalUdp = nullptr;
     QComboBox *m_resolution = nullptr;
     QComboBox *m_codec = nullptr;
     QComboBox *m_fps = nullptr;

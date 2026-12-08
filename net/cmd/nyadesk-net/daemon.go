@@ -27,11 +27,11 @@ import (
 )
 
 type daemon struct {
-	ctx          context.Context
-	dir, name    string
-	id           *device.Identity
-	log          *slog.Logger
-	sessions     atomic.Pointer[session.Manager]
+	ctx           context.Context
+	dir, name     string
+	id            *device.Identity
+	log           *slog.Logger
+	sessions      atomic.Pointer[session.Manager]
 	endpoint      atomic.Pointer[ipc.Server]
 	signalDone    chan struct{}
 	reload        chan struct{}
@@ -473,15 +473,16 @@ func (a *daemon) savePeer(server string, p signal.Peer) error {
 
 func (a *daemon) update(params json.RawMessage) error {
 	var p struct {
-		Server       *string   `json:"server_url"`
-		STUN         *[]string `json:"stun"`
-		AutoAccept   *bool     `json:"auto_accept"`
-		AllowControl *bool     `json:"allow_control"`
-		FPS          *int      `json:"fps"`
-		BitrateKbps  *int      `json:"bitrate_kbps"`
+		Server            *string   `json:"server_url"`
+		STUN              *[]string `json:"stun"`
+		AutoAccept        *bool     `json:"auto_accept"`
+		AllowControl      *bool     `json:"allow_control"`
+		FPS               *int      `json:"fps"`
+		BitrateKbps       *int      `json:"bitrate_kbps"`
 		Resolution        *string   `json:"resolution"`
 		Codec             *string   `json:"codec"`
 		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
+		PreferPhysicalUDP *bool     `json:"prefer_physical_udp"`
 		EnableRelay       *bool     `json:"enable_relay"`
 		RelayURL          *string   `json:"relay_url"`
 		PairingRefresh    *string   `json:"pairing_refresh"`
@@ -521,6 +522,9 @@ func (a *daemon) update(params json.RawMessage) error {
 	if p.AllowInsecureHTTP != nil {
 		next.AllowInsecureHTTP = *p.AllowInsecureHTTP
 	}
+	if p.PreferPhysicalUDP != nil {
+		next.PreferPhysicalUDP = *p.PreferPhysicalUDP
+	}
 	if p.EnableRelay != nil {
 		v := *p.EnableRelay
 		next.EnableRelay = &v
@@ -546,6 +550,9 @@ func (a *daemon) update(params json.RawMessage) error {
 	pairingChanged := next.PairingRefresh != a.cfg.PairingRefresh ||
 		next.PairingMode != a.cfg.PairingMode ||
 		next.PairingCustomCode != a.cfg.PairingCustomCode
+	if next.PreferPhysicalUDP != a.cfg.PreferPhysicalUDP {
+		a.log.Info("p2p udp routing preference saved; restart required", "prefer_physical_udp", next.PreferPhysicalUDP)
+	}
 	a.cfg = next
 	if changed {
 		a.client = nil
@@ -587,6 +594,7 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 			result["resolution"] = cfg.Resolution
 			result["codec"] = cfg.Codec
 			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
+			result["prefer_physical_udp"] = cfg.PreferPhysicalUDP
 			result["enable_relay"] = cfg.RelayEnabled()
 			result["relay_url"] = cfg.RelayURL
 			result["pairing_code"] = pairCode

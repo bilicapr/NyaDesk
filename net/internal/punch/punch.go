@@ -99,6 +99,10 @@ func (s *Socket) invalidateSTUN() {
 }
 
 func Listen(family string, port int, logs ...*slog.Logger) (*Socket, error) {
+	return listen(family, port, false, logs...)
+}
+
+func listen(family string, port int, preferPhysical bool, logs ...*slog.Logger) (*Socket, error) {
 	log := componentLogger()
 	if len(logs) > 0 && logs[0] != nil {
 		log = logs[0].With("component", "punch")
@@ -112,7 +116,7 @@ func Listen(family string, port int, logs ...*slog.Logger) (*Socket, error) {
 	if family == "ipv6" {
 		network = "udp6"
 	}
-	conn, err := net.ListenUDP(network, &net.UDPAddr{Port: port})
+	conn, err := listenUDP(network, port, preferPhysical, log)
 	if err != nil {
 		log.Warn("udp bind failed", "network", network, "requested_port", port, "error", err)
 		return nil, err
@@ -138,6 +142,19 @@ func Listen(family string, port int, logs ...*slog.Logger) (*Socket, error) {
 	log.Info("udp socket bound", "network", network, "requested_port", port,
 		"local_addr", conn.LocalAddr().String())
 	return s, nil
+}
+
+func listenUDP(network string, port int, preferPhysical bool, log *slog.Logger) (*net.UDPConn, error) {
+	if preferPhysical {
+		conn, name, index, err := listenOnPhysicalInterface(network, port)
+		if err == nil {
+			log.Info("p2p udp bound to physical interface", "interface", name, "if_index", index,
+				"local_addr", conn.LocalAddr().String())
+			return conn, nil
+		}
+		log.Warn("p2p physical interface unavailable; using system routing", "error", err)
+	}
+	return net.ListenUDP(network, &net.UDPAddr{Port: port})
 }
 
 func tuneUDPBuffers(conn *net.UDPConn, log *slog.Logger) {
@@ -301,7 +318,15 @@ func hasRoutableIPv6() bool {
 	return false
 }
 
+type OpenOptions struct {
+	PreferPhysicalUDP bool
+}
+
 func Open(port int, logs ...*slog.Logger) (Sockets, error) {
+	return OpenWithOptions(port, OpenOptions{}, logs...)
+}
+
+func OpenWithOptions(port int, opts OpenOptions, logs ...*slog.Logger) (Sockets, error) {
 	log := componentLogger()
 	if len(logs) > 0 && logs[0] != nil {
 		log = logs[0].With("component", "punch")
@@ -312,11 +337,11 @@ func Open(port int, logs ...*slog.Logger) (Sockets, error) {
 	var v6 *Socket
 	var e6 error
 	if hasRoutableIPv6() {
-		v6, e6 = Listen("ipv6", port, log)
+		v6, e6 = listen("ipv6", port, opts.PreferPhysicalUDP, log)
 	} else {
 		log.Info("udp6 socket skipped", "reason", "no routable ipv6 address", "requested_port", port)
 	}
-	v4, e4 := Listen("ipv4", port, log)
+	v4, e4 := listen("ipv4", port, opts.PreferPhysicalUDP, log)
 	if v4 == nil && v6 == nil {
 		log.Warn("no udp sockets available", "requested_port", port, "ipv4_error", e4, "ipv6_error", e6)
 		return Sockets{}, errors.Join(e4, e6)
@@ -421,7 +446,15 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 	}
 	// First pass: globally routable & primary LAN host addresses.
 	for _, socket := range all {
-		port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
+		local := socket.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+		if !local.Addr().IsUnspecified() {
+			// A physical socket cannot receive on a TUN, overlay or another
+			// adapter's address. Only signal the address it actually owns.
+			log.Debug("bound host candidate added", "addr", local.String(), "family", socket.Family)
+			add(local, socket.Family, "host")
+			continue
+		}
+		port := local.Port()
 		for _, a := range addrs {
 			prefix, err := netip.ParsePrefix(a.String())
 			if err != nil {
@@ -466,7 +499,11 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 	// to a real peer).
 	if allowLoopbackCandidates() {
 		for _, socket := range all {
-			port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
+			local := socket.conn.LocalAddr().(*net.UDPAddr).AddrPort()
+			if !local.Addr().IsUnspecified() {
+				continue
+			}
+			port := local.Port()
 			loop := netip.IPv6Loopback()
 			if socket.Family == "ipv4" {
 				loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
