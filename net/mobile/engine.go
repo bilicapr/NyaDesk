@@ -36,7 +36,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.8"
+	Version = "0.2.11"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -220,6 +220,9 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 		logOut = os.Stderr
 	}
 	log := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: level}))
+	// Punch/STUN/relay components use the process default when no explicit
+	// logger is threaded through; keep them on the engine's configured sink.
+	slog.SetDefault(log)
 
 	settings, err := config.Load(cfg.DataDir)
 	if err != nil {
@@ -296,14 +299,14 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 	e.uiActive.Store(true)
 	e.hostActive.Store(false)
 
-	sockets, err := punch.Open(cfg.ListenPort)
+	sockets, err := punch.Open(cfg.ListenPort, log)
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("open UDP sockets: %w", err)
 	}
 	e.sockets = sockets
 
-	transport, err := quicx.New(ctx, sockets, id)
+	transport, err := quicx.New(ctx, sockets, id, log)
 	if err != nil {
 		cancel()
 		sockets.Close()
@@ -1033,7 +1036,7 @@ func (e *Engine) signaling() {
 	for e.ctx.Err() == nil {
 		e.mu.Lock()
 		server := e.cfg.ServerURL
-		client := signal.New(server, e.id)
+		client := signal.New(server, e.id, e.log)
 		e.client = client
 		e.mu.Unlock()
 		ctx, cancel := context.WithCancel(e.ctx)

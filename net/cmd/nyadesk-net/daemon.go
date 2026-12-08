@@ -342,7 +342,7 @@ func (a *daemon) signaling() {
 	for a.ctx.Err() == nil {
 		a.mu.Lock()
 		server := a.cfg.ServerURL
-		client := signal.New(server, a.id)
+		client := signal.New(server, a.id, a.log)
 		a.client = client
 		a.mu.Unlock()
 		ctx, cancel := context.WithCancel(a.ctx)

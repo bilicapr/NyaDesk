@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -86,12 +88,56 @@ type Client struct {
 	base      string
 	identity  *device.Identity
 	http      *http.Client
+	log       *slog.Logger
 	mu        sync.RWMutex
 	conn      *websocket.Conn
 	reconnect chan struct{}
+
+	statsMu        sync.Mutex
+	candidateSent  uint64
+	candidateBytes uint64
+	candidateMaxUs uint64
+	candidateSess  string
+	candidatePeer  string
+	candidateTimer *time.Timer
 }
 
-func New(server string, identity *device.Identity) *Client {
+func componentLogger() *slog.Logger { return slog.Default().With("component", "signal") }
+
+func (c *Client) logger() *slog.Logger {
+	if c != nil && c.log != nil {
+		return c.log
+	}
+	return componentLogger()
+}
+
+func signalHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func tokenPrefix(token string) string {
+	if len(token) <= 4 {
+		return ""
+	}
+	return token[:4]
+}
+
+func bodyPrefix(b []byte) string {
+	if len(b) > 200 {
+		return string(b[:200])
+	}
+	return string(b)
+}
+
+func New(server string, identity *device.Identity, logs ...*slog.Logger) *Client {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "signal")
+	}
 	dialer := &net.Dialer{
 		Timeout:       4 * time.Second,
 		KeepAlive:     30 * time.Second,
@@ -106,7 +152,7 @@ func New(server string, identity *device.Identity) *Client {
 		DisableCompression:  true,
 	}
 	return &Client{
-		base: strings.TrimRight(server, "/"), identity: identity,
+		base: strings.TrimRight(server, "/"), identity: identity, log: log,
 		reconnect: make(chan struct{}, 1),
 		http: &http.Client{
 			Transport:     transport,
@@ -128,13 +174,17 @@ func (c *Client) ReconnectNow() {
 func (c *Client) DialRelay(ctx context.Context, relayBaseURL, sessionID, role, peerID string) (*relay.PacketConn, net.Addr, error) {
 	token := c.identity.Token(c.base)
 	if token == "" {
+		c.logger().Warn("relay dial rejected", "session_id", sessionID, "role", role,
+			"reason", "device is not registered (empty token)")
 		return nil, nil, &Fault{"TOKEN_INVALID", "device is not registered"}
 	}
 	base := strings.TrimRight(relayBaseURL, "/")
 	if base == "" {
 		base = c.base
 	}
-	return relay.Dial(ctx, c.http, base, token, sessionID, role, peerID)
+	c.logger().Info("relay dial requested", "session_id", sessionID, "role", role, "peer", peerID,
+		"relay_host", signalHost(base), "token_prefix", tokenPrefix(token), "token_len", len(token))
+	return relay.Dial(ctx, c.http, base, token, sessionID, role, peerID, c.logger())
 }
 
 func (c *Client) Connected() bool {
@@ -144,14 +194,18 @@ func (c *Client) Connected() bool {
 }
 
 func (c *Client) post(ctx context.Context, path, token string, body, out any) error {
+	log := c.logger()
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	data, err := json.Marshal(body)
 	if err != nil {
+		log.Warn("signaling request encode failed", "path", path, "error", err)
 		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, bytes.NewReader(data))
 	if err != nil {
+		log.Warn("signaling request build failed", "path", path, "error", err)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -161,17 +215,26 @@ func (c *Client) post(ctx context.Context, path, token string, body, out any) er
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		log.Warn("signaling http request failed", "path", path, "host", signalHost(c.base),
+			"request_bytes", len(data), "elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		return err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, maxMessage+1))
 	if err != nil {
+		log.Warn("signaling http response read failed", "path", path, "status", resp.StatusCode,
+			"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		return err
 	}
 	if len(b) > maxMessage {
+		log.Warn("signaling http response too large", "path", path, "status", resp.StatusCode,
+			"bytes", len(b))
 		return errors.New("signaling HTTP response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		log.Warn("signaling http error", "path", path, "status", resp.StatusCode,
+			"host", signalHost(c.base), "body_prefix", bodyPrefix(b),
+			"elapsed_ms", time.Since(start).Milliseconds())
 		var fault Fault
 		var nested struct {
 			Error Fault `json:"error"`
@@ -191,6 +254,9 @@ func (c *Client) post(ctx context.Context, path, token string, body, out any) er
 		}
 		return &Fault{code, fmt.Sprintf("signaling HTTP status %d", resp.StatusCode)}
 	}
+	log.Debug("signaling http request", "path", path, "status", resp.StatusCode,
+		"request_bytes", len(data), "response_bytes", len(b),
+		"elapsed_ms", time.Since(start).Milliseconds())
 	return json.Unmarshal(b, out)
 }
 
@@ -278,13 +344,68 @@ func (c *Client) Revoke(ctx context.Context) error {
 }
 
 func (c *Client) Send(ctx context.Context, to string, payload Payload) error {
+	start := time.Now()
 	c.mu.RLock()
 	conn := c.conn
 	c.mu.RUnlock()
 	if conn == nil {
+		c.logger().Warn("signal send failed", "kind", payload.Kind, "session_id", payload.SessionID,
+			"peer", to, "reason", "signaling WebSocket is disconnected")
 		return &Fault{"DEVICE_OFFLINE", "signaling WebSocket is disconnected"}
 	}
-	return writeWS(ctx, conn, Message{Type: "signal", To: to, Payload: &payload})
+	msg := Message{Type: "signal", To: to, Payload: &payload}
+	data, _ := json.Marshal(msg)
+	err := writeWS(ctx, conn, msg)
+	elapsed := time.Since(start)
+	if payload.Kind == "candidate" {
+		c.recordCandidateSend(payload.SessionID, to, len(data), elapsed, err)
+		return err
+	}
+	if err != nil {
+		c.logger().Warn("signal send failed", "kind", payload.Kind, "session_id", payload.SessionID,
+			"peer", to, "bytes", len(data), "elapsed_ms", elapsed.Milliseconds(), "error", err)
+	} else {
+		c.logger().Info("signal sent", "kind", payload.Kind, "session_id", payload.SessionID,
+			"peer", to, "bytes", len(data), "candidates", len(payload.Candidates),
+			"elapsed_ms", elapsed.Milliseconds())
+	}
+	return err
+}
+
+// recordCandidateSend aggregates trickled ICE candidates (the only high-rate
+// signaling payload) into one line per second instead of one line per candidate.
+// A deferred one-shot timer guarantees the window is reported even when only a
+// single candidate is sent.
+func (c *Client) recordCandidateSend(sessionID, peer string, bytes int, elapsed time.Duration, err error) {
+	log := c.logger()
+	log.Debug("candidate sent", "session_id", sessionID, "peer", peer, "bytes", bytes,
+		"elapsed_ms", elapsed.Milliseconds(), "error", err)
+	c.statsMu.Lock()
+	c.candidateSent++
+	c.candidateBytes += uint64(bytes)
+	us := uint64(elapsed.Microseconds())
+	if us > c.candidateMaxUs {
+		c.candidateMaxUs = us
+	}
+	c.candidateSess, c.candidatePeer = sessionID, peer
+	if c.candidateTimer == nil {
+		c.candidateTimer = time.AfterFunc(time.Second, c.flushCandidateStats)
+	}
+	c.statsMu.Unlock()
+}
+
+func (c *Client) flushCandidateStats() {
+	c.statsMu.Lock()
+	sent, total, maxUs := c.candidateSent, c.candidateBytes, c.candidateMaxUs
+	sessionID, peer := c.candidateSess, c.candidatePeer
+	c.candidateSent, c.candidateBytes, c.candidateMaxUs = 0, 0, 0
+	c.candidateTimer = nil
+	c.statsMu.Unlock()
+	if sent == 0 {
+		return
+	}
+	c.logger().Info("signal candidates sent", "count", sent, "bytes", total,
+		"session_id", sessionID, "peer", peer, "max_ms", float64(maxUs)/1000.0)
 }
 
 // hibernationPing matches NyaDesk_SERVER's Cloudflare DO WebSocketRequestResponsePair
@@ -319,12 +440,21 @@ func reconnectDelay(attempt int) time.Duration {
 
 // Run owns the current WebSocket and reconnects until the context is canceled.
 func (c *Client) Run(ctx context.Context, name, platform string, received func(Message), status func(bool, error)) {
+	log := c.logger()
 	attempt := 0
 	for ctx.Err() == nil {
 		token := c.identity.Token(c.base)
 		var err error
 		if token == "" {
+			log.Info("signaling registration starting", "host", signalHost(c.base),
+				"device_id", c.identity.ID, "name", name, "platform", platform)
 			token, err = c.register(ctx, name, platform)
+			if err != nil {
+				log.Warn("signaling registration failed", "host", signalHost(c.base), "error", err)
+			}
+		} else {
+			log.Debug("signaling token present", "host", signalHost(c.base),
+				"token_prefix", tokenPrefix(token), "token_len", len(token))
 		}
 		if err == nil {
 			var connected bool
@@ -336,6 +466,10 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil {
+			log.Warn("signaling connection ended", "host", signalHost(c.base), "attempt", attempt,
+				"close_code", int(websocket.CloseStatus(err)), "error", err)
+		}
 		if ErrorCode(err) == "TOKEN_INVALID" {
 			if persistErr := c.identity.SaveToken(c.base, ""); persistErr != nil {
 				err = persistErr
@@ -344,6 +478,8 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 		status(false, err)
 		delay := reconnectDelay(attempt)
 		attempt++
+		log.Info("signaling reconnect scheduled", "host", signalHost(c.base), "attempt", attempt,
+			"delay_ms", delay.Milliseconds())
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -355,12 +491,23 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 }
 
 func (c *Client) connection(ctx context.Context, token string, received func(Message), status func(bool, error)) (bool, error) {
+	log := c.logger()
+	start := time.Now()
 	helloCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+	log.Info("signaling websocket dialing", "host", signalHost(c.base),
+		"token_prefix", tokenPrefix(token), "token_len", len(token))
 	conn, resp, err := websocket.Dial(helloCtx, c.base+"/v1/ws", &websocket.DialOptions{
 		HTTPClient: c.http, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
 	})
 	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		log.Warn("signaling websocket dial failed", "host", signalHost(c.base), "status", status,
+			"elapsed_ms", time.Since(start).Milliseconds(),
+			"close_code", int(websocket.CloseStatus(err)), "error", err)
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			return false, &Fault{"TOKEN_INVALID", "WebSocket token rejected"}
 		}
@@ -369,22 +516,31 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxMessage)
 	if err := writeWS(helloCtx, conn, Message{Type: "hello", Proto: 1}); err != nil {
+		log.Warn("signaling hello send failed", "host", signalHost(c.base), "error", err)
 		return false, err
 	}
 	var hello Message
 	if err := wsjson.Read(helloCtx, conn, &hello); err != nil {
+		log.Warn("signaling hello read failed", "host", signalHost(c.base), "error", err)
 		return false, err
 	}
 	cancel()
 	if hello.Type == "error" {
+		log.Warn("signaling hello rejected", "host", signalHost(c.base), "code", hello.Code,
+			"error", hello.Message)
 		return false, &Fault{hello.Code, hello.Message}
 	}
 	if hello.Type != "hello_ok" || hello.Proto != 1 || hello.DeviceID != c.identity.ID {
+		log.Warn("signaling hello unexpected", "host", signalHost(c.base), "type", hello.Type,
+			"proto", hello.Proto, "device_matches", hello.DeviceID == c.identity.ID)
 		return false, &Fault{"PROTO_UNSUPPORTED", "unexpected signaling hello reply"}
 	}
 	c.mu.Lock()
 	c.conn = conn
 	c.mu.Unlock()
+	log.Info("signaling websocket connected", "host", signalHost(c.base),
+		"device_id", c.identity.ID, "proto", hello.Proto,
+		"dial_elapsed_ms", time.Since(start).Milliseconds())
 	defer func() { c.mu.Lock(); c.conn = nil; c.mu.Unlock() }()
 	status(true, nil)
 
@@ -410,6 +566,51 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			}
 		}
 	}()
+	// Candidate messages are the only high-rate signaling payload; aggregate
+	// them per second. Everything else is low-rate and logged individually.
+	var rxCandidates, rxCandidateBytes int
+	rxLast := time.Now()
+	rxSession, rxPeer := "", ""
+	flushRx := func() {
+		if rxCandidates == 0 {
+			return
+		}
+		now := time.Now()
+		log.Info("signal candidates received", "count", rxCandidates, "bytes", rxCandidateBytes,
+			"session_id", rxSession, "peer", rxPeer,
+			"interval_ms", now.Sub(rxLast).Milliseconds())
+		rxCandidates, rxCandidateBytes = 0, 0
+		rxLast = now
+	}
+	defer flushRx()
+	rxLog := func(msg Message, size int) {
+		if msg.Type == "signal" && msg.Payload != nil && msg.Payload.Kind == "candidate" {
+			log.Debug("candidate received", "session_id", msg.Payload.SessionID, "peer", msg.From,
+				"addr", msg.Payload.Candidate, "bytes", size)
+			rxCandidates++
+			rxCandidateBytes += size
+			if msg.Payload.SessionID != "" {
+				rxSession = msg.Payload.SessionID
+			}
+			rxPeer = msg.From
+			if now := time.Now(); now.Sub(rxLast) >= time.Second {
+				flushRx()
+			}
+			return
+		}
+		attrs := []any{"type", msg.Type, "from", msg.From, "bytes", size}
+		if msg.Payload != nil {
+			attrs = append(attrs, "kind", msg.Payload.Kind, "session_id", msg.Payload.SessionID,
+				"candidates", len(msg.Payload.Candidates), "has_candidate", msg.Payload.Candidate != nil)
+		}
+		if msg.Type == "error" {
+			attrs = append(attrs, "code", msg.Code, "error", msg.Message)
+		}
+		if msg.Type == "peer_online" {
+			attrs = append(attrs, "device_id", msg.DeviceID, "online", msg.Online)
+		}
+		log.Info("signal received", attrs...)
+	}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	var pongTimer *time.Timer
@@ -420,42 +621,62 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 		}
 	}()
 	pongPending := false
+	var pingSentAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
+			log.Debug("signaling connection stopped", "reason", "context done")
 			return true, ctx.Err()
 		case <-c.reconnect:
+			log.Info("signaling connection stopped", "reason", "network changed; reconnecting")
 			return true, errors.New("network changed; reconnecting signaling")
 		case <-pongTimeout:
+			log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
 			return true, errors.New("signaling pong timed out")
 		case <-ticker.C:
+			flushRx()
 			if pongPending {
+				log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
 				return true, errors.New("signaling pong timed out")
 			}
 			// Send exact '{"type":"ping","t":0}' so Cloudflare DO hibernation auto-responds.
 			if err := writeWS(ctx, conn, hibernationPing{Type: "ping", Time: 0}); err != nil {
+				log.Warn("signaling ping send failed", "error", err)
 				return true, err
 			}
 			pongPending = true
+			pingSentAt = time.Now()
+			log.Debug("signaling ping sent", "session_age_ms", time.Since(start).Milliseconds())
 			pongTimer = time.NewTimer(5 * time.Second)
 			pongTimeout = pongTimer.C
 		case result := <-incoming:
 			if result.err != nil {
+				log.Warn("signaling read failed", "error", result.err,
+					"close_code", int(websocket.CloseStatus(result.err)))
 				return true, result.err
 			}
 			msg := result.msg
 			if msg.Type == "error" && msg.Code == "TOKEN_INVALID" {
+				log.Warn("signaling token invalid", "code", msg.Code, "error", msg.Message)
 				return true, &Fault{msg.Code, msg.Message}
 			}
 			if msg.Type == "pong" {
+				wasPending := pongPending
 				pongPending = false
 				if pongTimer != nil {
 					pongTimer.Stop()
 					pongTimer = nil
 					pongTimeout = nil
 				}
+				if wasPending {
+					log.Debug("signaling pong received", "rtt_ms", time.Since(pingSentAt).Milliseconds())
+				} else {
+					log.Debug("signaling pong received", "unsolicited", true)
+				}
 				continue
 			}
+			size, _ := json.Marshal(msg)
+			rxLog(msg, len(size))
 			received(msg)
 		}
 	}

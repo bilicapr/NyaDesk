@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +54,7 @@ type Socket struct {
 	Transport    *quic.Transport
 	Family       string
 	conn         *net.UDPConn
+	log          *slog.Logger
 	cancel       context.CancelFunc
 	done         chan struct{}
 	mu           sync.Mutex
@@ -59,6 +62,17 @@ type Socket struct {
 	probes       map[uint64]chan netip.AddrPort
 	cachedSTUN   netip.AddrPort
 	cachedAt     time.Time
+}
+
+// componentLogger namespaces punch diagnostics and falls back to the process
+// default logger when a caller did not pass one (tests, ad-hoc tools).
+func componentLogger() *slog.Logger { return slog.Default().With("component", "punch") }
+
+func (s *Socket) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return componentLogger()
 }
 
 func (s *Socket) getCachedSTUN() (netip.AddrPort, bool) {
@@ -84,8 +98,14 @@ func (s *Socket) invalidateSTUN() {
 	s.mu.Unlock()
 }
 
-func Listen(family string, port int) (*Socket, error) {
+func Listen(family string, port int, logs ...*slog.Logger) (*Socket, error) {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "punch")
+	}
+	log = log.With("family", family)
 	if family != "ipv4" && family != "ipv6" {
+		log.Warn("udp bind rejected", "reason", "unknown address family", "requested_port", port)
 		return nil, errors.New("unknown UDP address family")
 	}
 	network := "udp4"
@@ -94,12 +114,13 @@ func Listen(family string, port int) (*Socket, error) {
 	}
 	conn, err := net.ListenUDP(network, &net.UDPAddr{Port: port})
 	if err != nil {
+		log.Warn("udp bind failed", "network", network, "requested_port", port, "error", err)
 		return nil, err
 	}
-	tuneUDPBuffers(conn)
+	tuneUDPBuffers(conn, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Socket{
-		Transport: &quic.Transport{Conn: conn}, Family: family, conn: conn,
+		Transport: &quic.Transport{Conn: conn}, Family: family, conn: conn, log: log,
 		cancel: cancel, done: make(chan struct{}),
 		transactions: make(map[[12]byte]watchSTUN), probes: make(map[uint64]chan netip.AddrPort),
 	}
@@ -107,25 +128,35 @@ func Listen(family string, port int) (*Socket, error) {
 	ready, stop := context.WithCancel(ctx)
 	stop()
 	if _, _, err := s.Transport.ReadNonQUICPacket(ready, nil); err != nil && !errors.Is(err, context.Canceled) {
+		log.Warn("udp demultiplexer init failed", "network", network, "error", err)
 		cancel()
 		s.Transport.Close()
 		conn.Close()
 		return nil, err
 	}
 	go s.read(ctx)
+	log.Info("udp socket bound", "network", network, "requested_port", port,
+		"local_addr", conn.LocalAddr().String())
 	return s, nil
 }
 
-func tuneUDPBuffers(conn *net.UDPConn) {
+func tuneUDPBuffers(conn *net.UDPConn, log *slog.Logger) {
 	if err := conn.SetReadBuffer(4 << 20); err != nil {
-		_ = conn.SetReadBuffer(2 << 20)
+		log.Debug("udp read buffer 4MiB unavailable", "error", err, "fallback", "2MiB")
+		if err := conn.SetReadBuffer(2 << 20); err != nil {
+			log.Warn("udp read buffer tuning failed", "error", err)
+		}
 	}
 	if err := conn.SetWriteBuffer(4 << 20); err != nil {
-		_ = conn.SetWriteBuffer(2 << 20)
+		log.Debug("udp write buffer 4MiB unavailable", "error", err, "fallback", "2MiB")
+		if err := conn.SetWriteBuffer(2 << 20); err != nil {
+			log.Warn("udp write buffer tuning failed", "error", err)
+		}
 	}
 }
 
 func (s *Socket) Close() {
+	s.logger().Debug("udp socket closing", "local_addr", s.conn.LocalAddr().String())
 	s.cancel()
 	s.Transport.Close()
 	s.conn.Close()
@@ -151,40 +182,94 @@ func (s *Socket) watchProbe(id uint64, ch chan netip.AddrPort) func() {
 
 func (s *Socket) read(ctx context.Context) {
 	defer close(s.done)
+	log := s.logger()
 	var b [2048]byte
+	var packets, probes, stunReplies, unknown uint64
+	lastSummary := time.Now()
+	summary := func() {
+		now := time.Now()
+		if now.Sub(lastSummary) < time.Second {
+			return
+		}
+		if packets > 0 {
+			log.Info("udp rx summary",
+				"packets", packets, "probes", probes,
+				"stun_replies", stunReplies, "unknown", unknown,
+				"interval_ms", now.Sub(lastSummary).Milliseconds())
+		}
+		packets, probes, stunReplies, unknown = 0, 0, 0, 0
+		lastSummary = now
+	}
 	for {
 		n, remote, err := s.Transport.ReadNonQUICPacket(ctx, b[:])
 		if err != nil {
+			if ctx.Err() == nil {
+				log.Warn("udp read loop stopped", "error", err)
+			} else {
+				log.Debug("udp read loop stopped", "reason", "socket closed")
+			}
 			return
 		}
 		a, ok := remote.(*net.UDPAddr)
 		if !ok {
+			log.Debug("udp packet with unexpected address type", "remote", remote.String(), "bytes", n)
 			continue
 		}
 		from := a.AddrPort()
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		p := b[:n]
+		unmatchedTx := false
 		s.mu.Lock()
 		if id, ok := ParseProbe(p); ok {
+			packets++
+			probes++
 			if ch := s.probes[id]; ch != nil {
 				select {
 				case ch <- from:
 				default:
+					log.Debug("probe delivery dropped", "reason", "watcher channel full", "from", from.String(), "id", id)
 				}
+			} else {
+				unknown++
+				log.Debug("probe packet for unknown transaction", "from", from.String(), "bytes", n, "id", id)
 			}
 		} else if id, ok := stun.Transaction(p); ok {
+			packets++
+			stunReplies++
 			if w, found := s.transactions[id]; found && w.remote == from {
 				select {
 				case w.packets <- append([]byte(nil), p...):
 				default:
+					log.Debug("stun reply delivery dropped", "reason", "watcher channel full", "from", from.String(), "bytes", n)
 				}
+			} else {
+				unknown++
+				unmatchedTx = true
 			}
+		} else {
+			packets++
+			unknown++
+			log.Debug("non-probe udp packet received", "from", from.String(), "bytes", n)
 		}
 		s.mu.Unlock()
+		if unmatchedTx {
+			log.Debug("stun reply without transaction", "from", from.String(), "bytes", n)
+		}
+		summary()
 	}
 }
 
-type Sockets struct{ IPv4, IPv6 *Socket }
+type Sockets struct {
+	IPv4, IPv6 *Socket
+	log        *slog.Logger
+}
+
+func (s Sockets) logger() *slog.Logger {
+	if s.log != nil {
+		return s.log
+	}
+	return componentLogger()
+}
 
 // allowLoopbackCandidates keeps 127.0.0.1 / ::1 in the candidate list. Only the
 // in-process loopback selftest wants those: advertising them to a real peer can
@@ -216,20 +301,29 @@ func hasRoutableIPv6() bool {
 	return false
 }
 
-func Open(port int) (Sockets, error) {
+func Open(port int, logs ...*slog.Logger) (Sockets, error) {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "punch")
+	}
 	// A configured port applies to both families. Ephemeral ports may differ.
 	// Skip the IPv6 socket entirely when the host has no routable IPv6: binding
 	// one still succeeds (dual stack) but every candidate it yields is dead.
 	var v6 *Socket
 	var e6 error
 	if hasRoutableIPv6() {
-		v6, e6 = Listen("ipv6", port)
+		v6, e6 = Listen("ipv6", port, log)
+	} else {
+		log.Info("udp6 socket skipped", "reason", "no routable ipv6 address", "requested_port", port)
 	}
-	v4, e4 := Listen("ipv4", port)
+	v4, e4 := Listen("ipv4", port, log)
 	if v4 == nil && v6 == nil {
+		log.Warn("no udp sockets available", "requested_port", port, "ipv4_error", e4, "ipv6_error", e6)
 		return Sockets{}, errors.Join(e4, e6)
 	}
-	return Sockets{v4, v6}, nil
+	sockets := Sockets{IPv4: v4, IPv6: v6, log: log}
+	log.Info("udp sockets opened", "requested_port", port, "ipv4", v4 != nil, "ipv6", v6 != nil)
+	return sockets, nil
 }
 
 func (s Sockets) all() []*Socket {
@@ -262,16 +356,25 @@ func (s Sockets) WarmSTUN(ctx context.Context, servers []string) {
 	if len(servers) == 0 {
 		return
 	}
+	log := s.logger()
 	for _, socket := range s.all() {
 		go func(socket *Socket) {
+			start := time.Now()
 			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			family := "ip4"
 			if socket.Family == "ipv6" {
 				family = "ip6"
 			}
+			log.Debug("stun warmup started", "family", socket.Family, "servers", len(servers),
+				"local_addr", socket.conn.LocalAddr().String())
 			if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
 				socket.setCachedSTUN(addr)
+				log.Info("stun warmup mapped", "family", socket.Family, "mapped", addr.String(),
+					"elapsed_ms", time.Since(start).Milliseconds())
+			} else {
+				log.Warn("stun warmup failed", "family", socket.Family, "error", err,
+					"elapsed_ms", time.Since(start).Milliseconds())
 			}
 		}(socket)
 	}
@@ -279,6 +382,7 @@ func (s Sockets) WarmSTUN(ctx context.Context, servers []string) {
 
 // InvalidateSTUNCache clears cached STUN mappings (e.g. after a local network change).
 func (s Sockets) InvalidateSTUNCache() {
+	s.logger().Info("stun mapping cache invalidated")
 	for _, socket := range s.all() {
 		socket.invalidateSTUN()
 	}
@@ -305,7 +409,11 @@ func isVirtualOrDeprioritizedIP(ip netip.Addr) bool {
 }
 
 func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
-	addrs, _ := net.InterfaceAddrs()
+	log := s.logger()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		log.Warn("interface address enumeration failed", "error", err)
+	}
 	all := s.all()
 	var deprioritized []struct {
 		addr   netip.AddrPort
@@ -317,30 +425,41 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 		for _, a := range addrs {
 			prefix, err := netip.ParsePrefix(a.String())
 			if err != nil {
+				log.Debug("interface address skipped", "addr", a.String(), "reason", "unparsable", "error", err)
 				continue
 			}
 			ip := prefix.Addr().Unmap()
-			if !ip.IsGlobalUnicast() || (socket.Family == "ipv4") != ip.Is4() {
+			if !ip.IsGlobalUnicast() {
+				log.Debug("interface address skipped", "addr", a.String(), "reason", "not global unicast")
+				continue
+			}
+			if (socket.Family == "ipv4") != ip.Is4() {
+				log.Debug("interface address skipped", "addr", a.String(), "reason", "address family mismatch", "socket_family", socket.Family)
 				continue
 			}
 			// Link-local IPv6 (fe80::/10) is only valid on the local link and the
 			// zone index does not survive signalling, so peers can never dial it.
 			if ip.IsLinkLocalUnicast() {
+				log.Debug("interface address skipped", "addr", a.String(), "reason", "link-local")
 				continue
 			}
 			ap := netip.AddrPortFrom(ip, port)
 			if isVirtualOrDeprioritizedIP(ip) {
+				log.Debug("interface address deprioritized", "addr", ap.String(), "family", socket.Family,
+					"reason", "virtual/vpn/cgnat")
 				deprioritized = append(deprioritized, struct {
 					addr   netip.AddrPort
 					family string
 				}{ap, socket.Family})
 				continue
 			}
+			log.Debug("host candidate added", "addr", ap.String(), "family", socket.Family, "type", "host")
 			add(ap, socket.Family, "host")
 		}
 	}
 	// Second pass: virtual/VPN/ULA host addresses.
 	for _, d := range deprioritized {
+		log.Debug("deprioritized host candidate added", "addr", d.addr.String(), "family", d.family, "type", "host")
 		add(d.addr, d.family, "host")
 	}
 	// Last pass: loopback (only the local selftest needs it, never advertise it
@@ -352,8 +471,12 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 			if socket.Family == "ipv4" {
 				loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 			}
-			add(netip.AddrPortFrom(loop, port), socket.Family, "host")
+			ap := netip.AddrPortFrom(loop, port)
+			log.Debug("loopback host candidate added", "addr", ap.String(), "family", socket.Family)
+			add(ap, socket.Family, "host")
 		}
+	} else {
+		log.Debug("loopback candidates suppressed", "reason", "no loopback advertising for real peers")
 	}
 }
 
@@ -361,10 +484,14 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 // and concurrently refreshes STUN mappings in the background, invoking onCandidate
 // for any newly discovered srflx candidate (Trickle ICE).
 func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate func(signal.Candidate)) []signal.Candidate {
+	log := s.logger()
 	var result []signal.Candidate
 	seen := make(map[string]bool)
 	add := func(addr netip.AddrPort, family, kind string) {
 		if seen[addr.String()] || len(result) >= MaxCandidates {
+			if len(result) >= MaxCandidates {
+				log.Debug("candidate dropped", "addr", addr.String(), "family", family, "type", kind, "reason", "candidate limit")
+			}
 			return
 		}
 		seen[addr.String()] = true
@@ -374,16 +501,22 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 	var needSTUN []*Socket
 	for _, socket := range all {
 		if cached, ok := socket.getCachedSTUN(); ok {
+			log.Debug("srflx candidate from cache", "addr", cached.String(), "family", socket.Family,
+				"age_ms", time.Since(socket.cachedAt).Milliseconds())
 			add(cached, socket.Family, "srflx")
 		} else if len(servers) > 0 {
 			needSTUN = append(needSTUN, socket)
+			log.Debug("srflx candidate needs stun", "family", socket.Family)
 		}
 	}
 	s.localHostCandidates(add)
-
-	if len(needSTUN) > 0 && onCandidate != nil {
+	trickleStarted := len(needSTUN) > 0 && onCandidate != nil
+	if trickleStarted {
+		log.Info("stun refresh started", "sockets", len(needSTUN), "servers", len(servers),
+			"timeout_ms", 2500)
 		for _, socket := range needSTUN {
 			go func(socket *Socket) {
+				start := time.Now()
 				qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 				defer cancel()
 				family := "ip4"
@@ -392,19 +525,30 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 				}
 				if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
 					socket.setCachedSTUN(addr)
+					log.Info("srflx trickled", "addr", addr.String(), "family", socket.Family,
+						"elapsed_ms", time.Since(start).Milliseconds())
 					onCandidate(signal.Candidate{Addr: addr.String(), Family: socket.Family, Type: "srflx"})
+				} else {
+					log.Warn("srflx refresh failed", "family", socket.Family, "error", err,
+						"elapsed_ms", time.Since(start).Milliseconds())
 				}
 			}(socket)
 		}
 	}
+	log.Info("gather stream candidates", "count", len(result), "summary", candidateBrief(result),
+		"stun_refresh", trickleStarted)
 	return result
 }
 
 func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidate {
+	log := s.logger()
 	var result []signal.Candidate
 	seen := make(map[string]bool)
 	add := func(addr netip.AddrPort, family, kind string) {
 		if seen[addr.String()] || len(result) >= MaxCandidates {
+			if len(result) >= MaxCandidates {
+				log.Debug("candidate dropped", "addr", addr.String(), "family", family, "type", kind, "reason", "candidate limit")
+			}
 			return
 		}
 		seen[addr.String()] = true
@@ -420,14 +564,18 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 	mappings := make(chan mapping, len(all))
 	for _, socket := range all {
 		if cached, ok := socket.getCachedSTUN(); ok {
+			log.Debug("srflx candidate from cache", "addr", cached.String(), "family", socket.Family,
+				"age_ms", time.Since(socket.cachedAt).Milliseconds())
 			add(cached, socket.Family, "srflx")
 			continue
 		}
 		if len(servers) == 0 {
+			log.Debug("stun disabled for gather", "family", socket.Family)
 			continue
 		}
 		pending++
 		go func(socket *Socket) {
+			start := time.Now()
 			family := "ip4"
 			if socket.Family == "ipv6" {
 				family = "ip6"
@@ -436,6 +584,11 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 			if addr, err := stun.QueryAny(ctx, socket, family, servers); err == nil && addr.IsValid() {
 				socket.setCachedSTUN(addr)
 				m.addr = addr
+				log.Info("stun mapping gathered", "addr", addr.String(), "family", socket.Family,
+					"elapsed_ms", time.Since(start).Milliseconds())
+			} else {
+				log.Warn("stun mapping failed", "family", socket.Family, "error", err,
+					"elapsed_ms", time.Since(start).Milliseconds())
 			}
 			mappings <- m
 		}(socket)
@@ -447,7 +600,27 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 		}
 	}
 	s.localHostCandidates(add)
+	log.Info("gather candidates", "count", len(result), "summary", candidateBrief(result),
+		"stun_pending", pending)
 	return result
+}
+
+// candidateBrief summarises candidate families/types for one log line.
+func candidateBrief(candidates []signal.Candidate) string {
+	v4, v6, srflx, host := 0, 0, 0, 0
+	for _, c := range candidates {
+		if c.Family == "ipv6" {
+			v6++
+		} else {
+			v4++
+		}
+		if c.Type == "srflx" {
+			srflx++
+		} else {
+			host++
+		}
+	}
+	return fmt.Sprintf("v4=%d v6=%d srflx=%d host=%d", v4, v6, srflx, host)
 }
 
 func CandidateAddr(candidate signal.Candidate) (netip.AddrPort, error) {
@@ -483,6 +656,8 @@ func orderEndpoints(received []netip.AddrPort) []netip.AddrPort {
 // immediately once an IPv6 candidate responds (or when no IPv6 targets exist),
 // and otherwise waits a short grace period (60ms) to give IPv6 priority.
 func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candidate, updates <-chan signal.Candidate) ([]netip.AddrPort, error) {
+	log := s.logger()
+	start := time.Now()
 	incoming := make(chan netip.AddrPort, 32)
 	for _, socket := range s.all() {
 		defer socket.watchProbe(id, incoming)()
@@ -492,25 +667,72 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 	hasIPv6Target := false
 	add := func(c signal.Candidate) {
 		a, err := CandidateAddr(c)
-		if err == nil && s.For(a) != nil && !seen[a] && len(targets) < MaxCandidates {
-			seen[a] = true
-			targets = append(targets, a)
-			if a.Addr().Is6() {
-				hasIPv6Target = true
-			}
+		if err != nil {
+			log.Debug("probe candidate skipped", "addr", c.Addr, "family", c.Family, "type", c.Type,
+				"reason", "invalid candidate", "error", err)
+			return
 		}
+		if s.For(a) == nil {
+			log.Debug("probe candidate skipped", "addr", c.Addr, "family", c.Family, "type", c.Type,
+				"reason", "no socket for address family")
+			return
+		}
+		if seen[a] {
+			log.Debug("probe candidate skipped", "addr", c.Addr, "reason", "duplicate")
+			return
+		}
+		if len(targets) >= MaxCandidates {
+			log.Debug("probe candidate skipped", "addr", c.Addr, "reason", "candidate limit")
+			return
+		}
+		seen[a] = true
+		targets = append(targets, a)
+		if a.Addr().Is6() {
+			hasIPv6Target = true
+		}
+		log.Debug("probe target added", "target", a.String(), "socket_family", s.For(a).Family,
+			"type", c.Type)
 	}
 	for _, c := range candidates {
 		add(c)
 	}
 	probe := ProbePacket(id)
-	send := func(to netip.AddrPort) { _, _ = s.For(to).WriteTo(probe[:], net.UDPAddrFromAddrPort(to)) }
+	var packetsSent, sendErrors, rounds int
+	var firstSendErr error
+	send := func(to netip.AddrPort) {
+		packetsSent++
+		if _, err := s.For(to).WriteTo(probe[:], net.UDPAddrFromAddrPort(to)); err != nil {
+			sendErrors++
+			if firstSendErr == nil {
+				firstSendErr = err
+			}
+		}
+	}
 	round := func() {
+		rounds++
 		for _, to := range targets {
 			send(to)
 		}
 	}
+	deadline := ""
+	if d, ok := ctx.Deadline(); ok {
+		deadline = time.Until(d).Round(time.Millisecond).String()
+	}
+	log.Info("probe started", "id", id, "targets", len(targets), "target_list", addrList(targets),
+		"has_ipv6_target", hasIPv6Target, "deadline_in", deadline)
+	if len(targets) == 0 {
+		log.Warn("probe has no targets", "id", id, "candidates", len(candidates))
+	}
+	var sendErrLogged bool
+	logSendErr := func() {
+		if sendErrors > 0 && !sendErrLogged {
+			sendErrLogged = true
+			log.Warn("probe send failed", "id", id, "packets_sent", packetsSent, "send_errors", sendErrors,
+				"error", firstSendErr)
+		}
+	}
 	round()
+	logSendErr()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	var grace <-chan time.Time
@@ -521,27 +743,46 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 		}
 	}()
 	var received []netip.AddrPort
+	finish := func(reason string, err error) ([]netip.AddrPort, error) {
+		log.Info("probe finished", "id", id, "reason", reason, "rounds", rounds,
+			"packets_sent", packetsSent, "send_errors", sendErrors, "received", len(received),
+			"targets", len(targets), "endpoints", addrList(received),
+			"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
+		if err != nil && len(received) == 0 {
+			return nil, err
+		}
+		return orderEndpoints(received), err
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			// Preserve any working endpoints already discovered before the deadline expired.
 			if len(received) > 0 {
-				return orderEndpoints(received), nil
+				return finish("deadline with endpoints", nil)
 			}
 			if len(targets) == 0 {
-				return nil, ErrEmpty
+				return finish("no targets", ErrEmpty)
 			}
-			return nil, ErrTimeout
+			return finish("deadline", ErrTimeout)
 		case <-ticker.C:
 			round()
+			logSendErr()
+			if rounds%5 == 0 {
+				log.Info("probe round progress", "id", id, "rounds", rounds, "packets_sent", packetsSent,
+					"send_errors", sendErrors, "targets", len(targets), "received", len(received),
+					"elapsed_ms", time.Since(start).Milliseconds())
+			}
 		case c := <-updates:
 			before := len(targets)
 			add(c)
 			if len(targets) != before {
+				log.Debug("probe target trickled", "id", id, "target", targets[len(targets)-1].String())
 				send(targets[len(targets)-1])
+				logSendErr()
 			}
 		case from := <-incoming:
 			if s.For(from) == nil {
+				log.Debug("probe packet ignored", "from", from.String(), "reason", "no socket for address family")
 				continue
 			}
 			// A NAT may send from a new port. Require a signaled peer IP before replying.
@@ -553,6 +794,7 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 				}
 			}
 			if !known {
+				log.Debug("probe packet ignored", "from", from.String(), "reason", "source ip was not signaled")
 				continue
 			}
 			duplicate := false
@@ -562,16 +804,19 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 					break
 				}
 			}
+			log.Debug("probe packet received", "from", from.String(), "family", s.For(from).Family,
+				"duplicate", duplicate, "received", len(received), "targets", len(targets))
 			if duplicate || len(received) == MaxCandidates {
 				continue
 			}
 			received = append(received, from)
 			send(from)
+			logSendErr()
 			// Return immediately if we already got an IPv6 probe or if no IPv6 targets exist;
 			// wait at most 60ms otherwise to let an IPv6 probe catch up.
 			if from.Addr().Is6() || !hasIPv6Target {
 				round()
-				return orderEndpoints(received), nil
+				return finish("peer replied", nil)
 			}
 			if grace == nil {
 				graceTimer = time.NewTimer(probeGrace)
@@ -579,7 +824,19 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 			}
 		case <-grace:
 			round()
-			return orderEndpoints(received), nil
+			return finish("ipv6 grace expired", nil)
 		}
 	}
+}
+
+// addrList renders at most 8 endpoints for one log attribute.
+func addrList(addrs []netip.AddrPort) string {
+	out := make([]string, 0, len(addrs))
+	for i, a := range addrs {
+		if i >= 8 {
+			break
+		}
+		out = append(out, a.String())
+	}
+	return strings.Join(out, " ")
 }

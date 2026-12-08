@@ -64,7 +64,8 @@ if (WIN32)
     # zero-copy path, so the system OpenGL import library has to be linked
     # explicitly (Qt6::OpenGL does not guarantee it on every Qt build).
     # dbghelp writes the crash minidump from the unhandled-exception filter.
-    target_link_libraries(nyadesk-ui PRIVATE opengl32 dwmapi dbghelp "${NYADESK_CORE_IMPLIB}")
+    # gdi32 provides GetPixel for the frameless window's edge diagnostics.
+    target_link_libraries(nyadesk-ui PRIVATE opengl32 dwmapi dbghelp gdi32 "${NYADESK_CORE_IMPLIB}")
     add_custom_command(TARGET nyadesk-ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${NYADESK_CORE_DLL}"

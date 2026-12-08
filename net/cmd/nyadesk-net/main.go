@@ -20,7 +20,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.8"
+const version = "0.2.11"
 
 func main() {
 	if err := run(); err != nil {
@@ -35,7 +35,7 @@ func run() error {
 	dir := flag.String("data-dir", "", "override the profile data directory")
 	port := flag.Int("listen-port", 0, "UDP port (zero chooses ephemeral ports)")
 	noSignal := flag.Bool("no-signal", false, "disable Worker registration and signaling")
-	logLevel := flag.String("log-level", "info", "debug, info, warn, or error")
+	logLevel := flag.String("log-level", "debug", "debug, info, warn, or error")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")
@@ -72,6 +72,16 @@ func run() error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	log.Info("nyadesk-net starting",
+		"version", version,
+		"profile", *profile,
+		"data_dir", *dir,
+		"listen_port", *port,
+		"server", cfg.ServerURL,
+		"signaling", !*noSignal,
+		"log_level", *logLevel,
+		"pid", os.Getpid(),
+	)
 	name, err := os.Hostname()
 	if name == "" || err != nil {
 		name = "NyaDesk"
@@ -91,7 +101,7 @@ func run() error {
 		stop()
 		<-app.signalDone
 	}()
-	sockets, err := punch.Open(*port)
+	sockets, err := punch.Open(*port, log)
 	if err != nil {
 		return fmt.Errorf("open UDP sockets: %w", err)
 	}
@@ -99,7 +109,7 @@ func run() error {
 	// Pre-warm STUN mappings asynchronously so the first connection does not stall on STUN.
 	sockets.WarmSTUN(ctx, cfg.STUN)
 	go app.watchNetwork(sockets)
-	transport, err := quicx.New(ctx, sockets, id)
+	transport, err := quicx.New(ctx, sockets, id, log)
 	if err != nil {
 		return fmt.Errorf("start QUIC listeners: %w", err)
 	}

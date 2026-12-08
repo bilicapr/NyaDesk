@@ -158,17 +158,23 @@ func (m *Manager) add(e *entry) error {
 	e.mouseNotify = make(chan struct{}, 1)
 	e.pressed = make(map[button]struct{})
 	m.sessions[e.id] = e
-	m.move(e, Connecting, nil)
+	m.move(e, Connecting, nil, "session created")
 	return nil
 }
 
 // move is called with m.mu held. Once terminal, an entry cannot emit more events.
-func (m *Manager) move(e *entry, to State, failure *ipc.Fault) bool {
+func (m *Manager) move(e *entry, to State, failure *ipc.Fault, reasons ...string) bool {
 	if !transition(e.state, to) {
 		return false
 	}
+	from := e.state
 	e.state = to
-	attrs := []any{"session_id", e.id, "role", e.role, "state", to, "transport", e.transport}
+	reason := "state transition"
+	if len(reasons) > 0 && reasons[0] != "" {
+		reason = reasons[0]
+	}
+	attrs := []any{"session_id", e.id, "role", e.role, "state", to, "transport", e.transport,
+		"reason", reason, "from_state", from}
 	if e.addr != "" {
 		attrs = append(attrs, "addr", e.addr)
 	}
@@ -202,9 +208,9 @@ func (m *Manager) finishLocked(e *entry, failure *ipc.Fault) {
 	}
 	m.release(e)
 	if failure == nil {
-		m.move(e, Closed, nil)
+		m.move(e, Closed, nil, "session finished cleanly")
 	} else {
-		m.move(e, Failed, failure)
+		m.move(e, Failed, failure, "failure: "+failure.Code)
 		if failure.Code == ProbeTimeout {
 			m.sink.Event(e.role, "error", fault(RelayUnavailable, errors.New("no relay transport is available")))
 		}
@@ -276,9 +282,31 @@ type Policy struct {
 func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
 	number, ok := parseID(p.SessionID)
 	if !ok || !device.ValidID(from) || from == m.id.ID {
+		m.log.Debug("signal ignored", "kind", p.Kind, "session_id", p.SessionID, "from", from,
+			"reason", "invalid session id, peer id, or self-addressed signal")
 		return
 	}
+	count := len(p.Candidates)
+	if p.Candidate != nil {
+		count++
+	}
+	summary := candidateSummary(p.Candidates)
+	if p.Candidate != nil {
+		summary = p.Candidate.Type + "/" + p.Candidate.Family + "=" + p.Candidate.Addr
+	}
+	attrs := []any{"kind", p.Kind, "session_id", p.SessionID, "peer", from, "candidates", count,
+		"summary", summary, "pairing_code", p.PairingCode != ""}
+	if p.Kind == "reject" {
+		attrs = append(attrs, "reason_text", p.Reason)
+	}
+	if p.Kind == "offer" {
+		m.log.Info("signal received", attrs...)
+	} else {
+		m.log.Debug("signal received", attrs...)
+	}
 	if reason := m.handleSignal(s, from, number, p, knownPin, stun, policy); reason != "" {
+		m.log.Warn("signal rejected", "kind", p.Kind, "session_id", p.SessionID, "peer", from,
+			"reason", reason)
 		_ = s.Send(m.ctx, from, signal.Payload{Kind: "reject", SessionID: p.SessionID, Reason: reason})
 	}
 }
@@ -293,9 +321,12 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 	switch p.Kind {
 	case "offer":
 		if e != nil {
+			m.log.Debug("duplicate offer ignored", "session_id", p.SessionID, "peer", from)
 			return ""
 		}
 		if !device.ValidFingerprint(p.CertFingerprint) {
+			m.log.Warn("offer rejected", "session_id", p.SessionID, "peer", from,
+				"reason", "invalid certificate fingerprint")
 			m.sink.Event(ipc.Host, "error", fault(IdentityMismatch, quicx.ErrPeerIdentity))
 			return ""
 		}
@@ -315,6 +346,11 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			autoAccept = false
 			requiresApproval = true
 		}
+		m.log.Info("offer accepted for negotiation", "session_id", p.SessionID, "peer", from,
+			"from_name", p.FromName, "from_platform", p.FromPlatform,
+			"from_public_ip", p.FromPublicIP, "auto_accept", autoAccept,
+			"requires_approval", requiresApproval, "has_pairing_code", hasPairingCode,
+			"relay_enabled", policy.RelayEnabled, "allow_control", policy.AllowControl)
 		e = &entry{
 			id:           p.SessionID,
 			number:       number,
@@ -364,30 +400,48 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		m.workers.Go(func() { m.awaitApproval(e) })
 	case "answer":
 		if e == nil || e.role != ipc.UI || e.state != Connecting {
+			m.log.Debug("answer ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no matching connecting ui session")
 			return ""
 		}
+		m.log.Info("answer received", "session_id", e.id, "role", e.role,
+			"candidates", len(p.Candidates), "summary", candidateSummary(p.Candidates))
 		select {
 		case e.answers <- p:
 		default:
+			m.log.Warn("answer dropped", "session_id", e.id, "reason", "answer channel full")
 		}
 	case "candidate":
 		if e == nil || e.state != Connecting || p.Candidate == nil {
+			m.log.Debug("trickle candidate ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no connecting session for candidate")
 			return ""
 		}
+		m.log.Debug("trickle candidate received", "session_id", e.id, "role", e.role,
+			"addr", p.Candidate.Addr, "family", p.Candidate.Family, "type", p.Candidate.Type)
 		select {
 		case e.updates <- *p.Candidate:
 		default:
+			m.log.Warn("trickle candidate dropped", "session_id", e.id, "addr", p.Candidate.Addr,
+				"reason", "candidate queue full")
 		}
 	case "relay":
 		if e == nil || e.state != Connecting {
+			m.log.Debug("relay request ignored", "session_id", p.SessionID, "peer", from,
+				"reason", "no connecting session")
 			return ""
 		}
+		m.log.Info("relay requested by peer", "session_id", e.id, "role", e.role,
+			"relay_url", e.relayURL, "relay_enabled", e.relayEnabled)
 		select {
 		case e.relayReq <- struct{}{}:
 		default:
+			m.log.Debug("relay request coalesced", "session_id", e.id)
 		}
 	case "reject":
 		if e != nil && e.state == Connecting {
+			m.log.Info("peer rejected session", "session_id", e.id, "role", e.role,
+				"reason", p.Reason)
 			m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(p.Reason)))
 		}
 	}
@@ -484,9 +538,25 @@ func (m *Manager) Close() {
 	m.workers.Wait()
 }
 
+// stunWaitForCandidates bounds how long the first offer/answer waits for a
+// srflx mapping before it goes out with host candidates only.
+const stunWaitForCandidates = 1200 * time.Millisecond
+
+func hasSrflx(candidates []signal.Candidate) bool {
+	for _, c := range candidates {
+		if c.Type == "srflx" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
+	start := time.Now()
 	trickle := func(c signal.Candidate) {
 		cand := c
+		m.log.Debug("trickling local candidate", "session_id", e.id, "role", e.role,
+			"addr", c.Addr, "family", c.Family, "type", c.Type)
 		_ = e.signaler.Send(e.ctx, e.peer, signal.Payload{
 			Kind:      "candidate",
 			SessionID: e.id,
@@ -494,10 +564,37 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 		})
 	}
 	local := m.sockets.GatherStream(e.ctx, e.stun, trickle)
+	m.log.Info("gather stream returned", "session_id", e.id, "role", e.role,
+		"count", len(local), "has_srflx", hasSrflx(local), "summary", candidateSummary(local),
+		"elapsed_ms", time.Since(start).Milliseconds())
 	if len(local) == 0 {
+		m.log.Warn("immediate gather empty; retrying blocking gather", "session_id", e.id, "role", e.role,
+			"timeout_ms", gatherTimeout.Milliseconds())
 		ctx, cancel := context.WithTimeout(e.ctx, gatherTimeout)
 		defer cancel()
 		local = m.sockets.Gather(ctx, e.stun)
+		m.log.Info("blocking gather returned", "session_id", e.id, "role", e.role,
+			"count", len(local), "summary", candidateSummary(local),
+			"elapsed_ms", time.Since(start).Milliseconds())
+	} else if len(e.stun) > 0 && !hasSrflx(local) {
+		// GatherStream returns host candidates immediately and refreshes STUN in
+		// the background. The first session after start-up has no cached mapping
+		// yet, so its offer/answer would carry only private addresses the peer
+		// can never reach, and it falls back to relay. Wait briefly for srflx.
+		m.log.Info("waiting for srflx mapping before signaling", "session_id", e.id, "role", e.role,
+			"wait_ms", stunWaitForCandidates.Milliseconds())
+		ctx, cancel := context.WithTimeout(e.ctx, stunWaitForCandidates)
+		defer cancel()
+		if refreshed := m.sockets.Gather(ctx, e.stun); len(refreshed) > 0 {
+			local = refreshed
+			m.log.Info("srflx wait returned candidates", "session_id", e.id, "role", e.role,
+				"count", len(local), "has_srflx", hasSrflx(local), "summary", candidateSummary(local),
+				"elapsed_ms", time.Since(start).Milliseconds())
+		} else {
+			m.log.Warn("srflx wait returned no candidates; keeping host candidates",
+				"session_id", e.id, "role", e.role,
+				"elapsed_ms", time.Since(start).Milliseconds())
+		}
 	}
 	return local
 }
@@ -540,29 +637,41 @@ func addrList(addrs []netip.AddrPort) string {
 }
 
 func (m *Manager) probe(ctx context.Context, e *entry, candidates []signal.Candidate) ([]netip.AddrPort, error) {
+	start := time.Now()
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	m.log.Info("peer candidates", "session_id", e.id, "role", e.role,
-		"count", len(candidates), "summary", candidateSummary(candidates))
+		"count", len(candidates), "summary", candidateSummary(candidates),
+		"timeout_ms", probeTimeout.Milliseconds())
+	m.log.Info("probe starting", "session_id", e.id, "role", e.role,
+		"started_at", start.Format(time.RFC3339Nano))
 	endpoints, err := m.sockets.Probe(pctx, e.number, candidates, e.updates)
+	duration := time.Since(start)
 	if err == nil {
 		m.log.Info("udp probes received", "session_id", e.id, "role", e.role,
-			"candidates", len(endpoints), "endpoints", addrList(endpoints))
+			"candidates", len(endpoints), "endpoints", addrList(endpoints),
+			"duration_ms", duration.Milliseconds())
 	} else {
-		m.log.Info("udp probes failed", "session_id", e.id, "role", e.role, "error", err)
+		m.log.Info("udp probes failed", "session_id", e.id, "role", e.role, "error", err,
+			"duration_ms", duration.Milliseconds(), "candidates", len(candidates))
 	}
 	return endpoints, err
 }
 
 func (m *Manager) offer(e *entry) {
+	start := time.Now()
+	m.log.Info("offer flow started", "session_id", e.id, "role", e.role, "peer", e.peer,
+		"relay_enabled", e.relayEnabled, "relay_url", e.relayURL, "stun_servers", len(e.stun))
 	local := m.gatherImmediateAndTrickle(e)
 	m.log.Info("local candidates", "session_id", e.id, "role", e.role,
-		"count", len(local), "summary", candidateSummary(local))
+		"count", len(local), "summary", candidateSummary(local),
+		"gather_ms", time.Since(start).Milliseconds())
 	if len(local) == 0 {
 		m.finish(e, fault(CandidatesEmpty, punch.ErrEmpty))
 		return
 	}
 	noPasswordRequired := false
+	sendStart := time.Now()
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
 		Kind:             "offer",
 		SessionID:        e.id,
@@ -574,21 +683,35 @@ func (m *Manager) offer(e *entry) {
 		FromPlatform:     e.fromPlatform,
 		FromPublicIP:     pickPublicIP(local),
 	}); err != nil {
+		m.log.Warn("offer send failed", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(sendStart).Milliseconds(), "error", err)
 		m.finish(e, fault(signal.ErrorCode(err), err))
 		return
 	}
+	m.log.Info("offer sent", "session_id", e.id, "role", e.role, "peer", e.peer,
+		"candidates", len(local), "public_ip", pickPublicIP(local),
+		"elapsed_ms", time.Since(sendStart).Milliseconds())
 	timer := time.NewTimer(approvalTimeout + gatherTimeout + 5*time.Second)
 	defer timer.Stop()
 	var reply signal.Payload
+	waitStart := time.Now()
 	select {
 	case <-e.ctx.Done():
+		m.log.Debug("offer flow canceled while waiting for answer", "session_id", e.id,
+			"elapsed_ms", time.Since(waitStart).Milliseconds())
 		return
 	case <-timer.C:
+		m.log.Warn("answer wait timed out", "session_id", e.id,
+			"elapsed_ms", time.Since(waitStart).Milliseconds())
 		m.finish(e, fault("SIGNAL_REJECTED", errors.New("signaling answer timed out")))
 		return
 	case reply = <-e.answers:
+		m.log.Info("answer waited", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(waitStart).Milliseconds(),
+			"candidates", len(reply.Candidates), "summary", candidateSummary(reply.Candidates))
 	}
 	if !device.ValidFingerprint(reply.CertFingerprint) {
+		m.log.Warn("answer fingerprint invalid", "session_id", e.id, "role", e.role)
 		m.finish(e, fault(IdentityMismatch, quicx.ErrPeerIdentity))
 		return
 	}
@@ -600,23 +723,45 @@ func (m *Manager) offer(e *entry) {
 	)
 	endpoints, probeErr := m.probe(e.ctx, e, reply.Candidates)
 	if probeErr == nil {
+		dialStart := time.Now()
 		c, err = m.dial(e, endpoints, reply.CertFingerprint)
+		if err == nil {
+			m.log.Info("direct quic dial succeeded", "session_id", e.id, "role", e.role,
+				"remote", c.RemoteAddr().String(), "endpoints", len(endpoints),
+				"elapsed_ms", time.Since(dialStart).Milliseconds())
+		} else {
+			m.log.Warn("direct quic dial failed", "session_id", e.id, "role", e.role,
+				"endpoints", len(endpoints), "elapsed_ms", time.Since(dialStart).Milliseconds(),
+				"error", err)
+		}
 	} else {
+		m.log.Warn("probe failed; direct dial skipped", "session_id", e.id, "role", e.role,
+			"error", probeErr)
 		err = probeErr
 	}
 
 	// Symmetric NAT / blocked UDP fallback: transparently upgrade to end-to-end encrypted QUIC over Relay.
 	if err != nil && !isIdentityMismatch(err) && e.ctx.Err() == nil && e.relayEnabled {
 		if rd, ok := e.signaler.(RelayDialer); ok {
-			m.log.Info("direct UDP punch/dial failed; falling back to QUIC relay", "session_id", e.id, "error", err)
+			m.log.Info("direct UDP punch/dial failed; falling back to QUIC relay", "session_id", e.id,
+				"relay_url", e.relayURL, "error", err,
+				"total_elapsed_ms", time.Since(start).Milliseconds())
 			if rconn, rclean, rerr := m.dialViaRelay(e, rd, reply.CertFingerprint); rerr == nil {
 				c = rconn
 				relayCleanup = rclean
 				err = nil
 			} else {
-				m.log.Warn("QUIC relay fallback failed", "session_id", e.id, "error", rerr)
+				m.log.Warn("QUIC relay fallback failed", "session_id", e.id, "error", rerr,
+					"total_elapsed_ms", time.Since(start).Milliseconds())
 			}
+		} else {
+			m.log.Warn("relay fallback unavailable", "session_id", e.id,
+				"reason", "signaler does not implement RelayDialer")
 		}
+	} else if err != nil && e.relayEnabled && e.ctx.Err() != nil {
+		m.log.Debug("relay fallback skipped", "session_id", e.id, "reason", "session canceled")
+	} else if err != nil && !e.relayEnabled {
+		m.log.Debug("relay fallback skipped", "session_id", e.id, "reason", "relay disabled")
 	}
 	if err != nil {
 		m.finish(e, networkFault(err))
@@ -633,15 +778,20 @@ func (m *Manager) offer(e *entry) {
 		defer c.CloseWithError(0, "session ended")
 	}
 	if !m.authorizing(e, c.RemoteAddr()) {
+		m.log.Debug("authorization transition rejected", "session_id", e.id,
+			"remote", c.RemoteAddr().String())
 		if relayCleanup != nil {
 			relayCleanup()
 		}
 		return
 	}
+	authStart := time.Now()
 	ctx, cancel := context.WithTimeout(e.ctx, 6*time.Second)
-	link, err := quicx.AuthorizeClient(ctx, c, e.id, e.password, e.viewOnly)
+	link, err := quicx.AuthorizeClient(ctx, c, e.id, e.password, e.viewOnly, m.log)
 	cancel()
 	if err != nil {
+		m.log.Warn("client authorization failed", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(authStart).Milliseconds(), "error", err)
 		if relayCleanup != nil {
 			relayCleanup()
 		}
@@ -651,30 +801,49 @@ func (m *Manager) offer(e *entry) {
 	if relayCleanup != nil {
 		link.SetCleanup(relayCleanup)
 	}
+	m.log.Info("session established", "session_id", e.id, "role", e.role,
+		"transport", e.transport, "remote", c.RemoteAddr().String(),
+		"total_elapsed_ms", time.Since(start).Milliseconds())
 	m.connected(e, link)
 }
 
 func (m *Manager) dialViaRelay(e *entry, rd RelayDialer, certPin string) (*quic.Conn, func(), error) {
+	start := time.Now()
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
 		Kind:      "relay",
 		SessionID: e.id,
 	}); err != nil {
+		m.log.Warn("relay request send failed", "session_id", e.id, "error", err,
+			"elapsed_ms", time.Since(start).Milliseconds())
 		return nil, nil, err
 	}
+	m.log.Info("relay request sent to peer", "session_id", e.id, "role", e.role, "peer", e.peer)
 	rctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 	defer cancel()
 	pc, remote, err := rd.DialRelay(rctx, e.relayURL, e.id, "client", e.peer)
 	if err != nil {
+		m.log.Warn("relay websocket dial failed", "session_id", e.id, "relay_url", e.relayURL,
+			"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		return nil, nil, err
 	}
+	m.log.Info("relay websocket connected", "session_id", e.id, "role", e.role,
+		"remote", remote.String(), "local", pc.LocalAddr().String(),
+		"elapsed_ms", time.Since(start).Milliseconds())
+	quicStart := time.Now()
 	conn, cleanup, err := m.transport.DialPacketConn(rctx, pc, remote, e.id, quicx.PeerIdentity{
 		ID:                e.peer,
 		DeviceFingerprint: e.devicePin,
 		CertFingerprint:   certPin,
 	})
 	if err != nil {
+		m.log.Warn("relay QUIC handshake failed", "session_id", e.id,
+			"elapsed_ms", time.Since(quicStart).Milliseconds(), "error", err)
 		return nil, nil, err
 	}
+	m.log.Info("relay QUIC handshake completed", "session_id", e.id,
+		"remote", conn.RemoteAddr().String(),
+		"elapsed_ms", time.Since(quicStart).Milliseconds(),
+		"total_elapsed_ms", time.Since(start).Milliseconds())
 	m.mu.Lock()
 	e.transport = "relay"
 	m.mu.Unlock()
@@ -685,6 +854,7 @@ func (m *Manager) dialViaRelay(e *entry, rd RelayDialer, certPin string) (*quic.
 // so PMTU blackholes on IPv6 never stall connection setup for 2 full seconds.
 func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.Conn, error) {
 	if len(endpoints) == 0 {
+		m.log.Warn("dial skipped", "session_id", e.id, "role", e.role, "reason", "no probe endpoints")
 		return nil, punch.ErrEmpty
 	}
 	var v6, v4 []netip.AddrPort
@@ -695,13 +865,21 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 			v4 = append(v4, a)
 		}
 	}
+	m.log.Info("happy eyeballs dial starting", "session_id", e.id, "role", e.role,
+		"endpoints", len(endpoints), "ipv6", len(v6), "ipv4", len(v4),
+		"v6_list", addrList(v6), "v4_list", addrList(v4), "stagger_ms", 250)
 	peer := quicx.PeerIdentity{ID: e.peer, DeviceFingerprint: e.devicePin, CertFingerprint: pin}
 	ctx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
 	defer cancel()
 
 	// Single family: dial in order.
 	if len(v6) == 0 || len(v4) == 0 {
-		return m.dialSequential(ctx, e.id, endpoints, peer)
+		c, err := m.dialSequential(ctx, e.id, endpoints, peer)
+		if err != nil {
+			m.log.Info("sequential dial finished", "session_id", e.id, "role", e.role,
+				"endpoints", len(endpoints), "error", err)
+		}
+		return c, err
 	}
 
 	type dialRes struct {
@@ -723,6 +901,8 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 			return
 		}
 		v4Started = true
+		m.log.Debug("happy eyeballs starting ipv4 branch", "session_id", e.id, "endpoints", len(v4),
+			"v4_list", addrList(v4))
 		go func() {
 			c, err := m.dialSequential(raceCtx, e.id, v4, peer)
 			resCh <- dialRes{c, err}
@@ -740,10 +920,13 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 			pending--
 			if r.err == nil && r.conn != nil {
 				stopRace()
+				m.log.Info("happy eyeballs winner", "session_id", e.id, "remote", r.conn.RemoteAddr().String())
 				// Drain loser asynchronously if still running so it closes cleanly.
 				if pending > 0 {
 					go func() {
 						if other := <-resCh; other.conn != nil {
+							m.log.Debug("happy eyeballs loser closed", "session_id", e.id,
+								"remote", other.conn.RemoteAddr().String())
 							other.conn.CloseWithError(0, "happy eyeballs lost race")
 						}
 					}()
@@ -752,11 +935,13 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 			}
 			if isIdentityMismatch(r.err) {
 				stopRace()
+				m.log.Warn("happy eyeballs stopped", "session_id", e.id, "reason", "peer identity mismatch")
 				return nil, quicx.ErrPeerIdentity
 			}
 			if firstErr == nil {
 				firstErr = r.err
 			}
+			m.log.Debug("happy eyeballs branch failed", "session_id", e.id, "error", r.err)
 			if !v4Started {
 				stagger.Stop()
 				startV4()
@@ -764,6 +949,8 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 			}
 		case <-ctx.Done():
 			stopRace()
+			m.log.Info("happy eyeballs context done", "session_id", e.id,
+				"first_error", firstErr, "context_error", ctx.Err())
 			if firstErr != nil {
 				return nil, firstErr
 			}
@@ -775,18 +962,28 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 
 func (m *Manager) dialSequential(ctx context.Context, sessionID string, endpoints []netip.AddrPort, peer quicx.PeerIdentity) (*quic.Conn, error) {
 	var last error
-	for _, addr := range endpoints {
+	for i, addr := range endpoints {
+		start := time.Now()
 		attempt, stop := context.WithTimeout(ctx, 2*time.Second)
 		c, err := m.transport.Dial(attempt, addr, sessionID, peer)
 		stop()
 		if err == nil {
+			m.log.Info("sequential dial connected", "session_id", sessionID, "addr", addr.String(),
+				"attempt", i+1, "of", len(endpoints), "elapsed_ms", time.Since(start).Milliseconds())
 			return c, nil
 		}
+		m.log.Debug("sequential dial attempt failed", "session_id", sessionID, "addr", addr.String(),
+			"attempt", i+1, "of", len(endpoints), "elapsed_ms", time.Since(start).Milliseconds(),
+			"error", err)
 		if isIdentityMismatch(err) {
+			m.log.Warn("sequential dial stopped", "session_id", sessionID, "addr", addr.String(),
+				"reason", "peer identity mismatch")
 			return nil, quicx.ErrPeerIdentity
 		}
 		last = err
 		if ctx.Err() != nil {
+			m.log.Debug("sequential dial canceled", "session_id", sessionID, "addr", addr.String(),
+				"error", ctx.Err())
 			break
 		}
 	}
@@ -794,7 +991,15 @@ func (m *Manager) dialSequential(ctx context.Context, sessionID string, endpoint
 }
 
 func (m *Manager) answer(e *entry, allow quicx.Permission) {
+	start := time.Now()
+	m.log.Info("answer flow started", "session_id", e.id, "role", e.role, "peer", e.peer,
+		"allow_view", allow.View, "allow_control", allow.Control,
+		"relay_enabled", e.relayEnabled, "relay_url", e.relayURL,
+		"peer_candidates", len(e.initial), "peer_summary", candidateSummary(e.initial))
 	local := m.gatherImmediateAndTrickle(e)
+	m.log.Info("local candidates", "session_id", e.id, "role", e.role,
+		"count", len(local), "summary", candidateSummary(local),
+		"gather_ms", time.Since(start).Milliseconds())
 	if len(local) == 0 {
 		m.finish(e, fault(CandidatesEmpty, punch.ErrEmpty))
 		return
@@ -802,12 +1007,17 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	peerID := quicx.PeerIdentity{ID: e.peer, DeviceFingerprint: e.devicePin, CertFingerprint: e.certPin}
 	pending, stop := m.transport.Expect(e.id, peerID)
 	defer stop()
+	sendStart := time.Now()
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
 		Kind: "answer", SessionID: e.id, CertFingerprint: device.CertFingerprint(m.id.Public), Candidates: local,
 	}); err != nil {
+		m.log.Warn("answer send failed", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(sendStart).Milliseconds(), "error", err)
 		m.finish(e, fault(signal.ErrorCode(err), err))
 		return
 	}
+	m.log.Info("answer sent", "session_id", e.id, "role", e.role, "peer", e.peer,
+		"candidates", len(local), "elapsed_ms", time.Since(sendStart).Milliseconds())
 
 	// Run UDP probing in parallel with pending.Accept so an already-working direct QUIC
 	// connection from the caller is accepted immediately and never killed by a missed probe.
@@ -824,6 +1034,8 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 
 	h, relayClean, err := m.acceptDirectOrRelay(acceptCtx, e, pending, probeDone, cancelProbe, peerID)
 	if err != nil {
+		m.log.Warn("host accept failed", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 		m.finish(e, networkFault(err))
 		return
 	}
@@ -844,9 +1056,12 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 		return
 	}
 	authCtx, stopAuth := context.WithTimeout(e.ctx, 6*time.Second)
-	link, err := quicx.AuthorizeHost(authCtx, h, allow, m.password)
+	authStart := time.Now()
+	link, err := quicx.AuthorizeHost(authCtx, h, allow, m.password, m.log)
 	stopAuth()
 	if err != nil {
+		m.log.Warn("host authorization failed", "session_id", e.id, "role", e.role,
+			"elapsed_ms", time.Since(authStart).Milliseconds(), "error", err)
 		if relayClean != nil {
 			relayClean()
 		}
@@ -856,6 +1071,9 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	if relayClean != nil {
 		link.SetCleanup(relayClean)
 	}
+	m.log.Info("session established", "session_id", e.id, "role", e.role,
+		"transport", e.transport, "remote", h.RemoteAddr().String(),
+		"total_elapsed_ms", time.Since(start).Milliseconds())
 	m.connected(e, link)
 }
 
@@ -882,20 +1100,36 @@ func (m *Manager) acceptDirectOrRelay(
 	startRelay := func() (quicx.Handshake, func(), error) {
 		cancelProbe()
 		rd, ok := e.signaler.(RelayDialer)
-		if !ok || !e.relayEnabled {
+		if !ok {
+			m.log.Warn("host relay accept unavailable", "session_id", e.id,
+				"reason", "signaler does not implement RelayDialer")
 			return quicx.Handshake{}, nil, punch.ErrTimeout
 		}
-		m.log.Info("host accepting session over QUIC relay", "session_id", e.id)
+		if !e.relayEnabled {
+			m.log.Warn("host relay accept unavailable", "session_id", e.id, "reason", "relay disabled")
+			return quicx.Handshake{}, nil, punch.ErrTimeout
+		}
+		start := time.Now()
+		m.log.Info("host accepting session over QUIC relay", "session_id", e.id,
+			"relay_url", e.relayURL, "peer", e.peer)
 		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 		defer rcancel()
 		pc, _, err := rd.DialRelay(rctx, e.relayURL, e.id, "host", e.peer)
 		if err != nil {
+			m.log.Warn("host relay websocket dial failed", "session_id", e.id,
+				"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 			return quicx.Handshake{}, nil, err
 		}
+		m.log.Info("host relay websocket connected", "session_id", e.id,
+			"local", pc.LocalAddr().String(), "elapsed_ms", time.Since(start).Milliseconds())
 		h, clean, err := m.transport.AcceptPacketConn(rctx, pc, e.id, peerID)
 		if err != nil {
+			m.log.Warn("host relay quic accept failed", "session_id", e.id,
+				"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 			return quicx.Handshake{}, nil, err
 		}
+		m.log.Info("host relay quic accepted", "session_id", e.id,
+			"elapsed_ms", time.Since(start).Milliseconds())
 		cancelDirect()
 		m.mu.Lock()
 		e.transport = "relay"
@@ -910,9 +1144,15 @@ func (m *Manager) acceptDirectOrRelay(
 		case res := <-directCh:
 			cancelProbe()
 			if res.err == nil {
+				m.log.Info("host accepted direct quic handshake", "session_id", e.id,
+					"remote", res.h.RemoteAddr().String())
 				return res.h, nil, nil
 			}
+			m.log.Debug("host direct accept failed", "session_id", e.id, "error", res.err,
+				"probe_failed", probeFailed)
 			if isIdentityMismatch(res.err) {
+				m.log.Warn("host direct accept stopped", "session_id", e.id,
+					"reason", "peer identity mismatch")
 				return quicx.Handshake{}, nil, res.err
 			}
 			if probeFailed && e.relayEnabled {
@@ -921,10 +1161,13 @@ func (m *Manager) acceptDirectOrRelay(
 			return quicx.Handshake{}, nil, res.err
 		case <-e.relayReq:
 			// Caller explicitly requested relay fallback after direct UDP failed.
+			m.log.Info("host received relay request; switching to relay", "session_id", e.id)
 			return startRelay()
 		case err := <-probeDone:
 			probeDone = nil
 			if err != nil {
+				m.log.Warn("host probe failed", "session_id", e.id, "error", err,
+					"relay_enabled", e.relayEnabled)
 				probeFailed = true
 				probeErr = err
 				// Wait briefly for either a direct QUIC handshake (asymmetric probe)
@@ -935,20 +1178,29 @@ func (m *Manager) acceptDirectOrRelay(
 					select {
 					case res := <-directCh:
 						waitTimer.Stop()
+						m.log.Info("host asymmetric direct accept finished", "session_id", e.id,
+							"error", res.err)
 						return res.h, nil, res.err
 					case <-waitTimer.C:
+						m.log.Warn("host asymmetric direct accept timed out", "session_id", e.id,
+							"wait_ms", 1500)
 						cancelDirect()
 						return quicx.Handshake{}, nil, probeErr
 					case <-ctx.Done():
 						waitTimer.Stop()
+						m.log.Debug("host accept canceled during asymmetric wait", "session_id", e.id)
 						cancelDirect()
 						return quicx.Handshake{}, nil, probeErr
 					}
 				}
+			} else {
+				m.log.Info("host probe completed", "session_id", e.id)
 			}
 		case <-ctx.Done():
 			cancelDirect()
 			cancelProbe()
+			m.log.Info("host accept deadline", "session_id", e.id, "probe_error", probeErr,
+				"context_error", ctx.Err())
 			if probeErr != nil {
 				return quicx.Handshake{}, nil, probeErr
 			}
@@ -961,7 +1213,12 @@ func (m *Manager) authorizing(e *entry, addr net.Addr) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e.addr = addr.String()
-	return m.move(e, Authorizing, nil)
+	ok := m.move(e, Authorizing, nil, "peer handshake complete; authorizing")
+	if !ok {
+		m.log.Warn("authorizing transition rejected", "session_id", e.id, "role", e.role,
+			"state", e.state, "addr", e.addr)
+	}
+	return ok
 }
 
 func pickPublicIP(candidates []signal.Candidate) string {
