@@ -35,12 +35,14 @@ type daemon struct {
 	p2pPort       int
 
 	// mu guards the current settings, signaling client, peer pins and pairing state.
-	mu             sync.Mutex
-	cfg            config.Settings
-	client         *signal.Client
-	pins           map[string]map[string]string // signaling origin -> device ID -> raw public key fingerprint
-	pairingCode    string
-	pairingExpires int64
+	mu              sync.Mutex
+	cfg             config.Settings
+	client          *signal.Client
+	pins            map[string]map[string]string // signaling origin -> device ID -> raw public key fingerprint
+	pairingCode     string
+	pairingExpires  int64
+	customPairing   signal.Pairing
+	pairingRevision uint64
 }
 
 func newDaemon(ctx context.Context, dir, name string, cfg config.Settings, id *device.Identity, log *slog.Logger, enabled bool) (*daemon, error) {

@@ -486,10 +486,6 @@ Start a remote session now?</translation>
             <translation>Quit NyaDesk</translation>
         </message>
         <message>
-            <source>NyaDesk 已最小化到系统托盘，仍可接收远程协助</source>
-            <translation>NyaDesk is in the system tray and can still receive assistance requests.</translation>
-        </message>
-        <message>
             <source>无法连接本地 nyadesk-net 守护进程。</source>
             <translation>Cannot connect to the local nyadesk-net service.</translation>
         </message>
@@ -564,10 +560,6 @@ Start a remote session now?</translation>
         <message>
             <source>正在查找设备…</source>
             <translation>Looking up device…</translation>
-        </message>
-        <message>
-            <source>正在查找设备 %1 …</source>
-            <translation>Looking up device %1…</translation>
         </message>
         <message>
             <source>已取消连接：%1</source>
@@ -742,10 +734,6 @@ Start a remote session now?</translation>
             <translation>Both code types</translation>
         </message>
         <message>
-            <source>6位自定义码</source>
-            <translation>6-digit custom code</translation>
-        </message>
-        <message>
             <source>立即刷新</source>
             <translation>Refresh now</translation>
         </message>
@@ -814,8 +802,12 @@ Start a remote session now?</translation>
             <translation>A code will be generated when signaling connects.</translation>
         </message>
         <message>
-            <source>请先填写 6 位自定义验证码</source>
-            <translation>Enter a six-digit custom code first.</translation>
+            <source>请在「设置 → 安全」中设置自定义验证码</source>
+            <translation>Set a custom code in Settings → Security</translation>
+        </message>
+        <message>
+            <source>等待信令服务器登记验证码</source>
+            <translation>Waiting for the signaling server to register the code</translation>
         </message>
         <message>
             <source>自定义验证码长期有效</source>
@@ -1150,24 +1142,24 @@ Start a remote session now?</translation>
             <translation>Not set</translation>
         </message>
         <message>
-            <source>已设置（6 位数字）</source>
-            <translation>Set (6 digits)</translation>
+            <source>已设置</source>
+            <translation>Set</translation>
         </message>
         <message>
             <source>修改自定义验证码</source>
             <translation>Change custom verification code</translation>
         </message>
         <message>
-            <source>请输入 6 位数字自定义验证码（留空则清除）</source>
-            <translation>Enter a six-digit custom code. Leave blank to clear it.</translation>
+            <source>请输入 6 位英文字母或数字（区分大小写，留空则清除）</source>
+            <translation>Enter 6 letters or digits (case-sensitive; leave blank to clear).</translation>
         </message>
         <message>
-            <source>6 位数字验证码</source>
-            <translation>6-digit verification code</translation>
+            <source>6 位英文字母或数字</source>
+            <translation>6 letters or digits</translation>
         </message>
         <message>
-            <source>自定义验证码需为 6 位数字</source>
-            <translation>The custom code must have six digits.</translation>
+            <source>自定义验证码必须为 6 位英文字母或数字</source>
+            <translation>Use exactly 6 letters or digits for the custom code.</translation>
         </message>
         <message>
             <source>设置安全密码</source>

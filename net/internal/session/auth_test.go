@@ -161,19 +161,20 @@ func TestSignalValidPairingCodeAutoAccepts(t *testing.T) {
 		Kind:            "offer",
 		SessionID:       "1001",
 		CertFingerprint: device.CertFingerprint(callerID.Public),
-		PairingCode:     "654321",
+		PairingCode:     "aBc123",
 		FromName:        "Alice-PC",
 		FromPlatform:    "Windows",
 		FromPublicIP:    "198.51.100.8",
 	}, "", nil, Policy{
-		AutoAccept:        true,
-		AllowControl:      true,
-		FPS:               60,
-		BitrateKbps:       8000,
-		Resolution:        "1080p",
-		Codec:             "h264",
-		ActivePairingCode: "654321",
-		UIOnline:          true,
+		AutoAccept:              true,
+		AllowControl:            true,
+		FPS:                     60,
+		BitrateKbps:             8000,
+		Resolution:              "1080p",
+		Codec:                   "h264",
+		ActivePairingCode:       "654321",
+		ActiveCustomPairingCode: "aBc123",
+		UIOnline:                true,
 	})
 
 	if got := sig.list(); len(got) != 0 {
@@ -215,15 +216,16 @@ func TestSignalWrongPairingCodeRejectedImmediately(t *testing.T) {
 		Kind:            "offer",
 		SessionID:       "1002",
 		CertFingerprint: device.CertFingerprint(callerID.Public),
-		PairingCode:     "000000",
+		PairingCode:     "abc123",
 		FromName:        "Mallory",
 		FromPlatform:    "Linux",
 		FromPublicIP:    "203.0.113.99",
 	}, "", nil, Policy{
-		AutoAccept:        true,
-		AllowControl:      true,
-		ActivePairingCode: "123456",
-		UIOnline:          true,
+		AutoAccept:              true,
+		AllowControl:            true,
+		ActivePairingCode:       "123456",
+		ActiveCustomPairingCode: "aBc123",
+		UIOnline:                true,
 	})
 
 	sent := sig.list()

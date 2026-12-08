@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
-	"regexp"
 	"strings"
 	"time"
 
@@ -93,8 +92,6 @@ func (a *daemon) pairingLoop() {
 		}
 	}()
 
-	var registrationClient *signal.Client
-	customRegistered := ""
 	failures := 0
 	for {
 		forced := false
@@ -109,6 +106,7 @@ func (a *daemon) pairingLoop() {
 		client := a.client
 		curCode := a.pairingCode
 		curExp := a.pairingExpires
+		secondary, revision := a.customPairing, a.pairingRevision
 		cfg := a.cfg
 		a.mu.Unlock()
 		if client == nil || !client.Connected() {
@@ -121,27 +119,37 @@ func (a *daemon) pairingLoop() {
 			resetRenew(60 * time.Second)
 			continue
 		}
-		if !forced && curExp > 0 && time.Until(time.UnixMilli(curExp)) > 45*time.Second {
-			scheduleBeforeExpiry(curExp)
-			continue
-		}
 		refresh, mode, custom := pairingPolicy(cfg)
-		if registrationClient != client {
-			registrationClient, customRegistered = client, ""
-		}
-		// In "both" mode the custom code is published alongside the temporary
-		// one; it only has to be registered once per value.
-		if mode == "both" && custom != "" && customRegistered != custom {
-			regCtx, cancelReg := context.WithTimeout(a.ctx, 8*time.Second)
-			_, regErr := client.CreatePairingOpts(regCtx, signal.PairingRequest{
-				TTLMs: pairingTTL("24h").Milliseconds(), Code: custom,
-			})
-			cancelReg()
-			if regErr != nil {
-				a.log.Warn("custom pairing code registration failed", "error", regErr)
-			} else {
-				customRegistered = custom
+		refreshBy := time.Now().Add(45 * time.Second)
+		var customDeadline int64
+		if mode == "both" {
+			customDeadline = secondary.ExpiresAt
+			if secondary.CodeAt(refreshBy) != custom {
+				regCtx, cancelReg := context.WithTimeout(a.ctx, 8*time.Second)
+				registered, regErr := client.CreatePairingOpts(regCtx, signal.PairingRequest{
+					TTLMs: pairingTTL("24h").Milliseconds(), Code: custom,
+				})
+				cancelReg()
+				if regErr != nil {
+					a.log.Warn("custom pairing code registration failed", "error", regErr)
+					// Retry in a minute using the same 30-second expiry margin.
+					customDeadline = time.Now().Add(90 * time.Second).UnixMilli()
+				} else if !a.storeCustomPairing(client, revision, registered) {
+					continue
+				} else {
+					customDeadline = registered.ExpiresAt
+				}
 			}
+		}
+		schedulePairings := func(primaryDeadline int64) {
+			if customDeadline > 0 && (primaryDeadline == 0 || customDeadline < primaryDeadline) {
+				primaryDeadline = customDeadline
+			}
+			scheduleBeforeExpiry(primaryDeadline)
+		}
+		if !forced && curExp > refreshBy.UnixMilli() {
+			schedulePairings(curExp)
+			continue
 		}
 		ttl := pairingTTL(refresh)
 		req := signal.PairingRequest{TTLMs: ttl.Milliseconds()}
@@ -150,7 +158,7 @@ func (a *daemon) pairingLoop() {
 			req.Code = custom
 		case forced:
 			// Mint a fresh temporary code for the refresh button or session end.
-		case refresh == "after_session" || refresh == "off":
+		case curCode != "" && (refresh == "after_session" || refresh == "off"):
 			// Keep the current code alive; it is only replaced on rotation.
 			req.Code = curCode
 			req.Renew = true
@@ -181,16 +189,13 @@ func (a *daemon) pairingLoop() {
 			continue
 		}
 		failures = 0
-		if a.storePairing(client, res, true) {
-			scheduleBeforeExpiry(res.ExpiresAt)
+		if a.storePairing(client, revision, res, true) {
+			schedulePairings(res.ExpiresAt)
 		}
 	}
 }
 
-var (
-	pairingCode             = regexp.MustCompile(`^[0-9]{6}$`)
-	errPairingServerChanged = errors.New("signaling server changed during pairing")
-)
+var errPairingServerChanged = errors.New("signaling server changed during pairing")
 
 type pairingJoinParams struct {
 	Code string `json:"code"`
@@ -202,7 +207,7 @@ func (a *daemon) rpcCreatePairing(ctx context.Context, _ string, req ipc.Request
 	if !validNoRPCParams(req.Params) {
 		return rpcFailure("NOT_SUPPORTED", "invalid pairing.create parameters")
 	}
-	client, cfg := a.pairingSnapshot()
+	client, cfg, revision := a.pairingSnapshot()
 	if client == nil || !client.Connected() {
 		return rpcFailure("DEVICE_OFFLINE", "signaling is disconnected")
 	}
@@ -215,7 +220,7 @@ func (a *daemon) rpcCreatePairing(ctx context.Context, _ string, req ipc.Request
 	if err != nil {
 		return rpcFailure(signal.ErrorCode(err), err.Error())
 	}
-	if !a.storePairing(client, result, false) {
+	if !a.storePairing(client, revision, result, false) {
 		return rpcFailure("SIGNAL_REJECTED", errPairingServerChanged.Error())
 	}
 	return result, nil
@@ -223,10 +228,10 @@ func (a *daemon) rpcCreatePairing(ctx context.Context, _ string, req ipc.Request
 
 func (a *daemon) rpcJoinPairing(ctx context.Context, _ string, req ipc.Request) (any, *ipc.Fault) {
 	var p pairingJoinParams
-	if !decodeRPCObject(req.Params, &p) || !pairingCode.MatchString(p.Code) {
-		return rpcFailure("PAIR_CODE_INVALID", "expected a six-digit pairing code")
+	if !decodeRPCObject(req.Params, &p) || !config.ValidPairingCode(p.Code) {
+		return rpcFailure("PAIR_CODE_INVALID", "expected six ASCII letters or digits in the pairing code")
 	}
-	client, cfg := a.pairingSnapshot()
+	client, cfg, _ := a.pairingSnapshot()
 	if client == nil || !client.Connected() {
 		return rpcFailure("DEVICE_OFFLINE", "signaling is disconnected")
 	}
@@ -244,23 +249,33 @@ func (a *daemon) rpcJoinPairing(ctx context.Context, _ string, req ipc.Request) 
 	return map[string]string{"device_id": peer.DeviceID, "fingerprint": peer.Fingerprint}, nil
 }
 
-func (a *daemon) pairingSnapshot() (*signal.Client, config.Settings) {
+func (a *daemon) pairingSnapshot() (*signal.Client, config.Settings, uint64) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.client, a.cfg
+	return a.client, a.cfg, a.pairingRevision
 }
 
 // Pairing operations perform network I/O outside the lock. Do not publish
-// a result if its issuing client was replaced while the request was in flight.
-func (a *daemon) storePairing(client *signal.Client, res signal.Pairing, notify bool) bool {
+// a result if its issuing client or applicable settings changed in flight.
+func (a *daemon) storePairing(client *signal.Client, revision uint64, res signal.Pairing, notify bool) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.client != client {
+	if a.client != client || a.pairingRevision != revision {
 		return false
 	}
 	a.pairingCode, a.pairingExpires = res.Code, res.ExpiresAt
 	if notify {
 		a.Event(ipc.UI, "pairing.updated", res)
 	}
+	return true
+}
+
+func (a *daemon) storeCustomPairing(client *signal.Client, revision uint64, res signal.Pairing) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.client != client || a.pairingRevision != revision {
+		return false
+	}
+	a.customPairing = res
 	return true
 }

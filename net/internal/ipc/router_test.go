@@ -148,11 +148,21 @@ func TestIPCCancelPropagatesToActiveCallsAndListeners(t *testing.T) {
 	if s.HasRole(UI) {
 		t.Fatal("closed peer still routable")
 	}
-	dialCtx, stop := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer stop()
-	if conn, err := Dial(dialCtx, profile, false); err == nil {
-		_ = conn.Close()
-		t.Fatal("control listener still accepting after cancellation")
+	for _, media := range []bool{false, true} {
+		deadline := time.Now().Add(time.Second)
+		for {
+			dialCtx, stop := context.WithDeadline(context.Background(), deadline)
+			conn, err := Dial(dialCtx, profile, media)
+			stop()
+			if err != nil {
+				break
+			}
+			_ = conn.Close()
+			if time.Now().After(deadline) {
+				t.Fatalf("listener still accepting after cancellation: media=%t", media)
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 }
 

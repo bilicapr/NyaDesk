@@ -259,15 +259,6 @@ QLineEdit#partnerInput {
     color: #1f2329;
 }
 QLineEdit#partnerInput:focus { border-color: #3370ff; }
-QLineEdit#customCodeInput {
-    background: #ffffff;
-    border: 1px solid #d5d8de;
-    border-radius: 6px;
-    padding: 2px 8px;
-    font-size: 12px;
-    color: #1f2329;
-}
-QLineEdit#customCodeInput:focus { border-color: #3370ff; }
 QPushButton {
     border: none;
     border-radius: 8px;

@@ -3,10 +3,16 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStringList>
 
 namespace DeviceStore {
+bool isDeviceId(const QString &id) {
+    static const QRegularExpression pattern(QStringLiteral("\\A[23456789A-HJ-NP-Za-hj-np-z]{9}\\z"));
+    return pattern.match(id).hasMatch();
+}
+
 QString formatDeviceId(const QString &id) {
     if (id.size() != 9)
         return id;

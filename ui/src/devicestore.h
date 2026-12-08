@@ -10,6 +10,7 @@ struct FavoriteDevice {
     QString code;
 };
 
+bool isDeviceId(const QString &id);
 QString formatDeviceId(const QString &id);
 QList<FavoriteDevice> loadFavorites();
 void saveFavorites(const QList<FavoriteDevice> &items);

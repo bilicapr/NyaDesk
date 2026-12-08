@@ -17,6 +17,12 @@ import (
 const DefaultServer = "http://127.0.0.1:8787"
 
 var profilePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var pairingCodePattern = regexp.MustCompile(`^[A-Za-z0-9]{6}$`)
+
+// ValidPairingCode accepts temporary numeric codes and case-sensitive custom codes.
+func ValidPairingCode(code string) bool {
+	return pairingCodePattern.MatchString(code)
+}
 
 // Profiles are lowercase on all platforms because Windows pipe names are case insensitive.
 func ValidProfile(profile string) bool {
@@ -51,7 +57,7 @@ type Settings struct {
 	// PairingMode picks which codes verify this device: temporary (default),
 	// custom or both.
 	PairingMode string `json:"pairing_mode"`
-	// PairingCustomCode is the six-digit code used by custom and both modes.
+	// PairingCustomCode is the case-sensitive, six-character code used by custom and both modes.
 	PairingCustomCode string `json:"pairing_custom_code"`
 	// EnableRelay allows falling back to end-to-end encrypted QUIC over WebSocket relay
 	// when direct UDP hole punching fails (e.g. symmetric NAT). Nil defaults to true.
@@ -167,8 +173,8 @@ func (s Settings) Validate() error {
 	default:
 		return errors.New("pairing_mode must be temporary, custom or both")
 	}
-	if s.PairingCustomCode != "" && (len(s.PairingCustomCode) != 6 || strings.Trim(s.PairingCustomCode, "0123456789") != "") {
-		return errors.New("pairing_custom_code must be six digits")
+	if s.PairingCustomCode != "" && !ValidPairingCode(s.PairingCustomCode) {
+		return errors.New("pairing_custom_code must contain six ASCII letters or digits")
 	}
 	for _, addr := range s.STUN {
 		host, port, err := net.SplitHostPort(addr)

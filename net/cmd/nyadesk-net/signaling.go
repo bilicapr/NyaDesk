@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
@@ -74,7 +75,9 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 	}
 	knownPin := a.pins[server][msg.From]
 	cfg := a.cfg
-	pairCode := a.pairingCode
+	now := time.Now()
+	primary := signal.Pairing{Code: a.pairingCode, ExpiresAt: a.pairingExpires}
+	custom := a.customPairing
 	a.mu.Unlock()
 	switch msg.Type {
 	case "signal":
@@ -86,16 +89,17 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 				}
 				sm.Signal(client, msg.From, *msg.Payload, knownPin, cfg.STUN,
 					session.Policy{
-						AutoAccept:        cfg.AutoAccept,
-						AllowControl:      cfg.AllowControl,
-						FPS:               cfg.FPS,
-						BitrateKbps:       cfg.BitrateKbps,
-						Resolution:        cfg.Resolution,
-						Codec:             cfg.Codec,
-						ActivePairingCode: pairCode,
-						UIOnline:          uiOnline,
-						RelayEnabled:      cfg.RelayEnabled(),
-						RelayURL:          cfg.EffectiveRelayURL(),
+						AutoAccept:              cfg.AutoAccept,
+						AllowControl:            cfg.AllowControl,
+						FPS:                     cfg.FPS,
+						BitrateKbps:             cfg.BitrateKbps,
+						Resolution:              cfg.Resolution,
+						Codec:                   cfg.Codec,
+						ActivePairingCode:       primary.CodeAt(now),
+						ActiveCustomPairingCode: custom.CodeAt(now),
+						UIOnline:                uiOnline,
+						RelayEnabled:            cfg.RelayEnabled(),
+						RelayURL:                cfg.EffectiveRelayURL(),
 					})
 			}
 		}

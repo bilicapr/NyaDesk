@@ -256,12 +256,11 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
             s_lastSeen = text;
             QString targetCode;
             static const QRegularExpression codeRe(
-                QStringLiteral(R"((?:配对码|验证码)[：:]\s*(\d{3}\s?\d{3}))"));
+                QStringLiteral(R"((?:配对码|验证码)[：:][ \t]*([A-Za-z0-9]{3})[ \t]*([A-Za-z0-9]{3})[ \t]*\r?$)"),
+                QRegularExpression::MultilineOption);
             const QRegularExpressionMatch codeMatch = codeRe.match(text);
-            if (codeMatch.hasMatch()) {
-                targetCode = codeMatch.captured(1);
-                targetCode.remove(QLatin1Char(' '));
-            }
+            if (codeMatch.hasMatch())
+                targetCode = codeMatch.captured(1) + codeMatch.captured(2);
             m_assist->fillPeerInput(targetId);
             if (FramelessDialog::confirm(
                     this, QT_TRANSLATE_NOOP("NyaDesk", "识别到远程协助邀请"),
@@ -347,13 +346,6 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     if (!m_quitting && minimizeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
         hide();
-        if (!m_trayNotified) {
-            m_trayNotified = true;
-            m_tray->showMessage(
-                QStringLiteral("NyaDesk"),
-                I18n::tr("NyaDesk 已最小化到系统托盘，仍可接收远程协助"),
-                QSystemTrayIcon::Information, 3000);
-        }
         return;
     }
     event->ignore();

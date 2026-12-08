@@ -198,7 +198,7 @@ void SettingsPage::setPairingPolicy(const QString &refresh, const QString &mode,
     if (m_customCodeState) {
         m_customCodeState->setText(m_customCodeValue.isEmpty()
                                        ? I18n::tr("未设置")
-                                       : I18n::tr("已设置（6 位数字）"));
+                                       : I18n::tr("已设置"));
     }
 }
 
@@ -211,15 +211,15 @@ void SettingsPage::openCustomCodeDialog() {
     auto *layout = dialog.bodyLayout();
     layout->setContentsMargins(24, 20, 24, 20);
     layout->setSpacing(10);
-    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "请输入 6 位数字自定义验证码（留空则清除）"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "请输入 6 位英文字母或数字（区分大小写，留空则清除）"), &dialog));
 
     auto *edit = new QLineEdit(&dialog);
-    I18n::bind(edit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6 位数字验证码"));
-    edit->setMaxLength(6);
+    I18n::bind(edit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6 位英文字母或数字"));
     edit->setFixedHeight(34);
     edit->setValidator(new QRegularExpressionValidator(
-        QRegularExpression(QStringLiteral("[0-9]{0,6}")), edit));
+        QRegularExpression(QStringLiteral("[A-Za-z0-9]{6}")), edit));
     edit->setText(m_customCodeValue);
+    edit->selectAll();
     layout->addWidget(edit);
 
     auto *errLbl = new QLabel(&dialog);
@@ -242,15 +242,15 @@ void SettingsPage::openCustomCodeDialog() {
     okBtn->setDefault(true);
     connect(okBtn, &QPushButton::clicked, &dialog, [&] {
         const QString v = edit->text().trimmed();
-        if (!v.isEmpty() && v.size() != 6) {
-            errLbl->setText(I18n::tr("自定义验证码需为 6 位数字"));
+        if (!v.isEmpty() && !edit->hasAcceptableInput()) {
+            errLbl->setText(I18n::tr("自定义验证码必须为 6 位英文字母或数字"));
             errLbl->show();
             return;
         }
         m_customCodeValue = v;
         if (m_customCodeState) {
             m_customCodeState->setText(v.isEmpty() ? I18n::tr("未设置")
-                                                   : I18n::tr("已设置（6 位数字）"));
+                                                   : I18n::tr("已设置"));
         }
         dialog.accept();
     });

@@ -225,10 +225,8 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         m_settings->setPolicy(autoAccept);
         m_settings->setPairingPolicy(pairRefresh, pairMode, pairCustom);
         const QString pairCode = result.value(QStringLiteral("pairing_code")).toString();
-        if (!pairCode.isEmpty()) {
-            m_pairCode = pairCode;
-            m_assist->setPairingCode(pairCode);
-        }
+        m_pairCode = pairCode;
+        m_assist->setPairingCode(pairCode);
         setSignalingBadge(online, !online);
         QStringList stun;
         for (const auto &value : result.value(QStringLiteral("stun")).toArray())
@@ -266,7 +264,8 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
         const QString code = data.value(QStringLiteral("code")).toString();
         m_pairCode = code;
         m_assist->setPairingCode(code);
-        appendLog(I18n::tr("配对码已自动更新。"));
+        if (!code.isEmpty())
+            appendLog(I18n::tr("配对码已自动更新。"));
         return;
     }
 

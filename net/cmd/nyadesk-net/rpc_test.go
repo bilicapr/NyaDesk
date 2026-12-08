@@ -172,9 +172,10 @@ func TestRPCMalformedParameters(t *testing.T) {
 		{"pairing.create", "NOT_SUPPORTED", "invalid pairing.create parameters", []invalidParams{
 			{"array", `[]`}, {"scalar", `true`},
 		}},
-		{"pairing.join", "PAIR_CODE_INVALID", "expected a six-digit pairing code", []invalidParams{
+		{"pairing.join", "PAIR_CODE_INVALID", "expected six ASCII letters or digits in the pairing code", []invalidParams{
 			{"missing-code", `{}`}, {"numeric-code", `{"code":123456}`},
 			{"short-code", `{"code":"12345"}`}, {"non-ascii-code", `{"code":"１２３４５６"}`},
+			{"punctuation", `{"code":"aB-123"}`}, {"trailing-newline", `{"code":"aBc123\n"}`},
 			{"bad-legacy-password-type", `{"code":"123456","password":[]}`},
 		}},
 		{"session.connect", "SIGNAL_REJECTED", "invalid peer, password length or mode", []invalidParams{
@@ -215,6 +216,8 @@ func TestRPCMalformedParameters(t *testing.T) {
 	}
 	result, fault := callTestRPC(t, a, ipc.UI, "hello", `{"role":"ui","profile":"default","proto":2}`)
 	assertRPCFault(t, result, fault, "PROTO_UNSUPPORTED", "expected protocol 1")
+	result, fault = callTestRPC(t, a, ipc.UI, "pairing.join", `{"code":"aBc123"}`)
+	assertRPCFault(t, result, fault, "DEVICE_OFFLINE", "signaling is disconnected")
 
 	// Boundary values remain valid. These fail for lack of a backend rather
 	// than being mistaken for malformed parameters.
@@ -248,7 +251,7 @@ func TestSettingsRPCRejectsPartialAndUnauthorizedWrites(t *testing.T) {
 		t.Fatal("rejected or empty patch changed daemon state")
 	}
 
-	result, fault = callTestRPC(t, a, ipc.UI, "settings.update", `{"allow_control":false,"stun":[],"enable_relay":false,"relay_url":"https://relay.example/","pairing_custom_code":" 010203 "}`)
+	result, fault = callTestRPC(t, a, ipc.UI, "settings.update", `{"allow_control":false,"stun":[],"enable_relay":false,"relay_url":"https://relay.example/","pairing_custom_code":" aBc123 "}`)
 	if result != (struct{}{}) || fault != nil {
 		t.Fatalf("valid patch = %#v, %v; want success", result, fault)
 	}
@@ -257,7 +260,7 @@ func TestSettingsRPCRejectsPartialAndUnauthorizedWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if saved.AllowControl || saved.RelayEnabled() || saved.STUN == nil || len(saved.STUN) != 0 ||
-		saved.RelayURL != "https://relay.example" || saved.PairingCustomCode != "010203" || saved.FPS != before.FPS {
+		saved.RelayURL != "https://relay.example" || saved.PairingCustomCode != "aBc123" || saved.FPS != before.FPS {
 		t.Fatalf("settings patch did not preserve explicit false/empty values or omitted defaults: %+v", saved)
 	}
 }

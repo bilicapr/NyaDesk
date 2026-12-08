@@ -486,10 +486,6 @@
             <translation>退出 NyaDesk</translation>
         </message>
         <message>
-            <source>NyaDesk 已最小化到系统托盘，仍可接收远程协助</source>
-            <translation>NyaDesk 已最小化到系統托盤，仍可接收遠端協助</translation>
-        </message>
-        <message>
             <source>无法连接本地 nyadesk-net 守护进程。</source>
             <translation>無法連線本地 nyadesk-net 守護程序。</translation>
         </message>
@@ -564,10 +560,6 @@
         <message>
             <source>正在查找设备…</source>
             <translation>正在查詢裝置…</translation>
-        </message>
-        <message>
-            <source>正在查找设备 %1 …</source>
-            <translation>正在查詢裝置 %1 …</translation>
         </message>
         <message>
             <source>已取消连接：%1</source>
@@ -742,10 +734,6 @@
             <translation>同時使用兩種驗證碼</translation>
         </message>
         <message>
-            <source>6位自定义码</source>
-            <translation>6位自定義碼</translation>
-        </message>
-        <message>
             <source>立即刷新</source>
             <translation>立即重新整理</translation>
         </message>
@@ -814,8 +802,12 @@
             <translation>連線信令伺服器後自動生成驗證碼</translation>
         </message>
         <message>
-            <source>请先填写 6 位自定义验证码</source>
-            <translation>請先填寫 6 位自定義驗證碼</translation>
+            <source>请在「设置 → 安全」中设置自定义验证码</source>
+            <translation>請在「設定 → 安全性」中設定自訂驗證碼</translation>
+        </message>
+        <message>
+            <source>等待信令服务器登记验证码</source>
+            <translation>正在等待訊號伺服器登記驗證碼</translation>
         </message>
         <message>
             <source>自定义验证码长期有效</source>
@@ -1150,24 +1142,24 @@
             <translation>未設定</translation>
         </message>
         <message>
-            <source>已设置（6 位数字）</source>
-            <translation>已設定（6 位數字）</translation>
+            <source>已设置</source>
+            <translation>已設定</translation>
         </message>
         <message>
             <source>修改自定义验证码</source>
             <translation>修改自定義驗證碼</translation>
         </message>
         <message>
-            <source>请输入 6 位数字自定义验证码（留空则清除）</source>
-            <translation>請輸入 6 位數字自定義驗證碼（留空則清除）</translation>
+            <source>请输入 6 位英文字母或数字（区分大小写，留空则清除）</source>
+            <translation>請輸入 6 位英文字母或數字（區分大小寫，留空則清除）</translation>
         </message>
         <message>
-            <source>6 位数字验证码</source>
-            <translation>6 位數字驗證碼</translation>
+            <source>6 位英文字母或数字</source>
+            <translation>6 位英文字母或數字</translation>
         </message>
         <message>
-            <source>自定义验证码需为 6 位数字</source>
-            <translation>自定義驗證碼需為 6 位數字</translation>
+            <source>自定义验证码必须为 6 位英文字母或数字</source>
+            <translation>自訂驗證碼必須為 6 位英文字母或數字</translation>
         </message>
         <message>
             <source>设置安全密码</source>

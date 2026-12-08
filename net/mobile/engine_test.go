@@ -371,17 +371,24 @@ func TestEngineEndToEndQUICSession(t *testing.T) {
 		return e.event == "device.status" && e.data["online"] == true
 	})
 
-	// Host creates a pairing code; Controller joins with it.
-	pairRes, fault := hostEng.Call(context.Background(), RoleUI, "pairing.create", json.RawMessage(`{}`))
-	if fault != nil {
-		t.Fatalf("pairing.create failed: %+v", fault)
+	// In both mode, a published mixed-case custom code authorizes a session
+	// while the generated temporary code is still the one shown to users.
+	const customCode = "aBc123"
+	if _, fault := hostEng.Call(context.Background(), RoleUI, "settings.update", json.RawMessage(
+		`{"pairing_mode":"both","pairing_custom_code":"aBc123"}`)); fault != nil {
+		t.Fatalf("save custom code: %+v", fault)
 	}
-	pairing := pairRes.(signal.Pairing)
-	if len(pairing.Code) != 6 {
-		t.Fatalf("unexpected pairing code: %q", pairing.Code)
+	hostRec.waitEvent(t, 5*time.Second, func(ev testEvent) bool {
+		hostEng.mu.Lock()
+		registered := hostEng.customPairing.CodeAt(time.Now()) == customCode
+		hostEng.mu.Unlock()
+		code, _ := ev.data["code"].(string)
+		return registered && ev.event == "pairing.updated" && len(code) == 6 && code != customCode
+	})
+	if _, fault := ctrlEng.Call(context.Background(), RoleUI, "pairing.join", json.RawMessage(`{"code":"abc123"}`)); fault == nil || fault.Code != "PAIR_CODE_INVALID" {
+		t.Fatalf("lookup with changed case should fail: %+v", fault)
 	}
-
-	joinRes, fault := ctrlEng.Call(context.Background(), RoleUI, "pairing.join", json.RawMessage(fmt.Sprintf(`{"code":%q}`, pairing.Code)))
+	joinRes, fault := ctrlEng.Call(context.Background(), RoleUI, "pairing.join", json.RawMessage(fmt.Sprintf(`{"code":%q}`, customCode)))
 	if fault != nil {
 		t.Fatalf("pairing.join failed: %+v", fault)
 	}
@@ -391,7 +398,7 @@ func TestEngineEndToEndQUICSession(t *testing.T) {
 	}
 
 	// Controller connects to Host with the pairing code (manual approval since auto_accept=false).
-	connParams := fmt.Sprintf(`{"device_id":%q,"mode":"control","pairing_code":%q}`, hostEng.DeviceID(), pairing.Code)
+	connParams := fmt.Sprintf(`{"device_id":%q,"mode":"control","pairing_code":%q}`, hostEng.DeviceID(), customCode)
 	connRes, fault := ctrlEng.Call(context.Background(), RoleUI, "session.connect", json.RawMessage(connParams))
 	if fault != nil {
 		t.Fatalf("session.connect failed: %+v", fault)

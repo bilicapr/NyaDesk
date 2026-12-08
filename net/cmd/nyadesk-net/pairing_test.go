@@ -17,7 +17,7 @@ func TestPairingResultsBoundToCurrentSignalingClient(t *testing.T) {
 	a.client = oldClient
 	oldPairing := signal.Pairing{Code: "123456", ExpiresAt: 12345}
 	peer := signal.Peer{DeviceID: otherDeviceID(a.id.ID), Fingerprint: strings.Repeat("a", 64)}
-	if !a.storePairing(oldClient, oldPairing, false) {
+	if !a.storePairing(oldClient, 0, oldPairing, false) {
 		t.Fatal("current client's pairing code was not stored")
 	}
 	if err := a.savePeer(oldClient, oldServer, peer); err != nil {
@@ -37,7 +37,7 @@ func TestPairingResultsBoundToCurrentSignalingClient(t *testing.T) {
 	if fault != nil || !ok || info["pairing_code"] != "" || info["pairing_expires_at"] != int64(0) {
 		t.Fatalf("device.info retained pairing info from the old server: %#v, %v", info, fault)
 	}
-	if a.storePairing(oldClient, oldPairing, true) {
+	if a.storePairing(oldClient, 0, oldPairing, true) {
 		t.Fatal("rotation published a stale code after the server changed")
 	}
 
@@ -45,7 +45,7 @@ func TestPairingResultsBoundToCurrentSignalingClient(t *testing.T) {
 	// client, but any valid pin already persisted for the origin is retained.
 	setServer(oldServer)
 	a.client = signal.New(oldServer, a.id, a.log)
-	if a.storePairing(oldClient, oldPairing, false) {
+	if a.storePairing(oldClient, 0, oldPairing, false) {
 		t.Fatal("a replaced client republished its code on the same server URL")
 	}
 	stalePeer := signal.Peer{DeviceID: peer.DeviceID, Fingerprint: strings.Repeat("b", 64)}

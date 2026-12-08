@@ -36,6 +36,7 @@ public:
     void setBusy(bool busy, const QString &status = {});
     void setConnectingStatus(const QString &status, bool isError = false);
     void refreshRecents();
+    void rememberDevice(const QString &id);
     void fillPeerInput(const QString &deviceId);
 
 signals:
@@ -49,7 +50,6 @@ signals:
 
 private:
     void submit();
-    void addRecent(const QString &id);
     void rebuildRecents();
     void flashCopied(QPushButton *button, QTimer *timer, const QString &originalText);
     void updatePairDisplay();
@@ -69,7 +69,6 @@ private:
     QPushButton *m_pairModeButton = nullptr;
     QMenu *m_pairModeMenu = nullptr;
     QActionGroup *m_pairModeGroup = nullptr;
-    QLineEdit *m_customCode = nullptr;
     QMenu *m_refreshMenu = nullptr;
     QActionGroup *m_refreshGroup = nullptr;
     QTimer *m_copyIdTimer = nullptr;

@@ -486,10 +486,6 @@
             <translation>NyaDesk を終了</translation>
         </message>
         <message>
-            <source>NyaDesk 已最小化到系统托盘，仍可接收远程协助</source>
-            <translation>NyaDesk はシステムトレイに格納されました。引き続き接続要求を受信できます。</translation>
-        </message>
-        <message>
             <source>无法连接本地 nyadesk-net 守护进程。</source>
             <translation>ローカルの nyadesk-net サービスに接続できません。</translation>
         </message>
@@ -564,10 +560,6 @@
         <message>
             <source>正在查找设备…</source>
             <translation>デバイスを検索中…</translation>
-        </message>
-        <message>
-            <source>正在查找设备 %1 …</source>
-            <translation>デバイス %1 を検索中…</translation>
         </message>
         <message>
             <source>已取消连接：%1</source>
@@ -742,10 +734,6 @@
             <translation>両方のコードを使用</translation>
         </message>
         <message>
-            <source>6位自定义码</source>
-            <translation>6 桁のカスタムコード</translation>
-        </message>
-        <message>
             <source>立即刷新</source>
             <translation>今すぐ更新</translation>
         </message>
@@ -814,8 +802,12 @@
             <translation>シグナリングに接続すると認証コードが発行されます。</translation>
         </message>
         <message>
-            <source>请先填写 6 位自定义验证码</source>
-            <translation>先に 6 桁のカスタムコードを入力してください。</translation>
+            <source>请在「设置 → 安全」中设置自定义验证码</source>
+            <translation>「設定 → セキュリティ」でカスタムコードを設定してください</translation>
+        </message>
+        <message>
+            <source>等待信令服务器登记验证码</source>
+            <translation>シグナリングサーバーへのコード登録を待っています</translation>
         </message>
         <message>
             <source>自定义验证码长期有效</source>
@@ -1150,24 +1142,24 @@
             <translation>未設定</translation>
         </message>
         <message>
-            <source>已设置（6 位数字）</source>
-            <translation>設定済み（6 桁）</translation>
+            <source>已设置</source>
+            <translation>設定済み</translation>
         </message>
         <message>
             <source>修改自定义验证码</source>
             <translation>カスタム認証コードを変更</translation>
         </message>
         <message>
-            <source>请输入 6 位数字自定义验证码（留空则清除）</source>
-            <translation>6 桁のカスタムコードを入力してください。空欄で削除できます。</translation>
+            <source>请输入 6 位英文字母或数字（区分大小写，留空则清除）</source>
+            <translation>半角英数字 6 文字を入力してください（大文字と小文字を区別。空欄で削除）。</translation>
         </message>
         <message>
-            <source>6 位数字验证码</source>
-            <translation>6 桁の認証コード</translation>
+            <source>6 位英文字母或数字</source>
+            <translation>半角英数字 6 文字</translation>
         </message>
         <message>
-            <source>自定义验证码需为 6 位数字</source>
-            <translation>カスタムコードには 6 桁の数字を指定してください。</translation>
+            <source>自定义验证码必须为 6 位英文字母或数字</source>
+            <translation>カスタムコードは半角英数字 6 文字で指定してください。</translation>
         </message>
         <message>
             <source>设置安全密码</source>

@@ -57,16 +57,26 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, from
 
 // Policy is the local acceptance policy forwarded to the host with each offer.
 type Policy struct {
-	AutoAccept        bool
-	AllowControl      bool
-	FPS               int
-	BitrateKbps       int
-	Resolution        string
-	Codec             string
-	ActivePairingCode string
-	UIOnline          bool
-	RelayEnabled      bool
-	RelayURL          string
+	AutoAccept              bool
+	AllowControl            bool
+	FPS                     int
+	BitrateKbps             int
+	Resolution              string
+	Codec                   string
+	ActivePairingCode       string
+	ActiveCustomPairingCode string
+	UIOnline                bool
+	RelayEnabled            bool
+	RelayURL                string
+}
+
+func (p Policy) matchesPairingCode(code string) bool {
+	if code == "" {
+		return false
+	}
+	primary := subtle.ConstantTimeCompare([]byte(code), []byte(p.ActivePairingCode))
+	custom := subtle.ConstantTimeCompare([]byte(code), []byte(p.ActiveCustomPairingCode))
+	return primary|custom == 1
 }
 
 func (m *Manager) Signal(s Signaler, from string, p signal.Payload, knownPin string, stun []string, policy Policy) {
@@ -122,7 +132,7 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		}
 		var autoAccept, requiresApproval, hasPairingCode bool
 		if p.PairingCode != "" {
-			if policy.ActivePairingCode == "" || subtle.ConstantTimeCompare([]byte(p.PairingCode), []byte(policy.ActivePairingCode)) != 1 {
+			if !policy.matchesPairingCode(p.PairingCode) {
 				return "配对码无效或已过期"
 			}
 			hasPairingCode = true

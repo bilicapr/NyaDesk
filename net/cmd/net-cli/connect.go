@@ -18,7 +18,7 @@ func runConnect(args []string, start time.Time) error {
 	profile := flags.String("profile", "default", "daemon profile")
 	device := flags.String("device", "", "target device id")
 	mode := flags.String("mode", "control", "view or control")
-	pairingCode := flags.String("pairing-code", "", "6-digit pairing code for unattended/auto-accept host")
+	pairingCode := flags.String("pairing-code", "", "pairing code for unattended/auto-accept host (6 ASCII letters or digits, case-sensitive)")
 	wait := flags.Duration("wait", 20*time.Second, "total timeout")
 	inputTest := flags.Bool("input-test", false, "send a harmless key probe after connecting")
 	if err := flags.Parse(args); err != nil {

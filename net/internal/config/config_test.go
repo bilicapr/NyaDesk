@@ -34,3 +34,20 @@ func TestLoopbackHTTPAlwaysAllowed(t *testing.T) {
 		}
 	}
 }
+
+func TestPairingCustomCode(t *testing.T) {
+	settings := baseSettings()
+	settings.ServerURL = DefaultServer
+	for _, test := range []struct {
+		code  string
+		valid bool
+	}{
+		{"", true}, {"123456", true}, {"aBc123", true}, {"ABCDEF", true}, {"abcdef", true},
+		{"aBc12", false}, {"aBc1234", false}, {"aB-123", false}, {"Ａb1234", false}, {"aBc123\n", false},
+	} {
+		settings.PairingCustomCode = test.code
+		if err := settings.Validate(); (err == nil) != test.valid {
+			t.Errorf("Validate(custom code %q) = %v; want accepted=%v", test.code, err, test.valid)
+		}
+	}
+}

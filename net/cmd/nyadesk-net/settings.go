@@ -10,6 +10,7 @@ import (
 	"nyadesk/net/internal/ipc"
 	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/quicx"
+	"nyadesk/net/internal/signal"
 )
 
 // Omitted fields leave settings unchanged, while explicit false and [] values
@@ -147,15 +148,20 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 	serverChanged := next.ServerURL != a.cfg.ServerURL
 	// Switching flavour or cadence should show up at once instead of at the
 	// next scheduled rotation.
-	pairingChanged := next.PairingRefresh != a.cfg.PairingRefresh ||
-		next.PairingMode != a.cfg.PairingMode ||
-		next.PairingCustomCode != a.cfg.PairingCustomCode
+	codesChanged := next.PairingMode != a.cfg.PairingMode || next.PairingCustomCode != a.cfg.PairingCustomCode
+	pairingChanged := codesChanged || next.PairingRefresh != a.cfg.PairingRefresh
 	a.cfg = next
+	if codesChanged || serverChanged {
+		// Do not keep accepting an old secret while the replacement is registered.
+		a.pairingRevision++
+		a.pairingCode, a.pairingExpires = "", 0
+		a.customPairing = signal.Pairing{}
+		a.Event(ipc.UI, "pairing.updated", signal.Pairing{})
+	}
 	if serverChanged {
 		// Codes belong to their issuing server and must not authorize offers on
 		// a different server while a new code is being registered.
 		a.client = nil
-		a.pairingCode, a.pairingExpires = "", 0
 		select {
 		case a.reload <- struct{}{}:
 		default:

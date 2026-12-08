@@ -21,7 +21,6 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPushButton>
-#include <QRegularExpressionValidator>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStyle>
@@ -191,31 +190,11 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(m_pairModeGroup, &QActionGroup::triggered, this, [this](QAction *action) {
         m_mode = action->data().toString();
         m_pairModeButton->setText(action->text());
-        if (m_customCode)
-            m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
         updatePairHint();
         emitPairingPolicy();
     });
     modeRow->addWidget(m_pairModeButton);
 
-    m_customCode = new QLineEdit(selfBody);
-    m_customCode->setObjectName(QStringLiteral("customCodeInput"));
-    I18n::bind(m_customCode, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6位自定义码"));
-    m_customCode->setMaxLength(6);
-    m_customCode->setFixedWidth(96);
-    m_customCode->setFixedHeight(22);
-    m_customCode->setValidator(new QRegularExpressionValidator(
-        QRegularExpression(QStringLiteral("[0-9]{0,6}")), m_customCode));
-    m_customCode->setVisible(false);
-    connect(m_customCode, &QLineEdit::editingFinished, this, [this] {
-        const QString value = m_customCode->text().trimmed();
-        if (value == m_customCodeValue)
-            return;
-        m_customCodeValue = value;
-        updatePairHint();
-        emitPairingPolicy();
-    });
-    modeRow->addWidget(m_customCode);
     modeRow->addStretch();
     codeCol->addLayout(modeRow);
 
@@ -482,11 +461,6 @@ void AssistPage::setPairingPolicy(const QString &refresh, const QString &mode, c
         if (matched)
             m_pairModeButton->setText(matched->text());
     }
-    if (m_customCode) {
-        const QSignalBlocker blockCustom(m_customCode);
-        m_customCode->setText(m_customCodeValue);
-        m_customCode->setVisible(m_mode != QStringLiteral("temporary"));
-    }
     updatePairHint();
 }
 
@@ -494,13 +468,14 @@ void AssistPage::setPairingPolicy(const QString &refresh, const QString &mode, c
 void AssistPage::updatePairHint() {
     if (!m_pairHint)
         return;
-    if (m_pairCodeRaw.isEmpty()) {
-        m_pairHint->setText(I18n::tr("连接信令服务器后自动生成验证码"));
+    const bool usesCustom = m_mode == QStringLiteral("custom") || m_mode == QStringLiteral("both");
+    if (usesCustom && m_customCodeValue.isEmpty()) {
+        m_pairHint->setText(I18n::tr("请在「设置 → 安全」中设置自定义验证码"));
         return;
     }
-    if ((m_mode == QStringLiteral("custom") || m_mode == QStringLiteral("both"))
-        && m_customCodeValue.isEmpty()) {
-        m_pairHint->setText(I18n::tr("请先填写 6 位自定义验证码"));
+    if (m_pairCodeRaw.isEmpty()) {
+        m_pairHint->setText(usesCustom ? I18n::tr("等待信令服务器登记验证码")
+                                      : I18n::tr("连接信令服务器后自动生成验证码"));
         return;
     }
     if (m_mode == QStringLiteral("custom")) {
@@ -626,7 +601,6 @@ void AssistPage::submit() {
     text.remove(QLatin1Char(' '));
     if (text.isEmpty())
         return;
-    addRecent(text);
     // 若该设备在收藏中配置了验证码，自动携带以支持一键直连；否则走对方弹窗确认。
     QString savedCode;
     const QList<FavoriteDevice> favs = loadFavorites();
@@ -636,10 +610,13 @@ void AssistPage::submit() {
     emit connectRequested(text, savedCode);
 }
 
-void AssistPage::addRecent(const QString &id) {
+void AssistPage::rememberDevice(const QString &id) {
+    if (!isDeviceId(id))
+        return;
     QSettings settings;
     QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
-    list.removeAll(id);
+    // Legacy clients sometimes saved the raw input, including secret pairing codes.
+    list.removeIf([&](const QString &entry) { return !isDeviceId(entry) || entry == id; });
     list.prepend(id);
     while (list.size() > 8)
         list.removeLast();
@@ -655,7 +632,8 @@ void AssistPage::rebuildRecents() {
     }
     QWidget *host = m_recentLayout->parentWidget();
     QSettings settings;
-    const QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+    QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
+    list.removeIf([](const QString &entry) { return !isDeviceId(entry); });
     const QList<FavoriteDevice> favs = loadFavorites();
     if (list.isEmpty()) {
         m_recentLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "暂无记录"), host), 0, 0);

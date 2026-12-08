@@ -162,7 +162,7 @@ u8  nal[...]        # Annex-B H.264 / HEVC / AV1 access unit
 `device_id` 必须等于由 `pubkey` 计算的 9 位 Base32；`begin` 的挑战 5 分钟有效、一次性。
 `fingerprint` 为设备公钥 SHA-256 hex（Worker 由注册公钥计算并保存）。
 
-配对码：6 位数字，TTL 5 分钟；`lookup` 原子消费一次；按设备/来源限流
+临时配对码：6 位数字，默认 TTL 5 分钟，`lookup` 原子消费一次。自定义码是 6 位 ASCII 英文字母或数字，区分大小写，在有效期内可重复查找。两种方式共用设备/来源限流
 （MVP：每设备 10 次/分钟，全局每 IP 30 次/分钟）。
 
 ### 3.2 WebSocket 消息

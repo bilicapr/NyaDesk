@@ -1,9 +1,9 @@
 #include "mainwindow.h"
 
-#include <QRegularExpression>
 #include <QTimer>
 
 #include "debuglog.h"
+#include "devicestore.h"
 #include "netclient.h"
 #include "pages.h"
 #include "preferences.h"
@@ -40,6 +40,7 @@ bool MainWindow::connectToTarget(const QString &deviceId, const QString &pairing
     m_connectRequestId = m_net->connectSession(deviceId, QString(), QStringLiteral("control"),
                                                 pairingCode);
     m_pending.insert(m_connectRequestId, QStringLiteral("session.connect"));
+    m_assist->rememberDevice(deviceId);
     if (pairingCode.isEmpty()) {
         m_assist->setBusy(true, I18n::tr("等待对方同意连接…"));
         appendLog(I18n::tr("正在直连设备 %1（未使用配对码，等待对方确认…）").arg(deviceId));
@@ -56,10 +57,8 @@ void MainWindow::onConnectRequested(const QString &input, const QString &pairing
         m_assist->setConnectingStatus(I18n::tr("本机服务未连接，请稍后重试"), true);
         return;
     }
-    static const QRegularExpression deviceIdPattern(QStringLiteral("^[23456789A-HJ-NP-Z]{9}$"));
-    const QString upper = input.toUpper();
-    if (deviceIdPattern.match(upper).hasMatch()) {
-        connectToTarget(upper, pairingCode);
+    if (DeviceStore::isDeviceId(input)) {
+        connectToTarget(input.toUpper(), pairingCode);
         return;
     }
     if (!m_connectRequestId.isEmpty())
@@ -70,7 +69,7 @@ void MainWindow::onConnectRequested(const QString &input, const QString &pairing
     m_connectRequestId = m_net->sendRequest(QStringLiteral("pairing.join"), params);
     m_pending.insert(m_connectRequestId, QStringLiteral("pairing.join"));
     m_assist->setBusy(true, I18n::tr("正在查找设备…"));
-    appendLog(I18n::tr("正在查找设备 %1 …").arg(input));
+    appendLog(I18n::tr("正在查找设备…"));
 }
 
 void MainWindow::finishConnectAttempt() {

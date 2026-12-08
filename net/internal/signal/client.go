@@ -78,6 +78,14 @@ type Pairing struct {
 	ExpiresAt int64  `json:"expires_at"`
 }
 
+// CodeAt returns the registered code only while it is still usable.
+func (p Pairing) CodeAt(at time.Time) string {
+	if p.ExpiresAt <= at.UnixMilli() {
+		return ""
+	}
+	return p.Code
+}
+
 type Peer struct {
 	DeviceID    string `json:"device_id"`
 	Fingerprint string `json:"fingerprint"`
@@ -318,6 +326,9 @@ func (c *Client) CreatePairing(ctx context.Context) (Pairing, error) {
 func (c *Client) CreatePairingOpts(ctx context.Context, req PairingRequest) (Pairing, error) {
 	var result Pairing
 	err := c.authorized(ctx, "/v1/pairings", req, &result)
+	if err == nil && req.Code != "" && result.Code != req.Code {
+		return Pairing{}, errors.New("signaling returned a different pairing code")
+	}
 	return result, err
 }
 
