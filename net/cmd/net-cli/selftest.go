@@ -22,7 +22,12 @@ import (
 )
 
 func selftest() error {
-	root, err := os.MkdirTemp("", "nyadesk-net-selftest-*")
+	unix := runtime.GOOS == "linux" || runtime.GOOS == "darwin"
+	parent := ""
+	if unix {
+		parent = "/tmp" // Keep Unix socket names short even on macOS.
+	}
+	root, err := os.MkdirTemp(parent, "nyadesk-net-selftest-*")
 	if err != nil {
 		return err
 	}
@@ -49,7 +54,7 @@ func selftest() error {
 	started := time.Now()
 	suffix := "-" + strconv.Itoa(os.Getpid())
 	profiles := []string{"a" + suffix, "b" + suffix}
-	if runtime.GOOS == "linux" {
+	if unix {
 		previous, existed := os.LookupEnv("XDG_RUNTIME_DIR")
 		if err := os.Setenv("XDG_RUNTIME_DIR", root); err != nil {
 			return err

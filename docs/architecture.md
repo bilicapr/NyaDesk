@@ -19,7 +19,7 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
                                         └──────── WS 信令 ── Worker ────────┘
 ```
 
-- IPC 端点按 profile 隔离：Windows 命名管道、Linux `$XDG_RUNTIME_DIR/nyadesk/<profile>/`。
+- IPC 端点按 profile 隔离：Windows 命名管道；Linux/macOS 使用带用户隔离的 Unix Socket，路径规则见 [`proto/protocol.md`](../proto/protocol.md#2-本地-ipc)。
 - 控制连接承载 JSON-RPC 与输入事件；媒体连接承载视频帧（type 2）。
 - 一个 net 同时服务 `ui` 与 `host` 两个本地角色，可同时作为控制端与被控端。
 
@@ -38,14 +38,13 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 
 ## 4. 媒体与输入
 
-- 捕获：Windows DXGI；Linux X11 XShm；Wayland portal ScreenCast + PipeWire。
+- 捕获：当前为 Windows DXGI；后续评估 Linux X11 XShm、Wayland ScreenCast + PipeWire、macOS ScreenCaptureKit。
 - 编码：Windows 优先 NVENC（D3D11 设备、host 内存 NV12），失败回退 openh264。
   编解码支持 H.264 与 H.265（HEVC，UI 可选）。
   目标链路 NVENC → oneVPL(QSV) / AMF → openh264；Linux：NVENC / VA-API；macOS：VideoToolbox。
-- 解码：Windows FFmpeg D3D11VA（N/I/A 通吃），失败回退 FFmpeg CPU 软解；
-  Linux：VA-API / CUDA；macOS：VideoToolbox。Annex-B access unit。
+- 解码：Windows FFmpeg D3D11VA，失败回退 CPU；Unix 开发构建先使用 OpenH264 软解。VA-API / CUDA 和 VideoToolbox 均为后续选项。Annex-B access unit。
 - 视频帧头 30 字节：session_id(u64) / seq(u64) / flags(u8) / screen(u8) / w(u16) / h(u16) / pts(u64)。
-- 输入：HID Usage Code；Windows SendInput、X11 XTest、Wayland EIS/portal。
+- 输入：HID Usage Code；被控端目前只实现 Windows SendInput，X11 XTest、Wayland EIS/portal、macOS 系统事件仍待实现。
 - 断线或权限撤销时释放按下的键，停止注入。
 
 ## 5. 打洞与传输
@@ -57,21 +56,20 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 
 ## 6. 配置与状态
 
-- Windows `%APPDATA%\NyaDesk\`；Linux `~/.config/nyadesk/`。
+- 网络配置：Windows `%APPDATA%\NyaDesk\`；Linux `${XDG_CONFIG_HOME:-$HOME/.config}/nyadesk/`；macOS `~/Library/Application Support/nyadesk/`。
 - `device.json`：device_id、Ed25519 私钥、device_token、显示名、服务器配置。
 - 日志：`logs/`，敏感字段脱敏。
 
 ## 7. 平台支持矩阵
 
-| 能力 | Windows | Linux X11 | Linux Wayland |
+| 能力 | Windows | Linux | macOS |
 |---|---|---|---|
-| 屏幕捕获 | ✓ DXGI | 待实现（XShm） | 待实现（portal ScreenCast + PipeWire） |
-| 输入注入 | ✓ SendInput | 待实现（XTest） | 待实现（RemoteDesktop/EIS，权限不足时仅观看） |
-| 控制端 Qt | ✓ 已实测 | 代码可移植，未实测 | 代码可移植，未实测 |
-| 被控端 | ✓ 已实测 | 待实现 | 待实现 |
+| 屏幕捕获 | DXGI | 待实现（[Wayland 设计](wayland.md) / X11） | 待实现 |
+| 输入注入 | SendInput | 待实现 | 待实现 |
+| 控制端 Qt | 正式发布 | 开发构建，需桌面实机验证 | 开发构建，需桌面实机验证 |
+| 桌面被控端与分发 | 正式发布 | 未发布 | 未发布 |
 
-锁屏、UAC 安全桌面、Session 0 不保证可控；首版不做 Windows 服务，按图形会话运行。
-Linux 侧仅有编译与设计文档（`docs/wayland.md`），尚未实机验证。
+锁屏、UAC 安全桌面、Session 0 不保证可控；Windows 按图形会话运行，不注册为系统服务。跨平台验证边界和后续计划见[跨平台开发与验证](desktop-portability.md)。
 
 ## 8. 客户端分层与模块边界
 

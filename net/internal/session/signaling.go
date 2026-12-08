@@ -66,6 +66,7 @@ type Policy struct {
 	ActivePairingCode       string
 	ActiveCustomPairingCode string
 	UIOnline                bool
+	HostUnavailable         bool // desktop daemon has no local host to handle an incoming offer
 	RelayEnabled            bool
 	RelayURL                string
 }
@@ -123,6 +124,9 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		if e != nil {
 			m.log.Debug("duplicate offer ignored", "session_id", p.SessionID, "peer", from)
 			return ""
+		}
+		if policy.HostUnavailable {
+			return "对方的被控端未运行，无法接收远程协助"
 		}
 		if !device.ValidFingerprint(p.CertFingerprint) {
 			m.log.Warn("offer rejected", "session_id", p.SessionID, "peer", from,

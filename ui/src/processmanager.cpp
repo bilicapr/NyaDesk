@@ -8,6 +8,16 @@
 
 #include "debuglog.h"
 
+namespace {
+QString helperName(const QString &base) {
+#ifdef Q_OS_WIN
+    return base + QStringLiteral(".exe");
+#else
+    return base;
+#endif
+}
+} // namespace
+
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -24,40 +34,43 @@ QString ProcessManager::findExecutable(const QString &name) {
     // Installed layout keeps helper executables under bin\ next to the UI.
     candidates << QDir(appDir).filePath(QStringLiteral("bin/") + name);
     candidates << QDir(appDir).filePath(name);
-    // Development layout: prefer release binaries when available, then debug.
-    candidates << QDir(appDir).filePath(QStringLiteral("../../../target/release/") + name);
-    candidates << QDir(appDir).filePath(QStringLiteral("../../../../target/release/") + name);
-    candidates << QDir(appDir).filePath(QStringLiteral("../../../target/debug/") + name);
-    candidates << QDir(appDir).filePath(QStringLiteral("../../../../target/debug/") + name);
+#ifdef Q_OS_WIN
+    // Keep the legacy Windows development layout. Unix builds use the sibling
+    // bin/ directory or NYADESK_BIN_DIR (also works with out-of-tree builds).
+    for (const QString &config : {QStringLiteral("release"), QStringLiteral("debug")}) {
+        candidates << QDir(appDir).filePath(QStringLiteral("../../../target/") + config + QLatin1Char('/') + name);
+        candidates << QDir(appDir).filePath(QStringLiteral("../../../../target/") + config + QLatin1Char('/') + name);
+    }
+#endif
     for (const QString &candidate : candidates) {
-        if (QFileInfo(candidate).isFile())
-            return QFileInfo(candidate).absoluteFilePath();
+        const QFileInfo file(candidate);
+        if (file.isFile() && file.isExecutable())
+            return file.absoluteFilePath();
     }
     return {};
 }
 
-void ProcessManager::hideConsoleWindow(QProcess::CreateProcessArguments *args) {
 #ifdef Q_OS_WIN
+void ProcessManager::hideConsoleWindow(QProcess::CreateProcessArguments *args) {
     args->flags |= CREATE_NO_WINDOW;
-#else
-    Q_UNUSED(args);
-#endif
 }
+#endif
 
 bool ProcessManager::start(const QString &profile) {
-    const QString net = findExecutable(QStringLiteral("nyadesk-net.exe"));
+    const QString netName = helperName(QStringLiteral("nyadesk-net"));
+    const QString net = findExecutable(netName);
     if (net.isEmpty()) {
-        m_lastError = I18n::tr("未找到 nyadesk-net.exe");
+        m_lastError = I18n::tr("未找到 %1").arg(netName);
         return false;
     }
 
-    // The helper executables live in bin/ while the Qt runtime and FFmpeg
-    // DLLs sit at the install root: expose that root on PATH for the loader.
-    const QString appDir = QCoreApplication::applicationDirPath();
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+#ifdef Q_OS_WIN
+    // Helpers live in bin/ while the app-local FFmpeg DLLs sit at the install root.
     environment.insert(QStringLiteral("PATH"),
-                       appDir + QLatin1Char(';') +
+                       QCoreApplication::applicationDirPath() + QDir::listSeparator() +
                            environment.value(QStringLiteral("PATH")));
+#endif
 
     m_net = new QProcess(this);
     m_net->setProcessChannelMode(QProcess::MergedChannels);
@@ -67,7 +80,9 @@ bool ProcessManager::start(const QString &profile) {
     // makes a failed hole punch explainable after the fact.
     m_net->setArguments({QStringLiteral("--profile"), profile, QStringLiteral("--log-level"),
                          QStringLiteral("debug")});
+#ifdef Q_OS_WIN
     m_net->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
+#endif
     connect(m_net, &QProcess::readyReadStandardOutput, this, [this] {
         if (m_net)
             DebugLog::instance()->appendProcessOutput(QStringLiteral("NET"), m_net->readAllStandardOutput());
@@ -82,7 +97,9 @@ bool ProcessManager::start(const QString &profile) {
                                  QStringLiteral("Starting nyadesk-net: %1").arg(net));
     m_net->start();
 
-    const QString host = findExecutable(QStringLiteral("nyadesk-host.exe"));
+#ifdef Q_OS_WIN
+    // Only Windows has a desktop capture/input backend at this stage.
+    const QString host = findExecutable(helperName(QStringLiteral("nyadesk-host")));
     if (!host.isEmpty()) {
         m_host = new QProcess(this);
         m_host->setProcessChannelMode(QProcess::MergedChannels);
@@ -107,6 +124,7 @@ bool ProcessManager::start(const QString &profile) {
                                      QStringLiteral("Starting nyadesk-host: %1").arg(host));
         m_host->start();
     }
+#endif
 
     if (!m_net->waitForStarted(1500)) {
         m_lastError = I18n::tr("启动 nyadesk-net 失败：%1").arg(m_net->errorString());
@@ -123,8 +141,17 @@ void ProcessManager::stop() {
         if (!process)
             continue;
         process->disconnect(this);
+#ifndef Q_OS_WIN
+        if (process->state() != QProcess::NotRunning)
+            process->terminate(); // Let the daemon unlink its Unix sockets.
+        if (process->state() != QProcess::NotRunning && !process->waitForFinished(1500)) {
+            process->kill();
+            process->waitForFinished(2000);
+        }
+#else
         process->kill();
         process->waitForFinished(2000);
+#endif
         process->deleteLater();
         *slot = nullptr;
     }

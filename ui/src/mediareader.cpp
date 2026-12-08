@@ -1,5 +1,6 @@
 #include "mediareader.h"
 #include "ipcwire.h"
+#include "localipc.h"
 
 #include <cstring>
 
@@ -98,7 +99,7 @@ void MediaReaderWorker::startConnection(const QString &serverName) {
         });
     }
     m_buffer.reserve(kMediaBufferReserve);
-    m_socket->connectToServer(m_serverName);
+    connectSocket();
 }
 
 void MediaReaderWorker::stopConnection() {
@@ -303,5 +304,13 @@ void MediaReaderWorker::attemptReconnect() {
                              .arg(m_backoffMs);
     m_connectStartedUs = IpcWire::steadyNowUs();
     m_socket->abort();
+    connectSocket();
+}
+
+void MediaReaderWorker::connectSocket() {
+    if (!LocalIpc::hasPrivateDirectory(m_serverName)) {
+        scheduleReconnect();
+        return;
+    }
     m_socket->connectToServer(m_serverName);
 }

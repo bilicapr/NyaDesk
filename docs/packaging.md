@@ -91,14 +91,9 @@ make ui dist
 
 直连会向 STUN 服务和经信令交换候选的对端暴露真实网络出口。只在允许绕开本机 TUN 的网络上启用；受 VPN 锁网、防火墙、NAT 策略限制时不保证打洞成功。
 
-## Linux（草稿，未实机验证）
+## Linux / macOS（开发构建）
 
-- 需要系统提供 `libpipewire-0.3-dev`、`pkg-config`、SPA 头文件；X11 需要 `libxcb` 开发包。
-- 控制端 Qt 构建方式与 Windows 相同（CMake），运行时需要 PipeWire/portal 的桌面会话。
-- 安装器：在 Linux 上安装 QtIFW（`binarycreator`），把 Linux 产物放进
-  `dist/NyaDesk/` 后运行 `scripts/make-installer.sh`，产出 `.run` 安装器；
-  `installscript.qs` 已处理 Linux 可执行权限与 `.desktop` 快捷方式。
-- 未验证前不要把 Linux 包标为可用。
+参见[跨平台开发与验证](desktop-portability.md)。控制端开发构建暂不需要 PipeWire/portal；这些依赖属于未来 Linux Wayland 的**被控端**。QtIFW `.run` 只是预留方案，macOS `.app`、签名和公证均未交付。不要使用 Windows 的 `dist/NyaDesk/` 作为 Unix 安装器负载。
 
 ## 桌面语言与外观
 

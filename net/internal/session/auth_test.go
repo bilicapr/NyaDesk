@@ -277,6 +277,24 @@ func TestSignalEmptyPairingCodeOfflineUIRejected(t *testing.T) {
 	}
 }
 
+func TestSignalUnavailableHostDoesNotPromptForApproval(t *testing.T) {
+	hostID, callerID := newTestIdentities(t)
+	sink := &fakeSink{}
+	sig := newFakeSignaler()
+	m := New(t.Context(), punch.Sockets{}, nil, hostID, sink, newDiscardLogger(), "")
+	defer m.Close()
+
+	m.Signal(sig, callerID.ID, signal.Payload{
+		Kind: "offer", SessionID: "1017", CertFingerprint: device.CertFingerprint(callerID.Public),
+	}, "", nil, Policy{UIOnline: true, HostUnavailable: true})
+	if sent := sig.list(); len(sent) != 1 || sent[0].payload.Kind != "reject" || sent[0].payload.Reason != "对方的被控端未运行，无法接收远程协助" {
+		t.Fatalf("expected host-unavailable rejection, got %+v", sent)
+	}
+	if incoming := sink.findEvents("", "session.incoming"); len(incoming) != 0 {
+		t.Fatalf("offer reached the host or UI: %+v", incoming)
+	}
+}
+
 func TestSignalEmptyPairingCodeRequiresApprovalBothHostAndUI(t *testing.T) {
 	hostID, callerID := newTestIdentities(t)
 	sink := &fakeSink{}

@@ -26,6 +26,8 @@ add_executable(nyadesk-ui WIN32
     src/mediareader.cpp
     src/mediareader.h
     src/ipcwire.h
+    src/localipc.cpp
+    src/localipc.h
     src/netclient.cpp
     src/netclient.h
     src/assistpage.cpp
@@ -87,22 +89,30 @@ if (WIN32)
     target_link_libraries(nyadesk-ui PRIVATE opengl32 dwmapi dbghelp gdi32 "${NYADESK_CORE_IMPLIB}")
     add_custom_command(TARGET nyadesk-ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${NYADESK_CORE_DLL}"
+            "${NYADESK_CORE_LIBRARY}"
             "$<TARGET_FILE_DIR:nyadesk-ui>"
-        COMMAND ${CMAKE_COMMAND} -E remove_directory
-            "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts"
-            "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
-        COMMENT "Copying nyadesk_core.dll and HarmonyOS Sans SC font next to nyadesk-ui"
+        COMMENT "Copying nyadesk_core.dll next to nyadesk-ui"
         VERBATIM
     )
+elseif (APPLE)
+    target_link_libraries(nyadesk-ui PRIVATE "${NYADESK_CORE_LIBRARY}")
+    set_target_properties(nyadesk-ui PROPERTIES BUILD_RPATH "${NYADESK_CORE_OUT}")
 else()
-    target_link_libraries(nyadesk-ui PRIVATE "${NYADESK_CORE_SO}")
-    set_target_properties(nyadesk-ui PROPERTIES
-        BUILD_RPATH "${NYADESK_CARGO_DIR}/debug"
-    )
+    # Rust's ELF cdylib may have no SONAME. Link by name, otherwise the
+    # absolute build path would be embedded as DT_NEEDED instead of an rpath.
+    target_link_directories(nyadesk-ui PRIVATE "${NYADESK_CORE_OUT}")
+    target_link_libraries(nyadesk-ui PRIVATE -lnyadesk_core)
+    set_property(TARGET nyadesk-ui APPEND PROPERTY LINK_DEPENDS "${NYADESK_CORE_LIBRARY}")
+    set_target_properties(nyadesk-ui PROPERTIES BUILD_RPATH "${NYADESK_CORE_OUT}")
 endif()
+
+add_custom_command(TARGET nyadesk-ui POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts"
+        "$<TARGET_FILE_DIR:nyadesk-ui>/fonts"
+    COMMENT "Copying the bundled font next to nyadesk-ui"
+    VERBATIM
+)
 
 qt_add_translations(nyadesk-ui
     TS_FILES i18n/nyadesk_en.ts i18n/nyadesk_ja.ts i18n/nyadesk_zh_TW.ts
@@ -124,4 +134,14 @@ endforeach()
 if (qt_dialog_catalogs)
     qt_add_resources(nyadesk-ui qt_dialog_translations PREFIX /i18n
                      BASE "${qt_translations}" FILES ${qt_dialog_catalogs})
+endif()
+
+set(NYADESK_NET_EXECUTABLE "" CACHE FILEPATH "Native nyadesk-net used for the Unix IPC smoke test")
+if (UNIX AND BUILD_TESTING AND NYADESK_NET_EXECUTABLE)
+    add_executable(nyadesk-ipc-smoke tests/desktop_ipc_smoke.cpp src/localipc.cpp)
+    target_include_directories(nyadesk-ipc-smoke PRIVATE src)
+    target_link_libraries(nyadesk-ipc-smoke PRIVATE Qt6::Network)
+    add_test(NAME desktop-unix-ipc
+        COMMAND nyadesk-ipc-smoke "${NYADESK_NET_EXECUTABLE}" "${PROJECT_VERSION}")
+    set_tests_properties(desktop-unix-ipc PROPERTIES TIMEOUT 30)
 endif()

@@ -68,6 +68,7 @@ private:
     void sendMediaHello();
     void failMediaHandshake(const QString &error);
     void scheduleReconnect();
+    void connectSocket();
 
     QLocalSocket *m_socket = nullptr;
     QTimer *m_reconnectTimer = nullptr;

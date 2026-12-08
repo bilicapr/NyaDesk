@@ -15,7 +15,7 @@ public:
     explicit ProcessManager(QObject *parent = nullptr);
     ~ProcessManager() override;
 
-    // Starts the daemon and host if their executables can be found.
+    // Starts the daemon and, on Windows, the desktop host if available.
     // Returns false when nyadesk-net is missing from the install layout.
     bool start(const QString &profile);
     void stop();
@@ -25,7 +25,9 @@ public:
 
 private:
     static QString findExecutable(const QString &name);
+#ifdef Q_OS_WIN
     static void hideConsoleWindow(QProcess::CreateProcessArguments *args);
+#endif
 
     QProcess *m_net = nullptr;
     QProcess *m_host = nullptr;

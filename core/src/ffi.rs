@@ -595,8 +595,8 @@ mod tests {
     use std::ffi::CStr;
     use std::mem::MaybeUninit;
 
-    use crate::encode::h264::H264Encoder;
-    use crate::frame::{ColorRange, ColorSpace, Frame, FrameData};
+    use openh264::encoder::Encoder;
+    use openh264::formats::YUVSlices;
 
     #[test]
     fn version_is_nul_terminated() {
@@ -606,23 +606,19 @@ mod tests {
 
     #[test]
     fn decoder_abi_allocates_rgba_and_clears_frame_on_free() {
-        let mut encoder = H264Encoder::new(500_000, 30).unwrap();
-        let source = Frame {
-            width: 32,
-            height: 32,
-            screen: 0,
-            pts_us: 0,
-            seq: 0,
-            color_space: ColorSpace::Bt601,
-            color_range: ColorRange::Limited,
-            data: FrameData::I420 {
-                strides: [32, 16, 16],
-                planes: [vec![135; 1024], vec![128; 256], vec![128; 256]],
-            },
-        };
-        let unit = encoder.encode(&source).unwrap().unwrap().annex_b;
-        let dec = nyadesk_decoder_create();
-        assert!(!dec.is_null());
+        let mut encoder = Encoder::new().unwrap();
+        let source = YUVSlices::new(
+            (&[135; 1024], &[128; 256], &[128; 256]),
+            (32, 32),
+            (32, 16, 16),
+        );
+        let unit = encoder.encode(&source).unwrap().to_vec();
+        // Exercise the portable backend directly, without the machine's
+        // FFmpeg/graphics stack. Windows-specific recovery has its own test.
+        let dec = Box::into_raw(Box::new(NyadeskDecoder {
+            inner: DecoderImpl::Software(H264Decoder::new().unwrap()),
+            hardware: false,
+        }));
         let mut frame = MaybeUninit::uninit();
         let config: Vec<u8> = openh264::nal_units(&unit)
             .filter(|nal| {

@@ -518,8 +518,8 @@
             <translation>信令伺服器離線</translation>
         </message>
         <message>
-            <source>已启动本机服务（nyadesk-net / nyadesk-host）。</source>
-            <translation>已啟動本機服務（nyadesk-net / nyadesk-host）。</translation>
+            <source>已启动本机服务。</source>
+            <translation>已啟動本機服務。</translation>
         </message>
         <message>
             <source>已连接 nyadesk-net。</source>
@@ -1198,8 +1198,8 @@
             <translation>已儲存</translation>
         </message>
         <message>
-            <source>未找到 nyadesk-net.exe</source>
-            <translation>未找到 nyadesk-net.exe</translation>
+            <source>未找到 %1</source>
+            <translation>未找到 %1</translation>
         </message>
         <message>
             <source>启动 nyadesk-net 失败：%1</source>

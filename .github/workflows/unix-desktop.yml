@@ -1,0 +1,55 @@
+name: Unix desktop foundation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    name: ${{ matrix.os }} / native build and IPC
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: net/go.mod
+          cache-dependency-path: net/go.sum
+      - name: Install Qt and build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build nasm libgl-dev libegl-dev \
+            qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev
+      - name: Install Qt and build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install qtbase qtsvg qttools ninja
+          printf 'CMAKE_PREFIX_PATH=%s:%s:%s\n' "$(brew --prefix qtbase)" "$(brew --prefix qtsvg)" "$(brew --prefix qttools)" >> "$GITHUB_ENV"
+      - name: Select native Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Test and build the Go daemon
+        working-directory: net
+        run: |
+          go test ./...
+          go run ./cmd/net-cli selftest
+          go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net
+      - name: Test shared Rust code
+        run: cargo test --locked --workspace
+      - name: Build Qt controller and run IPC smoke test
+        run: |
+          cmake -S . -B build-unix -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DNYADESK_NET_EXECUTABLE="$RUNNER_TEMP/nyadesk-net"
+          cmake --build build-unix --parallel 3
+          ctest --test-dir build-unix --output-on-failure

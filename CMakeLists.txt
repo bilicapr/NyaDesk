@@ -1,25 +1,45 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(NyaDesk VERSION 0.2.54 LANGUAGES CXX)
+project(NyaDesk VERSION 0.2.55 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Cargo output: [profile.dev] uses opt-level=2 for real-time codec performance,
-# and Release builds use full cargo --release with LTO.
-set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target")
-set(NYADESK_CARGO_PROFILE $<IF:$<CONFIG:Debug>,debug,release>)
-set(NYADESK_CARGO_PROFILE_NAME $<IF:$<CONFIG:Debug>,dev,release>)
-set(NYADESK_CORE_DLL "${NYADESK_CARGO_DIR}/${NYADESK_CARGO_PROFILE}/nyadesk_core.dll")
-set(NYADESK_CORE_IMPLIB "${NYADESK_CARGO_DIR}/${NYADESK_CARGO_PROFILE}/nyadesk_core.dll.lib")
-set(NYADESK_CORE_SO "${NYADESK_CARGO_DIR}/${NYADESK_CARGO_PROFILE}/libnyadesk_core.so")
+# Keep the existing Windows packaging layout. Unix builds have separate Cargo
+# output so that a checkout can also be built from WSL or to multiple build dirs.
+find_program(CARGO_EXECUTABLE cargo REQUIRED)
+if (WIN32)
+    set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target")
+else()
+    set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+endif()
+set(NYADESK_CORE_OUT "${NYADESK_CARGO_DIR}/$<IF:$<CONFIG:Debug>,debug,release>")
+set(NYADESK_CARGO_PROFILE "$<IF:$<CONFIG:Debug>,dev,release>")
+set(NYADESK_CORE_NAME "${CMAKE_SHARED_LIBRARY_PREFIX}nyadesk_core${CMAKE_SHARED_LIBRARY_SUFFIX}")
+set(NYADESK_CORE_LIBRARY "${NYADESK_CORE_OUT}/${NYADESK_CORE_NAME}")
+set(NYADESK_CARGO_COMMAND build)
+set(NYADESK_CARGO_LINK_ARGS)
+set(NYADESK_CORE_BYPRODUCTS "${NYADESK_CORE_LIBRARY}")
+if (WIN32)
+    # Keep using the MSVC import library emitted by rustc.
+    set(NYADESK_CORE_IMPLIB "${NYADESK_CORE_LIBRARY}.lib")
+    list(APPEND NYADESK_CORE_BYPRODUCTS "${NYADESK_CORE_IMPLIB}")
+elseif (APPLE)
+    # Cargo's dylib must be located via an rpath, not a build-time path to deps/.
+    set(NYADESK_CARGO_COMMAND rustc --lib)
+    set(NYADESK_CARGO_LINK_ARGS -- "-C" "link-arg=-Wl,-install_name,@rpath/${NYADESK_CORE_NAME}")
+endif()
 
 add_custom_target(nyadesk_core ALL
-    COMMAND cargo build -p nyadesk-core --profile ${NYADESK_CARGO_PROFILE_NAME}
+    COMMAND "${CARGO_EXECUTABLE}" ${NYADESK_CARGO_COMMAND} --locked -p nyadesk-core
+        --target-dir "${NYADESK_CARGO_DIR}" --profile "${NYADESK_CARGO_PROFILE}"
+        ${NYADESK_CARGO_LINK_ARGS}
+    BYPRODUCTS ${NYADESK_CORE_BYPRODUCTS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     COMMENT "Building nyadesk-core"
     VERBATIM
 )
 
+include(CTest)
 add_subdirectory(ui)

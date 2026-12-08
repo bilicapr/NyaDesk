@@ -84,9 +84,10 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 	case "signal":
 		if msg.Payload != nil {
 			if sm := a.sessions.Load(); sm != nil {
-				uiOnline := false
+				uiOnline, hostOnline := false, false
 				if ep := a.endpoint.Load(); ep != nil {
 					uiOnline = ep.HasRole(ipc.UI)
+					hostOnline = ep.HasRole(ipc.Host)
 				}
 				sm.Signal(client, msg.From, *msg.Payload, knownPin, cfg.STUN,
 					session.Policy{
@@ -99,6 +100,7 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 						ActivePairingCode:       primary.CodeAt(now),
 						ActiveCustomPairingCode: custom.CodeAt(now),
 						UIOnline:                uiOnline,
+						HostUnavailable:         !hostOnline,
 						RelayEnabled:            cfg.RelayEnabled(),
 						RelayURL:                cfg.EffectiveRelayURL(),
 					})

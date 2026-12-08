@@ -518,8 +518,8 @@ Start a remote session now?</translation>
             <translation>Signaling server offline</translation>
         </message>
         <message>
-            <source>已启动本机服务（nyadesk-net / nyadesk-host）。</source>
-            <translation>Started local services (nyadesk-net / nyadesk-host).</translation>
+            <source>已启动本机服务。</source>
+            <translation>Local service started.</translation>
         </message>
         <message>
             <source>已连接 nyadesk-net。</source>
@@ -1198,8 +1198,8 @@ Start a remote session now?</translation>
             <translation>Saved</translation>
         </message>
         <message>
-            <source>未找到 nyadesk-net.exe</source>
-            <translation>Could not find nyadesk-net.exe</translation>
+            <source>未找到 %1</source>
+            <translation>Could not find %1</translation>
         </message>
         <message>
             <source>启动 nyadesk-net 失败：%1</source>

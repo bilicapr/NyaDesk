@@ -4,7 +4,7 @@
 
 NyaDesk 是一款远程桌面与远程协助工具。在两台电脑上运行同一个客户端，就可以发起协助、查看对方的桌面，或在获得授权后操作键盘和鼠标。连接优先尝试 P2P 直连，也可以使用自己部署的信令服务。
 
-**目前可用的桌面平台是 Windows x64。** Linux 已有部分网络和 IPC 基础，但 X11 / Wayland 的屏幕采集、输入注入和桌面分发尚未就绪。
+**目前正式发布的桌面平台仍是 Windows x64。** Linux / macOS 正在验证控制端的原生构建和本机通信；Unix 被控端的屏幕采集、输入注入和安装包还没有就绪。
 
 [安装与连接](#安装与连接) · [信令服务](#信令服务) · [源码构建](#源码构建) · [测试与打包](#测试与打包) · [常见问题](#常见问题) · [开发文档](#开发文档)
 
@@ -122,6 +122,10 @@ NYADESK_PROFILE=host-dev ./build/ui/Debug/nyadesk.exe
 # 终端 B：控制端
 NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe
 ```
+
+### Linux / macOS 开发构建（仅控制端）
+
+参见[跨平台开发与验证](docs/desktop-portability.md)：包括 Qt/Rust/Go 构建、本机双通道验证，以及后续的采集、输入和分发计划。这不是可分发版本。
 
 ## 测试与打包
 

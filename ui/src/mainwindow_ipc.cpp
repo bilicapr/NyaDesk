@@ -130,7 +130,7 @@ void MainWindow::onDaemonConnected() {
     m_attachInFlight = false;
     if (m_attachTimer && m_attachTimer->isActive()) {
         m_attachTimer->stop();
-        appendLog(I18n::tr("已启动本机服务（nyadesk-net / nyadesk-host）。"));
+        appendLog(I18n::tr("已启动本机服务。"));
     } else if (m_initialProbe) {
         m_initialProbe = false;
     }

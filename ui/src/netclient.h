@@ -77,9 +77,6 @@ private:
     void failAttach(const QString &reason);
     void closeMalformedControl(const QString &reason);
 
-    static QString controlServerName(const QString &profile);
-    static QString mediaServerName(const QString &profile);
-
     QLocalSocket m_control;
     QByteArray m_controlBuffer;
     QString m_profile;

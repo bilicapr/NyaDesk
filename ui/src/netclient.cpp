@@ -1,8 +1,8 @@
 #include "netclient.h"
 #include "ipcwire.h"
+#include "localipc.h"
 
 #include <QDebug>
-#include <QDir>
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QScopedValueRollback>
@@ -42,27 +42,6 @@ NetClient::~NetClient() {
     }
 }
 
-QString NetClient::controlServerName(const QString &profile) {
-#ifdef Q_OS_WIN
-    return QStringLiteral("nyadesk-net-") + profile;
-#else
-    QString dir = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if (dir.isEmpty()) dir = QDir::tempPath();
-    return dir + QStringLiteral("/nyadesk/") + profile + QStringLiteral("/net.sock");
-#endif
-}
-
-QString NetClient::mediaServerName(const QString &profile) {
-#ifdef Q_OS_WIN
-    return QStringLiteral("nyadesk-net-") + profile + QStringLiteral("-media");
-#else
-    QString dir = qEnvironmentVariable("XDG_RUNTIME_DIR");
-    if (dir.isEmpty()) dir = QDir::tempPath();
-    return dir + QStringLiteral("/nyadesk/") + profile +
-           QStringLiteral("/net-media.sock");
-#endif
-}
-
 void NetClient::setVideoPacketSink(quint64 sessionId, MediaReaderWorker::VideoSink sink) {
     if (m_mediaWorker)
         m_mediaWorker->setVideoSink(sessionId, std::move(sink));
@@ -76,7 +55,12 @@ void NetClient::connectToDaemonAsync(const QString &profile) {
     m_state = State::Connecting;
     m_connectStartedUs = IpcWire::steadyNowUs();
     m_attachTimeout.start(5000);
-    m_control.connectToServer(controlServerName(profile));
+    const QString path = LocalIpc::endpoint(profile, false);
+    if (!LocalIpc::hasPrivateDirectory(path)) {
+        failAttach(QStringLiteral("IPC socket directory is missing or not private"));
+        return;
+    }
+    m_control.connectToServer(path);
 }
 
 void NetClient::onControlConnected() {
@@ -111,7 +95,7 @@ bool NetClient::finishControlHandshake(const QJsonObject &message) {
     m_helloId.clear();
     m_state = State::Ready;
     if (m_mediaWorker) {
-        const QString mediaName = mediaServerName(m_profile);
+        const QString mediaName = LocalIpc::endpoint(m_profile, true);
         QMetaObject::invokeMethod(m_mediaWorker,
             [w = m_mediaWorker, mediaName] { w->startConnection(mediaName); }, Qt::QueuedConnection);
     }

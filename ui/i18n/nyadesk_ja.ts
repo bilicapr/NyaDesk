@@ -518,8 +518,8 @@
             <translation>シグナリングサーバーがオフライン</translation>
         </message>
         <message>
-            <source>已启动本机服务（nyadesk-net / nyadesk-host）。</source>
-            <translation>ローカルサービス（nyadesk-net / nyadesk-host）を起動しました。</translation>
+            <source>已启动本机服务。</source>
+            <translation>ローカルサービスを起動しました。</translation>
         </message>
         <message>
             <source>已连接 nyadesk-net。</source>
@@ -1198,8 +1198,8 @@
             <translation>保存しました</translation>
         </message>
         <message>
-            <source>未找到 nyadesk-net.exe</source>
-            <translation>nyadesk-net.exe が見つかりません</translation>
+            <source>未找到 %1</source>
+            <translation>%1 が見つかりません</translation>
         </message>
         <message>
             <source>启动 nyadesk-net 失败：%1</source>

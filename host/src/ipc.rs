@@ -52,23 +52,56 @@ pub async fn connect(profile: &str, media: bool) -> Result<Connection> {
     }
     #[cfg(unix)]
     {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|value| !value.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let name = if media { "net-media.sock" } else { "net.sock" };
-        let path = base.join("nyadesk").join(profile).join(name);
+        // SAFETY: geteuid takes no arguments and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let path = unix_socket_path(runtime.as_deref(), uid, profile, media);
         let connection = timeout(IO_TIMEOUT, tokio::net::UnixStream::connect(&path))
             .await
             .with_context(|| format!("timed out connecting to {}", path.display()))?
             .with_context(|| format!("connect to {}", path.display()))?;
-        // SAFETY: geteuid takes no arguments and has no preconditions.
         ensure!(
-            connection.peer_cred()?.uid() == unsafe { libc::geteuid() },
+            connection.peer_cred()?.uid() == uid,
             "IPC peer has another UID"
         );
         Ok(connection)
     }
+}
+
+#[cfg(unix)]
+fn unix_socket_path(
+    runtime: Option<&std::ffi::OsStr>,
+    uid: u32,
+    profile: &str,
+    media: bool,
+) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf};
+
+    // Same contract as net/internal/ipc/endpoint_unix.go and ui/src/localipc.cpp.
+    const MAX_SOCKET_PATH_BYTES: usize = 103;
+    let dir = runtime
+        .map(Path::new)
+        .filter(|path| {
+            path.is_absolute()
+                && path
+                    .as_os_str()
+                    .as_bytes()
+                    .iter()
+                    .all(|b| (b' '..=b'~').contains(b))
+                && !path.components().any(|c| c == Component::ParentDir)
+        })
+        .map(|path| {
+            path.components()
+                .collect::<PathBuf>()
+                .join("nyadesk")
+                .join(profile)
+        })
+        .filter(|dir| {
+            dir.join("net-media.sock").as_os_str().as_bytes().len() <= MAX_SOCKET_PATH_BYTES
+        })
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/nyadesk-{uid}")).join(profile));
+    dir.join(if media { "net-media.sock" } else { "net.sock" })
 }
 
 #[cfg(windows)]
@@ -270,6 +303,43 @@ pub async fn handshake(
 mod tests {
     use super::*;
     use tokio::io::duplex;
+
+    #[cfg(unix)]
+    #[test]
+    fn selects_a_pair_of_short_unix_socket_paths() {
+        use std::ffi::OsStr;
+        use std::path::Path;
+
+        let profile = "p".repeat(32);
+        let exact = format!(
+            "/{}",
+            "x".repeat(103 - format!("//nyadesk/{profile}/net-media.sock").len())
+        );
+        for (runtime, dir) in [
+            (
+                "/run/user/1000/./".to_owned(),
+                format!("/run/user/1000/nyadesk/{profile}"),
+            ),
+            (exact.clone(), format!("{exact}/nyadesk/{profile}")),
+            (format!("{exact}x"), format!("/tmp/nyadesk-1000/{profile}")),
+            (
+                "relative".to_owned(),
+                format!("/tmp/nyadesk-1000/{profile}"),
+            ),
+            (
+                "/runtime/../run".to_owned(),
+                format!("/tmp/nyadesk-1000/{profile}"),
+            ),
+            ("/tmp/猫".to_owned(), format!("/tmp/nyadesk-1000/{profile}")),
+        ] {
+            for (media, name) in [(false, "net.sock"), (true, "net-media.sock")] {
+                assert_eq!(
+                    unix_socket_path(Some(OsStr::new(&runtime)), 1000, &profile, media),
+                    Path::new(&dir).join(name),
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn reads_fragmented_and_coalesced_frames() {

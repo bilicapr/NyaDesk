@@ -21,7 +21,7 @@ Status: **updated for v0.2 (backward-compatible with proto=1)**。三端（Go / 
 每种 profile 一套端点（profile 默认 `default`）：
 
 - Windows：`\\.\pipe\nyadesk-net-<profile>`（控制）、`\\.\pipe\nyadesk-net-<profile>-media`（媒体）
-- Linux：`$XDG_RUNTIME_DIR/nyadesk/<profile>/net.sock`（控制）、`net-media.sock`（媒体）
+- Linux / macOS：`$XDG_RUNTIME_DIR/nyadesk/<profile>/net.sock`（控制）、`net-media.sock`（媒体）。`XDG_RUNTIME_DIR` 应是仅含可打印 ASCII 字符、不含 `..` 路径段的绝对路径；如果未配置、不符合规则或完整媒体路径超过 103 字节，两个端点都改用 `/tmp/nyadesk-<euid>/<profile>/`。不使用 `TMPDIR`。守护进程仅在当前有效 UID 拥有的私有应用目录及其 profile 子目录下监听；Windows 命名管道不变。
 
 连接建立后客户端首先发送 `hello`（控制连接），必须收到相同 `id` 的成功响应后才可调用业务方法。每条消息的帧格式：
 
