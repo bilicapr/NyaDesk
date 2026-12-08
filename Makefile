@@ -42,7 +42,7 @@ ui: configure
 deploy: ui
 	"$(WINDEPLOYQT)" --debug --no-translations "$(BUILD_DIR)/ui/$(CONFIG)/nyadesk.exe"
 
-# Assemble dist/NyaDesk-win64.zip and dist/NyaDesk-Setup-<version>.exe.
+# Assemble dist/NyaDesk-win64-<version>.zip and dist/NyaDesk-Setup-<version>.exe.
 dist: deploy
 	cd net && $(GO) build -o ../target/debug/nyadesk-net.exe ./cmd/nyadesk-net
 	$(CARGO) build -p nyadesk-host

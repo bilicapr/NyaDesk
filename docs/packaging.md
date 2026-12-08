@@ -8,47 +8,39 @@ make dist
 
 | 文件 | 说明 |
 |---|---|
-| `dist/NyaDesk-Setup-<version>.exe` | **安装向导**（Qt Installer Framework，约 60MB） |
-| `dist/NyaDesk-win64.zip` | 便携版压缩包 |
+| `dist/NyaDesk-Setup-<version>.exe` | Windows 离线安装向导（Inno Setup） |
+| `dist/NyaDesk-win64-<version>.zip` | 便携版压缩包 |
 | `dist/NyaDesk/` | 未压缩的目录树（调试用） |
 
-### 安装向导（Qt Installer Framework）
+### Windows 安装与覆盖更新
 
-双击 `NyaDesk-Setup-0.1.0.exe` 进入标准向导：欢迎页 → 安装文件夹（默认
-`C:\Program Files\NyaDesk`，可改）→ 安装进度 → 完成（可勾选运行 NyaDesk）。
-需要管理员权限（UAC），与常见桌面软件一致。
-目录结构与常见安装包一致：主程序 `nyadesk.exe`、Qt 运行库与维护工具在根目录，
-`bin\` 下放 `nyadesk-net.exe` / `nyadesk-host.exe`；程序启动时自动拉起 bin 下的服务。
+用 Inno Setup 6.3 或更高版本的 `ISCC.exe` 编译 `scripts/installer/inno/nyadesk.iss`。若编译器不在
+`PATH` 或默认安装位置，可在 Git Bash 设置 `ISCC`：
 
-安装后提供：
-
-- 开始菜单与桌面快捷方式 `NyaDesk.lnk` → `nyadesk.exe`（主控端）
-- 开始菜单 `卸载 NyaDesk.lnk` → `NyaDeskMaintenance.exe`（卸载/更新维护工具）
-- 「应用和功能」中的 NyaDesk 卸载项
-
-- 中文界面依赖 QtIFW **4.8.1+**（4.7 不带 zh_CN 翻译）。`scripts/make-installer.sh`
-  会按版本号选最新的 QtIFW；缺失时回退到 aqt 安装 4.7（此时界面为英文）。
-- 跨平台：同一套 `scripts/installer/qifw/` 配置在 Linux 上用该平台的
-  `binarycreator` 运行，即产出 Linux 安装器（输出 `NyaDesk-Setup-<version>.run`）。
-
-命令行（无人值守）：
-
-```
-NyaDesk-Setup-0.1.0.exe --root C:/path --accept-licenses --confirm-command --default-answer install
-C:/path/NyaDeskMaintenance.exe --confirm-command purge
+```bash
+ISCC='C:/Program Files (x86)/Inno Setup 6/ISCC.exe' bash scripts/make-installer.sh
 ```
 
-注意：在 Git Bash 传参时加 `MSYS2_ARG_CONV_EXCL='*'`，避免 `/S` 一类参数被转成路径。
+- 安装包默认装到 `C:\Program Files\NyaDesk`，需要管理员权限，提供开始菜单快捷方式和「已安装的应用」卸载入口。
+- 更新时先从托盘退出 NyaDesk，再运行新安装包。不需要先卸载；之前使用自定义目录的旧版，首次迁移时请选择原目录。此后安装包自动沿用已有目录及同一个卸载登记。
+- 从 QtIFW 旧版更新时，只有新卸载登记写入成功后，才清理当前用户及系统范围中名称、发布者、安装路径和旧卸载器均匹配的历史登记。不会运行旧卸载器、清空安装目录或修改 `%APPDATA%\NyaDesk`。不要逐个点击重复旧条目的「卸载」，因为它们可能指向同一个目录。
+- Linux `.run` 仍走 `scripts/installer/qifw/`；通过 `PATH` 或 `BINARYCREATOR` 指定 QtIFW 工具。
 
-安装器配置在 `scripts/installer/qifw/`：`config/config.xml`（产品名、版本、图标、
-翻译）、`packages/org.nyadesk.app/meta/`（包描述与安装脚本：快捷方式、Linux 可执行权限）。
+可以通过命令行进行无人值守安装或卸载（默认仍需管理员权限）：
+
+```powershell
+.\NyaDesk-Setup-<version>.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+& 'C:\Program Files\NyaDesk\unins000.exe' /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+在 Git Bash 传 `/VERYSILENT` 等参数时，使用 `MSYS2_ARG_CONV_EXCL='*'` 避免路径转换。
 
 ### 图标
 
 图标源文件是仓库根目录的 `LOGO.png`，生成产物在 `ui/assets/`：
 
 - `nyadesk.ico`（9 个尺寸，16–256）：编译进 `nyadesk.exe`（`ui/app.rc`），
-  安装器应用图标（`config/nyadesk.ico`）
+  安装器应用图标
 - `nyadesk.png`（512px）：通过 `ui/resources.qrc` 作为 Qt 窗口/对话框图标；
   安装器 Linux 图标
 - `nyadesk-128.png`：安装器 Logo 配置位
@@ -74,12 +66,11 @@ make ui dist
 安装包和便携 ZIP 均不附带 `使用说明.txt`、`docs/` 或 `README.md`；文档保留在源码仓库。
 
 `make dist` 默认出 Debug 包；正式分发按 [README 的 Release 打包流程](../README.md#为非开发机打包-release-版)。
-交付时保留 `dist/NyaDesk-win64-<version>.zip`，避免后续打包覆盖同名便携包。
+交付时将安装包和便携 ZIP 一同发布到对应版本的 GitHub Release。
 
 ## 安装与首次运行
 
-安装前请从托盘退出 NyaDesk。若安装器提示不能使用已有安装目录，请先用旧版维护工具卸载，
-或把便携包解压到单独目录试用。设备身份和配置独立存放在 `%APPDATA%\NyaDesk`。
+安装前请从托盘退出 NyaDesk。只想试用时，可把便携版解压到单独目录。设备身份和配置独立存放在 `%APPDATA%\NyaDesk`。
 
 1. 运行 `NyaDesk-Setup-*.exe`，或把便携 ZIP 解压到有写权限的目录。默认安装到 Program Files 时可能触发 UAC。
 2. 首次运行 `nyadesk-net.exe` 时 Windows 防火墙会询问 UDP 入站，需允许。

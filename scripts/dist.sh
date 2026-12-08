@@ -16,7 +16,12 @@ else
 fi
 SRC_UI="build/ui/$CONFIG"
 OUT="dist/NyaDesk"
-ZIP="dist/NyaDesk-win64.zip"
+VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "[dist] invalid NyaDesk version in CMakeLists.txt" >&2
+  exit 1
+fi
+ZIP="dist/NyaDesk-win64-$VERSION.zip"
 
 for f in "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" \
          "$SRC_UI/nyadesk.exe" "$SRC_UI/nyadesk_core.dll"; do

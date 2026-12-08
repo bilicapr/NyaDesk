@@ -82,7 +82,7 @@ make server-dev
 | 构建工具 | Git for Windows（含 Git Bash）、GNU Make、Go 1.26+、CMake 3.24+；不要把 WSL 的 `bash.exe` 当作此处的 Git Bash。 |
 | Qt | Qt 6 的 **MSVC 2022 64-bit** 套件，包含 Widgets、Network、OpenGL、OpenGLWidgets、Svg 和 LinguistTools。`QTDIR` 应指向套件根目录；已有 Qt 时也可向 `make` 传入 `QT_PREFIX=...`。 |
 | FFmpeg、libclang | FFmpeg 9.1 的 Windows x64 **LGPL shared 开发包**（含 `bin/`、`include/`、`lib/`），以及供 Rust `bindgen` 使用的 `libclang.dll`。不要只下载静态版 `ffmpeg.exe`；Qt 构建也会查找对应的 FFmpeg DLL。 |
-| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm；制作安装包需要 Qt Installer Framework 的 `binarycreator`。 |
+| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm；制作 Windows 安装包需要 Inno Setup 6（`ISCC.exe`，6.3 或更高）；Linux `.run` 安装器使用 QtIFW 的 `binarycreator`。 |
 
 可用 [Windows 工具链脚本](scripts/setup-toolchain.ps1) 安装 Go、Python、CMake、Ninja、aqtinstall 和 Qt，并配置用户级 `QTDIR`。Rust、Visual Studio、GNU Make、Git Bash、FFmpeg 和 libclang 仍需自行准备。
 
@@ -141,8 +141,8 @@ NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe
 
 | 产物 | 内容 |
 | --- | --- |
-| `dist/NyaDesk-Setup-<版本>.exe` | Qt Installer Framework 离线安装包。 |
-| `dist/NyaDesk-win64.zip` | Windows x64 便携包。 |
+| `dist/NyaDesk-Setup-<版本>.exe` | Inno Setup 离线安装包。 |
+| `dist/NyaDesk-win64-<版本>.zip` | Windows x64 便携包。 |
 | `dist/NyaDesk/` | 未压缩的分发目录，便于检查文件和调试。 |
 
 ### 为非开发机打包 Release 版
@@ -158,7 +158,7 @@ CONFIG=Release bash scripts/dist.sh
 bash scripts/make-installer.sh
 ```
 
-如果使用自备的 Qt 套件，先将 `QTDIR` 指向其根目录。打包会重新生成 `dist/NyaDesk/` 和同名压缩包，分发前建议在未安装开发工具链的 Windows 机器上试运行。
+如果使用自备的 Qt 套件，先将 `QTDIR` 指向其根目录。若编译器不在默认路径，把 `ISCC` 指向 `ISCC.exe`。打包会重新生成 `dist/NyaDesk/` 和带版本号的 ZIP；将 ZIP 与安装包一同发布到 GitHub Releases。迁移旧安装和验证步骤见[打包文档](docs/packaging.md)。
 
 ## 常见问题
 
