@@ -16,6 +16,21 @@ npm run verify     # 端到端验证（需先 npm run dev）
 本地端到端联调由主仓库 NyaDesk 的 `make e2e` 驱动：脚本默认找同级的
 `../NyaDesk_SERVER`（可用 `NYADESK_SERVER_DIR` 覆盖）。
 
+单独跑 `npm run verify` 时，可以用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify`
+启动测试实例。这样使用独立测试数据，配对码过期用例也不必等待默认的五分钟。
+
+## 代码结构
+
+- `src/index.ts` 只装配 Worker 和 Durable Object 导出。`src/http/` 统一处理路由、Bearer 格式、
+  JSON 与 WebSocket 升级检查，再按设备、配对和连接分发请求。
+- `src/device/` 分别负责注册凭据、在线会话、信令校验和在线状态通知；`DeviceDO` 转接存储、RPC 和 WebSocket 事件。
+- `src/pairing/` 保存配对码规则和限流策略。代码按首位数字分片，创建与查询共用 `rate` 对象的限额。
+- `RelayDO` 只转发一对互相匹配的设备之间的二进制帧。同一设备可重连其角色，不会把另一端断开。
+
+所有 JSON 请求体以 UTF-8 字节数计，最大 64 KiB。未知路径返回 `404`；已知路径使用错误方法
+返回 `405`（含 `Allow`）；超限返回 `413`。可选的配对参数 `ttl_ms` 和 `renew` 分别接受有限数字和
+布尔值，续期时必须附上六位 `code`。
+
 ## Docker 自托管
 
 ```bash

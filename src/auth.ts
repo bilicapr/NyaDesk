@@ -1,3 +1,5 @@
+import { fail } from "./types";
+
 const BASE32 = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const DEVICE_ID = new RegExp(`^[${BASE32}]{9}$`);
 const TOKEN = new RegExp(`^Bearer ([${BASE32}]{9})\\.([A-Za-z0-9_-]{43})$`, "i");
@@ -7,10 +9,19 @@ export function isDeviceId(value: unknown): value is string {
   return typeof value === "string" && DEVICE_ID.test(value) && value.length === 9;
 }
 
-export function readBearer(request: Request): { deviceId: string; token: string } | null {
+export interface DeviceBearer {
+  deviceId: string;
+  token: string;
+}
+
+export function readBearer(request: Request): DeviceBearer | null {
   const match = TOKEN.exec(request.headers.get("Authorization") ?? "");
   if (!match || !isDeviceId(match[1])) return null;
   return { deviceId: match[1], token: `${match[1]}.${match[2]}` };
+}
+
+export function invalidDeviceToken() {
+  return fail("TOKEN_INVALID", "Missing or invalid device token", 401);
 }
 
 export function decodeBase64(value: unknown, size: number): Uint8Array<ArrayBuffer> | null {
@@ -45,8 +56,11 @@ export async function hashToken(token: string): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(token))));
 }
 
-export function tokenMatches(expected: string | undefined, actual: string): boolean {
-  return expected !== undefined && crypto.subtle.timingSafeEqual(encoder.encode(expected), encoder.encode(actual));
+export function tokenMatches(expected: unknown, actual: string): boolean {
+  if (typeof expected !== "string" || expected.length !== actual.length) return false;
+  const stored = encoder.encode(expected);
+  const presented = encoder.encode(actual);
+  return stored.byteLength === presented.byteLength && crypto.subtle.timingSafeEqual(stored, presented);
 }
 
 export async function publicKeyIdentity(publicKey: Uint8Array<ArrayBuffer>): Promise<{

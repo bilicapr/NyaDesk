@@ -37,13 +37,6 @@ export interface DeviceStatus {
   online: boolean;
 }
 
-export interface SocketSession {
-  deviceId: string;
-  sessionId: string;
-  tokenHash: string;
-  hello: boolean;
-}
-
 export type ErrorCode =
   | "AUTH_FAILED" | "TOKEN_INVALID" | "PAIR_CODE_INVALID" | "PAIR_CODE_EXPIRED" | "PAIR_CODE_TAKEN"
   | "DEVICE_OFFLINE" | "SIGNAL_REJECTED" | "RATE_LIMITED" | "PROTO_UNSUPPORTED"

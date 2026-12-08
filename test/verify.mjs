@@ -1,41 +1,14 @@
 import assert from "node:assert/strict";
 import { webcrypto } from "node:crypto";
-import http from "node:http";
-import https from "node:https";
 import { setTimeout as delay } from "node:timers/promises";
+import { api, failure, rejectedUpgrade, success, webSocketUrl } from "./support/http.mjs";
+import { verifyHttp } from "./verify_http.mjs";
+import { verifyRelay } from "./verify_relay.mjs";
 
-const base = new URL(process.env.SIGNAL_URL ?? "http://127.0.0.1:8787");
-const socketUrl = new URL("/v1/ws", base);
-socketUrl.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+const socketUrl = webSocketUrl("/v1/ws");
 const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const sockets = [];
 const acceptedPairingRequests = [];
-
-async function api(path, body, token, ip) {
-  const headers = {};
-  if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (token) headers.Authorization = `Bearer ${token}`;
-  // Tests that would otherwise exhaust the shared 30/minute IP quota can pin
-  // their own client address; miniflare honours the header for local runs.
-  if (ip) headers["CF-Connecting-IP"] = ip;
-  const response = await fetch(new URL(path, base), {
-    method: body === undefined ? "GET" : "POST", headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000),
-  });
-  assert.match(response.headers.get("Content-Type") ?? "", /^application\/json\b/);
-  return { status: response.status, body: await response.json() };
-}
-
-function success(result) {
-  assert.equal(result.status, 200, result.body.message);
-  return result.body;
-}
-
-function failure(result, status, code) {
-  assert.equal(result.status, status, result.body.message);
-  assert.equal(result.body.code, code);
-}
 
 async function identity() {
   const { publicKey, privateKey } = await webcrypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
@@ -67,31 +40,6 @@ async function register(device, name) {
   assert.equal(result.device_id, device.device_id);
   assert.equal(typeof result.device_token, "string");
   return { token: result.device_token, proof };
-}
-
-function unauthorizedUpgrade(token) {
-  return new Promise((resolve, reject) => {
-    const client = base.protocol === "https:" ? https : http;
-    const headers = {
-      Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13",
-      "Sec-WebSocket-Key": Buffer.from(webcrypto.getRandomValues(new Uint8Array(16))).toString("base64"),
-    };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    const request = client.get(new URL("/v1/ws", base), { headers, signal: AbortSignal.timeout(5000) }, async (response) => {
-      try {
-        let text = "";
-        for await (const chunk of response.setEncoding("utf8")) text += chunk;
-        resolve({ status: response.statusCode, body: JSON.parse(text) });
-      } catch (error) {
-        reject(error);
-      }
-    });
-    request.on("error", reject);
-    request.on("upgrade", (_response, socket) => {
-      socket.destroy();
-      reject(new Error("Unauthorized WebSocket unexpectedly upgraded"));
-    });
-  });
 }
 
 async function connect(token) {
@@ -174,6 +122,8 @@ async function verify() {
   assert.equal(typeof health.version, "string");
   console.log(`PASS health ${JSON.stringify(health)}`);
 
+  await verifyHttp();
+
   const [deviceA, deviceB] = await Promise.all([identity(), identity()]);
   failure(await begin(deviceA, deviceB.device_id), 400, "AUTH_FAILED");
   const wrong = success(await begin(deviceA));
@@ -188,8 +138,10 @@ async function verify() {
   failure(await create(), 401, "TOKEN_INVALID");
   failure(await lookup(undefined, "000000"), 401, "TOKEN_INVALID");
   failure(await api("/v1/token/revoke", {}), 401, "TOKEN_INVALID");
-  failure(await unauthorizedUpgrade(), 401, "TOKEN_INVALID");
+  failure(await rejectedUpgrade("/v1/ws"), 401, "TOKEN_INVALID");
   console.log("PASS Bearer required for pairings, revoke and WebSocket upgrade");
+
+  await verifyRelay(deviceA, deviceB, aToken, bToken);
 
   const first = success(await create(aToken));
   assert.match(first.code, /^\d{6}$/);
@@ -276,7 +228,7 @@ async function verify() {
   assert.deepEqual(success(await api("/v1/token/revoke", {}, bToken)), { ok: true });
   assert.equal(await b.closeCode(), 1008);
   await presenceFrom(a, deviceB.device_id, false);
-  failure(await unauthorizedUpgrade(bToken), 401, "TOKEN_INVALID");
+  failure(await rejectedUpgrade("/v1/ws", bToken), 401, "TOKEN_INVALID");
   failure(await create(bToken), 401, "TOKEN_INVALID");
   console.log("PASS revoked token closes existing WebSocket and new upgrade returns 401");
 
@@ -294,6 +246,7 @@ async function verify() {
   for (let i = 0; i < 3; i++) rateTokens.push((await register(await identity(), `Rate ${i}`)).token);
   for (let i = 0; i < 10; i++) success(await create(rateTokens[0]));
   failure(await create(rateTokens[0]), 429, "RATE_LIMITED");
+  failure(await lookup(rateTokens[0], "invalid"), 429, "RATE_LIMITED");
   for (let i = 0; i < 10; i++) success(await create(rateTokens[1]));
   const available = 30 - acceptedPairingRequests.filter((time) => time > Date.now() - 60_000).length;
   assert.ok(available >= 0 && available < 10);
@@ -330,7 +283,14 @@ async function verify() {
   assert.ok(clampedLow.expires_at - Date.now() >= 55_000, "tiny ttl should clamp up to one minute");
   const clampedHigh = success(await pairingRequest("/v1/pairings", { ttl_ms: 30 * 24 * 60 * 60_000 }, customDevice.token, customIp));
   assert.ok(clampedHigh.expires_at - Date.now() <= 24 * 60 * 60_000 + 6 * 60_000, "huge ttl should clamp to a day");
-  console.log("PASS pairing TTL clamps to [1 minute, 24 hours]");
+  console.log("PASS pairing TTL clamps to [1 minute, 24 hours + grace]");
+
+  const customRequest = (body) => pairingRequest("/v1/pairings", body, customDevice.token, customIp);
+  failure(await customRequest({ code: "abc" }), 400, "PAIR_CODE_INVALID");
+  failure(await customRequest({ ttl_ms: "120000" }), 400, "SIGNAL_REJECTED");
+  failure(await customRequest({ renew: "true" }), 400, "SIGNAL_REJECTED");
+  failure(await customRequest({ renew: true }), 400, "PAIR_CODE_INVALID");
+  console.log("PASS malformed custom pairing options are rejected");
 }
 
 try {
