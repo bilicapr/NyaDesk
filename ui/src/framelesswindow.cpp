@@ -168,18 +168,19 @@ private:
     HWND m_hwnd;
 };
 
-// Windows 11 draws a 1px DWM outline around a WS_THICKFRAME window. The
-// documented DWMWA_COLOR_NONE value is supposed to hide it, but builds that
-// also let WM_NCCALCSIZE swallow the whole non-client area ignore that value
-// and keep the grey ring around the light UI. Painting the outline in the
-// window background colour hides it just as well on those builds, and the
-// rounded corners and the drop shadow survive either way.
+// Windows 11 draws a 1px DWM outline around a WS_THICKFRAME window. Use the
+// documented DWMWA_COLOR_NONE value to suppress it while preserving the
+// rounded corners and drop shadow. DWM expects applications to apply their
+// border policy again when the window activation state changes.
 void applyDwmFrameAttributes(HWND hwnd) {
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFE
 #endif
 #ifndef DWMWA_NCRENDERING_POLICY
 #define DWMWA_NCRENDERING_POLICY 2
@@ -195,7 +196,7 @@ void applyDwmFrameAttributes(HWND hwnd) {
     qInfo().nospace() << "[dwm] apply #" << applyCount
                       << " set DWMWA_WINDOW_CORNER_PREFERENCE(33)=" << preference
                       << " hr=" << hexValue(static_cast<quint32>(cornerResult), 8);
-    const DWORD borderColor = RGB(0xff, 0xff, 0xff);
+    const DWORD borderColor = DWMWA_COLOR_NONE;
     const HRESULT borderResult =
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
     qInfo().nospace() << "[dwm] apply #" << applyCount << " set DWMWA_BORDER_COLOR(34)="
@@ -570,10 +571,13 @@ void FramelessWindow::changeEvent(QEvent *event) {
             QColor(0x3c, 0x40, 0x48), 13));
     }
 #ifdef Q_OS_WIN
-    // Maximising and restoring rebuilds the DWM frame, which drops the
-    // attributes set in showEvent.
-    if (event->type() == QEvent::WindowStateChange && m_dwmRounded)
+    // Maximising/restoring rebuilds the DWM frame. Activation changes also
+    // make DWM choose its active/inactive border, so reapply COLOR_NONE for
+    // both transitions to keep the frame invisible after the window loses focus.
+    if (m_dwmRounded && (event->type() == QEvent::WindowStateChange ||
+                         event->type() == QEvent::ActivationChange)) {
         applyDwmFrameAttributes(reinterpret_cast<HWND>(winId()));
+    }
 #endif
     QMainWindow::changeEvent(event);
 }
@@ -669,6 +673,13 @@ bool FramelessWindow::nativeEvent(const QByteArray &eventType, void *message,
 #ifdef Q_OS_WIN
     if (eventType == "windows_generic_MSG") {
         auto *msg = static_cast<MSG *>(message);
+        if (msg->message == WM_NCACTIVATE && !IsIconic(msg->hwnd)) {
+            // Win32 can draw a classic WS_THICKFRAME on activation even when
+            // DWM's outline is hidden. Update the active state without painting
+            // over our custom frame. Leave minimized windows on the default path.
+            *result = DefWindowProcW(msg->hwnd, WM_NCACTIVATE, msg->wParam, -1);
+            return true;
+        }
         // Trace first, then handle exactly as before.
         switch (msg->message) {
         case WM_NCCALCSIZE:

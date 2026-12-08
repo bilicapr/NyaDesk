@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "nyadesk-core"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "ffmpeg-sys-next",
  "kodecs-nvenc",
@@ -421,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "nyadesk-host"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "clap",
