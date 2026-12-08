@@ -25,24 +25,22 @@ trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/headers"
 # Keep one canonical public C interface for both JNI and Swift.
 cp "$repo/app/src/main/cpp/include/nyadesk_net.h" "$repo/ios/interop/module.modulemap" "$stage/headers/"
-cat > "$stage/clang-ios" <<'CC_WRAPPER'
-#!/bin/bash
-exec xcrun --sdk "$NYA_IOS_SDK" clang -target "$NYA_IOS_TARGET" -isysroot "$NYA_IOS_SYSROOT" "$@"
-CC_WRAPPER
-chmod +x "$stage/clang-ios"
 
 for sdk in iphoneos iphonesimulator; do
     target="arm64-apple-ios$min_ios"
     if [[ $sdk == iphonesimulator ]]; then target="$target-simulator"; fi
     sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
+    clang=$(xcrun --sdk "$sdk" --find clang)
+    # Put the target in Go's build inputs so the two arm64 slices cannot share cached cgo objects.
+    sdk_flags="-target $target -isysroot \"$sysroot\""
     slice="$stage/$sdk"
     mkdir "$slice"
     archive="$slice/libnyadesk_net.a"
 
     printf 'Building Go engine for %s (%s)\n' "$sdk" "$target"
     env GOOS=ios GOARCH=arm64 CGO_ENABLED=1 GOWORK=off DARWIN_SDK="$sdk" \
-        CC="\"$stage/clang-ios\"" NYA_IOS_SDK="$sdk" NYA_IOS_TARGET="$target" NYA_IOS_SYSROOT="$sysroot" \
-        CGO_LDFLAGS='-framework CoreFoundation -framework Security' \
+        CC="\"$clang\"" CGO_CFLAGS="$sdk_flags" \
+        CGO_LDFLAGS="$sdk_flags -framework CoreFoundation -framework Security" \
         go -C "$net_dir" build -mod=readonly -trimpath -buildmode=c-archive -o "$archive" ./mobile/capi
 
     # This tests the actual Swift import and link, not just the archive format.
