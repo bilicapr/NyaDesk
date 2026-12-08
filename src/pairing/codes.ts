@@ -12,7 +12,7 @@ export interface PairingOptions {
 }
 
 export function isPairingCode(value: unknown): value is string {
-  return typeof value === "string" && /^[0-9]{6}$/.test(value);
+  return typeof value === "string" && value.length === 6 && /^[A-Za-z0-9]{6}$/.test(value);
 }
 
 export function defaultPairingTtl(config: string | undefined): number {

@@ -19,14 +19,14 @@ function pairingRoute(handle: (env: Env, deviceId: string, body: JsonObject) => 
 
 export const createPairing = pairingRoute(async (env, deviceId, { code, ttl_ms: ttlMs, renew }) => {
   if ((code !== undefined && !isPairingCode(code)) || (renew === true && code === undefined)) {
-    return respond(fail("PAIR_CODE_INVALID", "Custom pairing code must be six digits", 400));
+    return respond(fail("PAIR_CODE_INVALID", "Custom pairing code must contain six ASCII letters or digits", 400));
   }
   if ((ttlMs !== undefined && (typeof ttlMs !== "number" || !Number.isFinite(ttlMs))) ||
       (renew !== undefined && typeof renew !== "boolean")) {
     return respond(fail("SIGNAL_REJECTED", "Invalid pairing options", 400));
   }
 
-  // Both operations use the code's first digit, so a lookup only needs one shard.
+  // Both operations use the code's first character. Numeric codes keep their existing shards.
   const shard = code?.[0] ?? pickPairingShard();
   return respond(await env.PAIRING_DO.getByName(`shard-${shard}`).create(deviceId, shard, { code, ttlMs, renew }));
 });

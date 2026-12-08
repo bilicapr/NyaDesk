@@ -260,13 +260,22 @@ async function verify() {
   const customIp = "198.51.100.42";
   const customIdentity = await identity();
   const customDevice = await register(customIdentity, "Custom");
-  const customCode = String(400000 + Math.floor(Math.random() * 100000));
+  const customReader = await register(await identity(), "Custom code reader");
+  const suffix = String(Math.floor(Math.random() * 10_000)).padStart(4, "0");
+  const customCode = `aB${suffix}`;
   const custom = success(await pairingRequest("/v1/pairings", { code: customCode, ttl_ms: 3_600_000 }, customDevice.token, customIp));
   assert.equal(custom.code, customCode);
   assert.ok(custom.expires_at > Date.now() + 3_000_000, "custom code should outlive the five-minute default");
-  assert.equal(success(await lookup(aToken, customCode, customIp)).device_id, customIdentity.device_id);
-  assert.equal(success(await lookup(aToken, customCode, customIp)).device_id, customIdentity.device_id);
-  console.log("PASS custom pairing code survives repeat lookups with a long TTL");
+  assert.equal(success(await lookup(customReader.token, customCode, customIp)).device_id, customIdentity.device_id);
+  assert.equal(success(await lookup(customReader.token, customCode, customIp)).device_id, customIdentity.device_id);
+  failure(await lookup(customReader.token, `ab${suffix}`, customIp), 404, "PAIR_CODE_INVALID");
+  const upperCode = `Ab${suffix}`;
+  assert.equal(success(await pairingRequest("/v1/pairings", { code: upperCode }, customDevice.token, customIp)).code, upperCode);
+  const digitFirst = `2a${suffix}`;
+  assert.equal(success(await pairingRequest("/v1/pairings", { code: digitFirst }, customDevice.token, customIp)).code, digitFirst);
+  assert.equal(success(await lookup(customReader.token, upperCode, customIp)).device_id, customIdentity.device_id);
+  assert.equal(success(await lookup(customReader.token, digitFirst, customIp)).device_id, customIdentity.device_id);
+  console.log("PASS reusable custom pairing codes preserve case in both letter and numeric shards");
 
   // Renewing keeps the same one-time code alive and never resurrects a code a
   // successful pairing already consumed.
@@ -285,8 +294,15 @@ async function verify() {
   assert.ok(clampedHigh.expires_at - Date.now() <= 24 * 60 * 60_000 + 6 * 60_000, "huge ttl should clamp to a day");
   console.log("PASS pairing TTL clamps to [1 minute, 24 hours + grace]");
 
-  const customRequest = (body) => pairingRequest("/v1/pairings", body, customDevice.token, customIp);
+  const invalidIp = "198.51.100.43";
+  const invalidDevice = await register(await identity(), "Invalid custom options");
+  const invalidReader = await register(await identity(), "Invalid code reader");
+  const customRequest = (body) => pairingRequest("/v1/pairings", body, invalidDevice.token, invalidIp);
   failure(await customRequest({ code: "abc" }), 400, "PAIR_CODE_INVALID");
+  for (const code of ["ab-cd1", "Ａb1234", "aB1234\n", "abcdef7"]) {
+    failure(await pairingRequest("/v1/pairings", { code }, invalidDevice.token, invalidIp), 400, "PAIR_CODE_INVALID");
+    failure(await lookup(invalidReader.token, code, invalidIp), 404, "PAIR_CODE_INVALID");
+  }
   failure(await customRequest({ ttl_ms: "120000" }), 400, "SIGNAL_REJECTED");
   failure(await customRequest({ renew: "true" }), 400, "SIGNAL_REJECTED");
   failure(await customRequest({ renew: true }), 400, "PAIR_CODE_INVALID");

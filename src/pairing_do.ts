@@ -54,7 +54,9 @@ export class PairingDO extends DurableObject<Env> {
   ): Promise<Result<{ code: string; expires_at: number }>> {
     const expires_at = Date.now() + pairingTtl(options.ttlMs, this.ttlMs);
     const fixed = options.code;
-    if (!/^[0-9]$/.test(shard) || (fixed !== undefined && (!isPairingCode(fixed) || fixed[0] !== shard))) {
+    // Generated codes still use the original numeric shards. Fixed codes can
+    // also use letter shards; their exact case is part of the SQLite key.
+    if (fixed === undefined ? !/^[0-9]$/.test(shard) : !isPairingCode(fixed) || fixed[0] !== shard) {
       return fail("PAIR_CODE_INVALID", "Invalid pairing code or shard", 400);
     }
     const result = this.ctx.storage.transactionSync(() => {

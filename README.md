@@ -24,7 +24,7 @@ npm run verify     # 端到端验证（需先 npm run dev）
 - `src/index.ts` 只装配 Worker 和 Durable Object 导出。`src/http/` 统一处理路由、Bearer 格式、
   JSON 与 WebSocket 升级检查，再按设备、配对和连接分发请求。
 - `src/device/` 分别负责注册凭据、在线会话、信令校验和在线状态通知；`DeviceDO` 转接存储、RPC 和 WebSocket 事件。
-- `src/pairing/` 保存配对码规则和限流策略。代码按首位数字分片，创建与查询共用 `rate` 对象的限额。
+- `src/pairing/` 保存配对码规则和限流策略。验证码按首字符分片，创建与查询共用 `rate` 对象的限额。自动生成的临时码仍为 6 位数字；自定义码支持 6 位 ASCII 英文字母或数字，区分大小写。
 - `RelayDO` 只转发一对互相匹配的设备之间的二进制帧。同一设备可重连其角色，不会把另一端断开。
 
 所有 JSON 请求体以 UTF-8 字节数计，最大 64 KiB。未知路径返回 `404`；已知路径使用错误方法
