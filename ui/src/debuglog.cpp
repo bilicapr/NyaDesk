@@ -191,15 +191,41 @@ QString DebugLog::stripAnsi(const QString &s) {
 }
 
 QString DebugLog::detectLevel(const QString &line) {
-    if (line.contains(QStringLiteral(" ERROR ")) || line.contains(QStringLiteral("level=ERROR")) ||
-        line.contains(QStringLiteral(" ERR ")) || line.contains(QStringLiteral("failed"), Qt::CaseInsensitive))
+    // An explicit level field wins: slog "level=INFO" and tracing " INFO "
+    // already carry the real severity, so keywords like "dropped" in the
+    // message text must not reclassify the line.
+    static const QRegularExpression kLevelRe(
+        QStringLiteral("\\blevel=(TRACE|DEBUG|INFO|WARN|WARNING|ERROR)\\b"));
+    const QRegularExpressionMatch levelMatch = kLevelRe.match(line);
+    if (levelMatch.hasMatch()) {
+        const QString level = levelMatch.captured(1).toUpper();
+        if (level == QLatin1String("TRACE") || level == QLatin1String("DEBUG"))
+            return QStringLiteral("DEBUG");
+        if (level == QLatin1String("INFO"))
+            return QStringLiteral("INFO");
+        if (level == QLatin1String("WARN") || level == QLatin1String("WARNING"))
+            return QStringLiteral("WARN");
         return QStringLiteral("ERR");
-    if (line.contains(QStringLiteral(" WARN ")) || line.contains(QStringLiteral("level=WARN")) ||
-        line.contains(QStringLiteral("dropped"), Qt::CaseInsensitive) ||
+    }
+    // tracing_subscriber pads the level with spaces: " INFO ", " WARN " ...
+    if (line.contains(QStringLiteral(" ERROR ")))
+        return QStringLiteral("ERR");
+    if (line.contains(QStringLiteral(" WARN ")))
+        return QStringLiteral("WARN");
+    if (line.contains(QStringLiteral(" DEBUG ")) || line.contains(QStringLiteral(" TRACE ")))
+        return QStringLiteral("DEBUG");
+    if (line.contains(QStringLiteral(" INFO ")))
+        return QStringLiteral("INFO");
+    // Expected fallbacks (no NVENC on this box) are not errors.
+    if (line.contains(QStringLiteral("unavailable"), Qt::CaseInsensitive) ||
+        line.contains(QStringLiteral("falling back"), Qt::CaseInsensitive))
+        return QStringLiteral("WARN");
+    if (line.contains(QStringLiteral("failed"), Qt::CaseInsensitive) ||
+        line.contains(QStringLiteral("error"), Qt::CaseInsensitive))
+        return QStringLiteral("ERR");
+    if (line.contains(QStringLiteral("dropped"), Qt::CaseInsensitive) ||
         line.contains(QStringLiteral("expired"), Qt::CaseInsensitive))
         return QStringLiteral("WARN");
-    if (line.contains(QStringLiteral(" DEBUG ")) || line.contains(QStringLiteral("level=DEBUG")))
-        return QStringLiteral("DEBUG");
     return QStringLiteral("INFO");
 }
 

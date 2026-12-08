@@ -20,7 +20,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.2"
+const version = "0.2.3"
 
 func main() {
 	if err := run(); err != nil {
