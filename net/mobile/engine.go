@@ -1,0 +1,1251 @@
+// Package mobile provides an in-process, platform-neutral facade over
+// nyadesk/net for mobile targets (Android / iOS) without OS-specific IPC
+// transports (such as Windows named pipes or Unix domain sockets).
+//
+// A single Engine instance supports both the controller ("ui") and host
+// ("host") roles simultaneously inside the mobile application process.
+package mobile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand/v2"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"nyadesk/net/internal/config"
+	"nyadesk/net/internal/device"
+	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/punch"
+	"nyadesk/net/internal/quicx"
+	"nyadesk/net/internal/session"
+	"nyadesk/net/internal/signal"
+)
+
+const (
+	// Version matches the desktop nyadesk-net daemon version.
+	Version = "0.2.2"
+
+	// RoleUI is the controller / viewer role.
+	RoleUI = ipc.UI
+	// RoleHost is the be-controlled host role.
+	RoleHost = ipc.Host
+
+	eventQueueCap = 256
+	videoQueueCap = 8
+	inputQueueCap = 256
+)
+
+// Config configures a mobile Engine instance.
+type Config struct {
+	// DataDir is the writable app-private directory where device.json,
+	// settings.json, and peers.json are stored. Required.
+	DataDir string `json:"data_dir"`
+
+	// DeviceName is the human-readable name advertised to signaling and peers.
+	DeviceName string `json:"device_name,omitempty"`
+
+	// Platform is the OS identifier sent to signaling (e.g. "android").
+	// Defaults to runtime.GOOS.
+	Platform string `json:"platform,omitempty"`
+
+	// FriendlyPlatform is the display platform sent in session offers
+	// (e.g. "Android"). Derived from Platform if omitted.
+	FriendlyPlatform string `json:"friendly_platform,omitempty"`
+
+	// ServerURL optionally overrides the stored signaling server URL on startup.
+	ServerURL string `json:"server_url,omitempty"`
+
+	// ListenPort is the local UDP port for QUIC/STUN/punching (0 = ephemeral).
+	ListenPort int `json:"listen_port,omitempty"`
+
+	// DisableSignal disables background signaling registration and WebSocket
+	// connection (intended for offline unit tests).
+	DisableSignal bool `json:"disable_signal,omitempty"`
+
+	// SessionPassword is an optional static password required for incoming host
+	// sessions.
+	SessionPassword string `json:"session_password,omitempty"`
+
+	// LogLevel controls slog verbosity ("debug", "info", "warn", "error").
+	// Defaults to "info".
+	LogLevel string `json:"log_level,omitempty"`
+
+	// LogWriter optionally overrides slog output destination (defaults to os.Stderr).
+	LogWriter io.Writer `json:"-"`
+}
+
+// Callbacks receives asynchronous events, incoming video frames (controller),
+// and incoming input events (host) from the Engine.
+//
+// All callbacks are invoked on dedicated background goroutines (never while
+// holding Engine or session.Manager locks), so implementations may safely call
+// back into Engine methods without deadlocking. No callback is invoked after
+// Engine.Close returns.
+type Callbacks interface {
+	// OnEvent delivers a protocol.md §2.1 control event.
+	// role is "ui", "host", or "" (broadcast to both roles).
+	// event is the event name (e.g. "session.state", "session.incoming",
+	// "session.approved", "session.permission", "session.stats",
+	// "session.net_feedback", "session.control", "pairing.updated",
+	// "device.status", "device.online", "network.changed", "error").
+	OnEvent(role, event string, dataJSON []byte)
+
+	// OnVideoFrame delivers an incoming video frame for the controller ("ui")
+	// role. frame uses protocol.md §2.3 binary format: 30-byte LE header +
+	// Annex-B NAL payload.
+	OnVideoFrame(frame []byte)
+
+	// OnInputEvent delivers an incoming input event for the host ("host") role.
+	// eventJSON uses protocol.md §2.2 JSON format:
+	// {"session_id":"...","event":{...}}.
+	OnInputEvent(eventJSON []byte)
+}
+
+// CallbackFuncs is a convenience implementation of Callbacks using function fields.
+type CallbackFuncs struct {
+	Event      func(role, event string, dataJSON []byte)
+	VideoFrame func(frame []byte)
+	InputEvent func(eventJSON []byte)
+}
+
+func (c CallbackFuncs) OnEvent(role, event string, dataJSON []byte) {
+	if c.Event != nil {
+		c.Event(role, event, dataJSON)
+	}
+}
+
+func (c CallbackFuncs) OnVideoFrame(frame []byte) {
+	if c.VideoFrame != nil {
+		c.VideoFrame(frame)
+	}
+}
+
+func (c CallbackFuncs) OnInputEvent(eventJSON []byte) {
+	if c.InputEvent != nil {
+		c.InputEvent(eventJSON)
+	}
+}
+
+type eventItem struct {
+	role  string
+	event string
+	data  []byte
+}
+
+// CallEnvelope is the JSON response envelope returned by CallJSON.
+type CallEnvelope struct {
+	OK     bool       `json:"ok"`
+	Result any        `json:"result,omitempty"`
+	Error  *ipc.Fault `json:"error,omitempty"`
+}
+
+var pairingCodeRe = regexp.MustCompile(`^[0-9]{6}$`)
+
+// Engine runs the full NyaDesk Go network stack in-process for mobile clients.
+type Engine struct {
+	ctx              context.Context
+	cancel           context.CancelFunc
+	dir              string
+	name             string
+	platform         string
+	friendlyPlatform string
+	id               *device.Identity
+	log              *slog.Logger
+	enableSignal     bool
+	cb               Callbacks
+
+	sockets   punch.Sockets
+	transport *quicx.Transport
+	sessions  atomic.Pointer[session.Manager]
+
+	uiActive   atomic.Bool
+	hostActive atomic.Bool
+
+	signalDone    chan struct{}
+	reload        chan struct{}
+	rotatePairing chan struct{}
+
+	eventOut    chan eventItem
+	videoOut    chan []byte
+	inputOut    chan []byte
+	mouseMu     sync.Mutex
+	latestMouse []byte
+	mouseNotify chan struct{}
+
+	bgWG      sync.WaitGroup
+	closeOnce sync.Once
+
+	mu               sync.Mutex
+	cfg              config.Settings
+	client           *signal.Client
+	pins             map[string]map[string]string // signaling origin -> device ID -> pubkey fingerprint
+	pairingCode      string
+	pairingExpires   int64
+	customRegistered string
+}
+
+// Start creates and starts an in-process NyaDesk network engine.
+func Start(cfg Config, cb Callbacks) (*Engine, error) {
+	if strings.TrimSpace(cfg.DataDir) == "" {
+		return nil, errors.New("data_dir is required")
+	}
+	if cfg.ListenPort < 0 || cfg.ListenPort > 65535 {
+		return nil, errors.New("invalid listen_port")
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+
+	level := slog.LevelInfo
+	if cfg.LogLevel != "" {
+		if err := level.UnmarshalText([]byte(cfg.LogLevel)); err != nil {
+			return nil, fmt.Errorf("invalid log_level: %w", err)
+		}
+	}
+	logOut := cfg.LogWriter
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+	log := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: level}))
+
+	settings, err := config.Load(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+	if strings.TrimSpace(cfg.ServerURL) != "" {
+		settings.ServerURL = strings.TrimRight(strings.TrimSpace(cfg.ServerURL), "/")
+	}
+	settings.ServerURL = strings.TrimRight(settings.ServerURL, "/")
+	if err := settings.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid settings: %w", err)
+	}
+
+	name := strings.TrimSpace(cfg.DeviceName)
+	if name == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			name = h
+		} else {
+			name = "NyaDesk-Mobile"
+		}
+	}
+	platform := strings.TrimSpace(cfg.Platform)
+	if platform == "" {
+		platform = runtime.GOOS
+	}
+	friendly := strings.TrimSpace(cfg.FriendlyPlatform)
+	if friendly == "" {
+		friendly = resolveFriendlyPlatform(platform)
+	}
+
+	id, err := device.Load(cfg.DataDir)
+	if err != nil {
+		return nil, fmt.Errorf("load device identity: %w", err)
+	}
+
+	pins := make(map[string]map[string]string)
+	if b, err := os.ReadFile(filepath.Join(cfg.DataDir, "peers.json")); err == nil {
+		if err := json.Unmarshal(b, &pins); err != nil {
+			return nil, fmt.Errorf("load peers.json: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read peers.json: %w", err)
+	}
+	if pins == nil {
+		pins = make(map[string]map[string]string)
+	}
+
+	if cb == nil {
+		cb = CallbackFuncs{}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	e := &Engine{
+		ctx:              ctx,
+		cancel:           cancel,
+		dir:              cfg.DataDir,
+		name:             name,
+		platform:         platform,
+		friendlyPlatform: friendly,
+		id:               id,
+		log:              log,
+		enableSignal:     !cfg.DisableSignal,
+		cb:               cb,
+		signalDone:       make(chan struct{}),
+		reload:           make(chan struct{}, 1),
+		rotatePairing:    make(chan struct{}, 1),
+		eventOut:         make(chan eventItem, eventQueueCap),
+		videoOut:         make(chan []byte, videoQueueCap),
+		inputOut:         make(chan []byte, inputQueueCap),
+		mouseNotify:      make(chan struct{}, 1),
+		cfg:              settings,
+		pins:             pins,
+	}
+	e.uiActive.Store(true)
+	e.hostActive.Store(false)
+
+	sockets, err := punch.Open(cfg.ListenPort)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("open UDP sockets: %w", err)
+	}
+	e.sockets = sockets
+
+	transport, err := quicx.New(ctx, sockets, id)
+	if err != nil {
+		cancel()
+		sockets.Close()
+		return nil, fmt.Errorf("start QUIC transport: %w", err)
+	}
+	e.transport = transport
+
+	sm := session.New(ctx, sockets, transport, id, e, log, cfg.SessionPassword)
+	e.sessions.Store(sm)
+
+	// Start dispatcher loops before signaling/sessions so callbacks are ready immediately.
+	e.bgWG.Add(3)
+	go e.eventDispatchLoop()
+	go e.videoDispatchLoop()
+	go e.inputDispatchLoop()
+
+	if e.enableSignal {
+		// Pre-warm STUN mappings asynchronously so the first connection does not stall.
+		sockets.WarmSTUN(ctx, settings.STUN)
+		e.bgWG.Add(2)
+		go e.pairingLoop()
+		go e.watchNetwork()
+	}
+	go e.signaling()
+
+	log.Info("nyadesk mobile engine ready",
+		"device_id", id.ID,
+		"platform", platform,
+		"udp4", sockets.IPv4 != nil,
+		"udp6", sockets.IPv6 != nil,
+	)
+	return e, nil
+}
+
+// Close shuts down signaling, active sessions, QUIC listeners, UDP sockets, and
+// callback dispatchers cleanly. After Close returns, no further callbacks are
+// invoked.
+func (e *Engine) Close() {
+	if e == nil {
+		return
+	}
+	e.closeOnce.Do(func() {
+		e.cancel()
+		<-e.signalDone
+		if sm := e.sessions.Load(); sm != nil {
+			sm.Close()
+		}
+		if e.transport != nil {
+			e.transport.Close()
+		}
+		e.sockets.Close()
+		e.bgWG.Wait()
+	})
+}
+
+// DeviceID returns the local 9-character Base32 device ID.
+func (e *Engine) DeviceID() string {
+	return e.id.ID
+}
+
+// Fingerprint returns the lowercase hex SHA-256 of the local Ed25519 public key.
+func (e *Engine) Fingerprint() string {
+	return e.id.Fingerprint
+}
+
+// DisconnectRole terminates all active sessions belonging to role ("ui" or "host")
+// and releases any pressed keys/buttons cleanly.
+func (e *Engine) DisconnectRole(role string) {
+	if e == nil {
+		return
+	}
+	if sm := e.sessions.Load(); sm != nil {
+		sm.Disconnected(role)
+	}
+}
+
+// NotifyVideoDropped signals that the controller decoder dropped a video frame
+// (frame must start with the 30-byte LE protocol.md §2.3 header) so the session
+// manager awaits the next IDR and sends a debounced force_idr control request.
+func (e *Engine) NotifyVideoDropped(frame []byte) {
+	if e == nil || len(frame) < ipc.VideoHeader {
+		return
+	}
+	if sm := e.sessions.Load(); sm != nil {
+		sm.VideoDropped(RoleUI, frame)
+	}
+}
+
+// SetRoleActive updates whether the local "ui" or "host" role is active.
+// Used for incoming offer approval policy and background pairing code refresh.
+// Deactivating the "host" role also disconnects any active host sessions.
+func (e *Engine) SetRoleActive(role string, active bool) {
+	switch role {
+	case RoleUI:
+		e.uiActive.Store(active)
+	case RoleHost:
+		prev := e.hostActive.Swap(active)
+		if prev && !active {
+			e.DisconnectRole(RoleHost)
+		}
+	}
+	if active {
+		e.mu.Lock()
+		client := e.client
+		pairCode := e.pairingCode
+		cfg := e.cfg
+		e.mu.Unlock()
+		if pairCode == "" && client != nil && client.Connected() && (role == RoleUI || (role == RoleHost && cfg.AutoAccept)) {
+			e.triggerPairingRotate()
+		}
+	}
+}
+
+// NotifyNetworkChanged should be invoked by Android ConnectivityManager when
+// the active network changes (Wi-Fi <-> cellular, VPN toggle, IP change).
+// It invalidates stale STUN mappings, warms fresh STUN bindings, kicks an
+// immediate signaling reconnect, and emits a "network.changed" event.
+func (e *Engine) NotifyNetworkChanged() {
+	if e == nil || e.ctx.Err() != nil {
+		return
+	}
+	e.log.Info("network change notified; refreshing STUN and signaling")
+	e.sockets.InvalidateSTUNCache()
+	e.mu.Lock()
+	stunServers := append([]string(nil), e.cfg.STUN...)
+	client := e.client
+	e.mu.Unlock()
+	if e.enableSignal {
+		e.sockets.WarmSTUN(e.ctx, stunServers)
+	}
+	if client != nil {
+		client.ReconnectNow()
+	}
+	e.Event("", "network.changed", map[string]any{"ok": true})
+}
+
+// SendVideoFrame enqueues an encoded video frame from the local Android Host
+// (30-byte LE protocol.md §2.3 header + Annex-B NAL) to the matching connected
+// host session. Copies frame so the caller may immediately reuse the buffer.
+func (e *Engine) SendVideoFrame(frame []byte) bool {
+	if e == nil || len(frame) < ipc.VideoHeader || len(frame) >= ipc.MaxFrame {
+		return false
+	}
+	cp := make([]byte, len(frame))
+	copy(cp, frame)
+	return e.SendVideoFrameOwned(cp)
+}
+
+// SendVideoFrameOwned enqueues an encoded video frame taking ownership of frame
+// without an extra copy. Callers must not mutate frame after calling this.
+func (e *Engine) SendVideoFrameOwned(frame []byte) bool {
+	if e == nil || len(frame) < ipc.VideoHeader || len(frame) >= ipc.MaxFrame {
+		return false
+	}
+	sm := e.sessions.Load()
+	if sm == nil {
+		return false
+	}
+	sm.Frame(RoleHost, ipc.Video, frame)
+	return true
+}
+
+// SendInput sends a protocol.md §2.2 input event JSON frame
+// (`{"session_id":"...","event":{...}}`) from the local Android Controller
+// ("ui") to the remote host.
+func (e *Engine) SendInput(eventJSON []byte) bool {
+	if e == nil || len(eventJSON) == 0 || len(eventJSON) > ipc.MaxControl {
+		return false
+	}
+	sm := e.sessions.Load()
+	if sm == nil {
+		return false
+	}
+	sm.Frame(RoleUI, ipc.Input, eventJSON)
+	return true
+}
+
+// CallJSON executes a protocol.md §2.1 RPC method and returns a marshaled
+// CallEnvelope (`{"ok":true,"result":...}` or `{"ok":false,"error":{...}}`).
+func (e *Engine) CallJSON(ctx context.Context, role, method string, paramsJSON []byte) []byte {
+	if ctx == nil {
+		ctx = e.ctx
+	}
+	res, fault := e.Call(ctx, role, method, json.RawMessage(paramsJSON))
+	var env CallEnvelope
+	if fault != nil {
+		env = CallEnvelope{OK: false, Error: fault}
+	} else {
+		env = CallEnvelope{OK: true, Result: res}
+	}
+	b, err := json.Marshal(env)
+	if err != nil {
+		return []byte(`{"ok":false,"error":{"code":"INTERNAL","message":"failed to encode response"}}`)
+	}
+	return b
+}
+
+// Call executes a protocol.md §2.1 control RPC method in-process, matching
+// desktop cmd/nyadesk-net/daemon.go semantics.
+func (e *Engine) Call(ctx context.Context, role, method string, params json.RawMessage) (any, *ipc.Fault) {
+	if e == nil || e.ctx.Err() != nil {
+		return nil, &ipc.Fault{Code: "DEVICE_OFFLINE", Message: "engine is stopped"}
+	}
+	if ctx == nil {
+		ctx = e.ctx
+	}
+	e.mu.Lock()
+	client, cfg, pairCode, pairExp := e.client, e.cfg, e.pairingCode, e.pairingExpires
+	e.mu.Unlock()
+
+	f := func(code string, err error) (any, *ipc.Fault) {
+		return nil, &ipc.Fault{Code: code, Message: err.Error()}
+	}
+	fail := func(code, message string) (any, *ipc.Fault) { return f(code, errors.New(message)) }
+	success := struct{}{}
+
+	switch method {
+	case "hello", "device.info":
+		if method == "hello" && (role == RoleUI || role == "" || (role == RoleHost && cfg.AutoAccept)) && pairCode == "" && client != nil && client.Connected() {
+			e.triggerPairingRotate()
+		}
+		result := map[string]any{
+			"device_id":        e.id.ID,
+			"name":             e.name,
+			"platform":         e.platform,
+			"version":          Version,
+			"server_connected": client != nil && client.Connected(),
+		}
+		if method == "device.info" {
+			result["server_url"] = cfg.ServerURL
+			result["stun"] = cfg.STUN
+			result["auto_accept"] = cfg.AutoAccept
+			result["allow_control"] = cfg.AllowControl
+			result["fps"] = cfg.FPS
+			result["bitrate_kbps"] = cfg.BitrateKbps
+			result["resolution"] = cfg.Resolution
+			result["codec"] = cfg.Codec
+			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
+			result["enable_relay"] = cfg.RelayEnabled()
+			result["relay_url"] = cfg.RelayURL
+			result["pairing_code"] = pairCode
+			result["pairing_expires_at"] = pairExp
+			result["pairing_refresh"] = cfg.PairingRefresh
+			result["pairing_mode"] = cfg.PairingMode
+			result["pairing_custom_code"] = cfg.PairingCustomCode
+		}
+		return result, nil
+
+	case "settings.update":
+		if err := e.updateSettings(params); err != nil {
+			return f("NOT_SUPPORTED", err)
+		}
+		return success, nil
+
+	case "pairing.create":
+		if client == nil || !client.Connected() {
+			return fail("DEVICE_OFFLINE", "signaling is disconnected")
+		}
+		refresh, mode, custom := pairingPolicy(cfg)
+		req := signal.PairingRequest{TTLMs: pairingTTL(refresh).Milliseconds()}
+		if mode == "custom" {
+			req.Code = custom
+		}
+		result, err := client.CreatePairingOpts(ctx, req)
+		if err != nil {
+			return f(signal.ErrorCode(err), err)
+		}
+		e.mu.Lock()
+		e.pairingCode = result.Code
+		e.pairingExpires = result.ExpiresAt
+		e.mu.Unlock()
+		e.Event(RoleUI, "pairing.updated", map[string]any{
+			"code":       result.Code,
+			"expires_at": result.ExpiresAt,
+		})
+		return result, nil
+
+	case "pairing.join":
+		if client == nil || !client.Connected() {
+			return fail("DEVICE_OFFLINE", "signaling is disconnected")
+		}
+		var p struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(params, &p) != nil || !pairingCodeRe.MatchString(p.Code) {
+			return fail("PAIR_CODE_INVALID", "expected a six-digit pairing code")
+		}
+		peer, err := client.LookupPairing(ctx, p.Code)
+		if err != nil {
+			return f(signal.ErrorCode(err), err)
+		}
+		if err := e.savePeer(cfg.ServerURL, peer); err != nil {
+			return f("SIGNAL_REJECTED", err)
+		}
+		return map[string]string{"device_id": peer.DeviceID, "fingerprint": peer.Fingerprint}, nil
+
+	case "session.connect":
+		if role != "" && role != RoleUI {
+			return fail("PERMISSION_DENIED", "session.connect requires ui role")
+		}
+		if client == nil || !client.Connected() {
+			return fail("DEVICE_OFFLINE", "signaling is disconnected")
+		}
+		var p struct {
+			ID          string `json:"device_id"`
+			Password    string `json:"password"`
+			Mode        string `json:"mode"`
+			PairingCode string `json:"pairing_code"`
+		}
+		if json.Unmarshal(params, &p) != nil || (p.Mode != "view" && p.Mode != "control") || !device.ValidID(p.ID) || p.ID == e.id.ID || len(p.Password) > 1024 || len(p.PairingCode) > 64 {
+			return fail("SIGNAL_REJECTED", "invalid peer, password length or mode")
+		}
+		p.PairingCode = strings.TrimSpace(p.PairingCode)
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.client != client {
+			return fail("SIGNAL_REJECTED", "signaling server is changing")
+		}
+		sm := e.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
+		id, err := sm.Start(client, p.ID, e.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, e.name, e.friendlyPlatform, cfg.STUN, session.StartOption{
+			RelayEnabled: cfg.RelayEnabled(),
+			RelayURL:     cfg.EffectiveRelayURL(),
+		})
+		if err != nil {
+			return f("SIGNAL_REJECTED", err)
+		}
+		return map[string]string{"session_id": id}, nil
+
+	case "session.accept", "session.reject", "session.close":
+		sm := e.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
+		var p struct {
+			ID     string           `json:"session_id"`
+			Allow  quicx.Permission `json:"allow"`
+			Reason string           `json:"reason"`
+		}
+		if json.Unmarshal(params, &p) != nil || p.ID == "" || len(p.Reason) > 512 {
+			return fail("SIGNAL_REJECTED", "invalid session parameters")
+		}
+		var err error
+		switch method {
+		case "session.accept":
+			if role != "" && role != RoleHost && role != RoleUI {
+				return fail("PERMISSION_DENIED", "session.accept requires host or ui role")
+			}
+			err = sm.Accept(p.ID, p.Allow)
+			if err == nil && (role == RoleUI || role == "") {
+				e.Event(RoleHost, "session.approved", map[string]any{
+					"session_id": p.ID,
+					"allow":      p.Allow,
+				})
+			}
+		case "session.reject":
+			if role != "" && role != RoleHost && role != RoleUI {
+				return fail("PERMISSION_DENIED", "session.reject requires host or ui role")
+			}
+			if p.Reason == "" {
+				p.Reason = "local host rejected the session"
+			}
+			err = sm.Reject(p.ID, p.Reason)
+		default:
+			if role == "" {
+				err = sm.CloseSession(RoleUI, p.ID)
+				if err != nil {
+					err = sm.CloseSession(RoleHost, p.ID)
+				}
+			} else {
+				err = sm.CloseSession(role, p.ID)
+			}
+		}
+		if err != nil {
+			return f("SIGNAL_REJECTED", err)
+		}
+		return success, nil
+
+	case "session.control":
+		sm := e.sessions.Load()
+		if sm == nil {
+			return fail("SIGNAL_REJECTED", "session manager is starting")
+		}
+		var p struct {
+			ID string `json:"session_id"`
+		}
+		if json.Unmarshal(params, &p) != nil || p.ID == "" {
+			return fail("SIGNAL_REJECTED", "missing session_id for session.control")
+		}
+		var err error
+		if role == "" {
+			err = sm.SendControl(RoleUI, p.ID, params)
+			if err != nil {
+				err = sm.SendControl(RoleHost, p.ID, params)
+			}
+		} else {
+			err = sm.SendControl(role, p.ID, params)
+		}
+		if err != nil {
+			return f("SIGNAL_REJECTED", err)
+		}
+		return success, nil
+
+	case "network.changed":
+		e.NotifyNetworkChanged()
+		return success, nil
+
+	default:
+		return fail("NOT_SUPPORTED", "unknown RPC method")
+	}
+}
+
+// Event implements session.Sink.
+func (e *Engine) Event(role, name string, data any) {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	select {
+	case e.eventOut <- eventItem{role: role, event: name, data: b}:
+	case <-e.ctx.Done():
+	default:
+		e.log.Warn("mobile event queue full; dropping event", "role", role, "event", name)
+	}
+	// Automatically rotate the pairing code once an incoming remote-control session ends.
+	if role == RoleHost && name == "session.state" {
+		var st struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(b, &st) == nil && (st.State == "closed" || st.State == "failed") {
+			e.triggerPairingRotate()
+		}
+	}
+}
+
+// Broadcast implements session.Sink.
+func (e *Engine) Broadcast(role string, kind byte, data []byte) {
+	switch {
+	case role == RoleUI && kind == ipc.Video:
+		select {
+		case e.videoOut <- data:
+		case <-e.ctx.Done():
+		default:
+			if sm := e.sessions.Load(); sm != nil {
+				sm.VideoDropped(RoleUI, data)
+			}
+		}
+	case role == RoleHost && kind == ipc.Input:
+		select {
+		case e.inputOut <- data:
+		case <-e.ctx.Done():
+		default:
+			e.log.Warn("mobile host input queue full; dropping input event")
+		}
+	}
+}
+
+// BroadcastCoalesced implements session.CoalescedSink for latest-wins mouse_move delivery.
+func (e *Engine) BroadcastCoalesced(role string, kind byte, data []byte) {
+	if role != RoleHost || kind != ipc.Input {
+		e.Broadcast(role, kind, data)
+		return
+	}
+	e.mouseMu.Lock()
+	e.latestMouse = data
+	e.mouseMu.Unlock()
+	select {
+	case e.mouseNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (e *Engine) eventDispatchLoop() {
+	defer e.bgWG.Done()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case ev := <-e.eventOut:
+			e.cb.OnEvent(ev.role, ev.event, ev.data)
+		}
+	}
+}
+
+func (e *Engine) videoDispatchLoop() {
+	defer e.bgWG.Done()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case frame := <-e.videoOut:
+			e.cb.OnVideoFrame(frame)
+		}
+	}
+}
+
+func (e *Engine) inputDispatchLoop() {
+	defer e.bgWG.Done()
+	takeMouse := func() []byte {
+		e.mouseMu.Lock()
+		m := e.latestMouse
+		e.latestMouse = nil
+		e.mouseMu.Unlock()
+		return m
+	}
+	for {
+		// Prioritize critical input events (key/mouse_button/wheel/key_text) ahead of coalesced mouse_move.
+		select {
+		case <-e.ctx.Done():
+			return
+		case data := <-e.inputOut:
+			e.cb.OnInputEvent(data)
+			continue
+		default:
+		}
+		select {
+		case <-e.ctx.Done():
+			return
+		case data := <-e.inputOut:
+			e.cb.OnInputEvent(data)
+		case <-e.mouseNotify:
+			if m := takeMouse(); m != nil {
+				e.cb.OnInputEvent(m)
+			}
+		}
+	}
+}
+
+func (e *Engine) triggerPairingRotate() {
+	select {
+	case e.rotatePairing <- struct{}{}:
+	default:
+	}
+}
+
+func pairingTTL(refresh string) time.Duration {
+	switch refresh {
+	case "1h":
+		return time.Hour + 5*time.Minute
+	case "12h":
+		return 12*time.Hour + 5*time.Minute
+	case "24h", "off":
+		return 24*time.Hour + 5*time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
+func pairingPolicy(cfg config.Settings) (refresh, mode, custom string) {
+	refresh, mode = cfg.PairingRefresh, cfg.PairingMode
+	if refresh == "" {
+		refresh = "after_session"
+	}
+	if mode == "" {
+		mode = "temporary"
+	}
+	custom = strings.TrimSpace(cfg.PairingCustomCode)
+	if (mode == "custom" || mode == "both") && custom == "" {
+		mode = "temporary"
+	}
+	return refresh, mode, custom
+}
+
+func (e *Engine) pairingLoop() {
+	defer e.bgWG.Done()
+	var renewTimer *time.Timer
+	var renewC <-chan time.Time
+	resetRenew := func(wait time.Duration) {
+		if renewTimer != nil {
+			renewTimer.Stop()
+			renewTimer = nil
+			renewC = nil
+		}
+		if wait <= 0 {
+			return
+		}
+		renewTimer = time.NewTimer(wait)
+		renewC = renewTimer.C
+	}
+	scheduleBeforeExpiry := func(expiresAtMs int64) {
+		if expiresAtMs <= 0 {
+			resetRenew(0)
+			return
+		}
+		wait := time.Until(time.UnixMilli(expiresAtMs)) - 30*time.Second
+		if wait < 30*time.Second {
+			wait = 30 * time.Second
+		}
+		resetRenew(wait)
+	}
+	defer func() {
+		if renewTimer != nil {
+			renewTimer.Stop()
+		}
+	}()
+
+	failures := 0
+	for {
+		forced := false
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-e.rotatePairing:
+			forced = true
+		case <-renewC:
+		}
+		e.mu.Lock()
+		client := e.client
+		curCode := e.pairingCode
+		curExp := e.pairingExpires
+		cfg := e.cfg
+		e.mu.Unlock()
+		if client == nil || !client.Connected() {
+			continue
+		}
+		needCode := e.uiActive.Load() || (e.hostActive.Load() && cfg.AutoAccept)
+		if !forced && !needCode {
+			resetRenew(60 * time.Second)
+			continue
+		}
+		if !forced && curExp > 0 && time.Until(time.UnixMilli(curExp)) > 45*time.Second {
+			scheduleBeforeExpiry(curExp)
+			continue
+		}
+		refresh, mode, custom := pairingPolicy(cfg)
+		if mode == "both" && custom != "" && e.customRegistered != custom {
+			regCtx, cancelReg := context.WithTimeout(e.ctx, 8*time.Second)
+			_, regErr := client.CreatePairingOpts(regCtx, signal.PairingRequest{
+				TTLMs: pairingTTL("24h").Milliseconds(), Code: custom,
+			})
+			cancelReg()
+			if regErr != nil {
+				e.log.Warn("custom pairing code registration failed", "error", regErr)
+			} else {
+				e.customRegistered = custom
+			}
+		}
+		ttl := pairingTTL(refresh)
+		req := signal.PairingRequest{TTLMs: ttl.Milliseconds()}
+		switch {
+		case mode == "custom":
+			req.Code = custom
+		case forced:
+			// Mint a fresh temporary code.
+		case refresh == "after_session" || refresh == "off":
+			req.Code = curCode
+			req.Renew = true
+		}
+		reqCtx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
+		res, err := client.CreatePairingOpts(reqCtx, req)
+		cancel()
+		if err != nil && req.Renew && signal.ErrorCode(err) == "PAIR_CODE_INVALID" {
+			reqCtx, cancel = context.WithTimeout(e.ctx, 8*time.Second)
+			res, err = client.CreatePairingOpts(reqCtx, signal.PairingRequest{TTLMs: req.TTLMs})
+			cancel()
+		}
+		if err != nil {
+			failures++
+			baseWait := 5 * time.Second
+			if signal.ErrorCode(err) == "RATE_LIMITED" || signal.ErrorCode(err) == "PAIR_CODE_TAKEN" {
+				baseWait = 30 * time.Second
+			}
+			wait := baseWait << min(failures-1, 4)
+			if wait > 120*time.Second {
+				wait = 120 * time.Second
+			}
+			jitter := time.Duration(rand.Int64N(int64(wait/4) + 1))
+			e.log.Warn("auto pairing refresh failed", "error", err, "retry_in", (wait + jitter).Round(time.Millisecond))
+			resetRenew(wait + jitter)
+			continue
+		}
+		failures = 0
+		e.mu.Lock()
+		e.pairingCode = res.Code
+		e.pairingExpires = res.ExpiresAt
+		e.mu.Unlock()
+		scheduleBeforeExpiry(res.ExpiresAt)
+		e.Event(RoleUI, "pairing.updated", map[string]any{
+			"code":       res.Code,
+			"expires_at": res.ExpiresAt,
+		})
+	}
+}
+
+func (e *Engine) watchNetwork() {
+	defer e.bgWG.Done()
+	snapshot := func() string {
+		addrs, err := net.InterfaceAddrs()
+		if err != nil {
+			return ""
+		}
+		out := make([]string, 0, len(addrs))
+		for _, addr := range addrs {
+			s := addr.String()
+			if strings.HasPrefix(s, "127.") || strings.HasPrefix(s, "::1/") || strings.HasPrefix(s, "fe80:") {
+				continue
+			}
+			out = append(out, s)
+		}
+		slices.Sort(out)
+		return strings.Join(out, ",")
+	}
+	prev := snapshot()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+			cur := snapshot()
+			if cur != "" && cur != prev {
+				prev = cur
+				e.NotifyNetworkChanged()
+			}
+		}
+	}
+}
+
+func (e *Engine) signaling() {
+	defer close(e.signalDone)
+	if !e.enableSignal {
+		return
+	}
+	for e.ctx.Err() == nil {
+		e.mu.Lock()
+		server := e.cfg.ServerURL
+		client := signal.New(server, e.id)
+		e.client = client
+		e.mu.Unlock()
+		ctx, cancel := context.WithCancel(e.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			client.Run(ctx, e.name, e.platform, func(msg signal.Message) {
+				e.onSignal(client, server, msg)
+			}, func(online bool, err error) {
+				errText := ""
+				if online {
+					e.log.Info("signaling ready", "device_id", e.id.ID)
+					e.triggerPairingRotate()
+				} else {
+					if err != nil {
+						errText = err.Error()
+					}
+					e.log.Warn("signaling disconnected", "error", err)
+				}
+				e.Event("", "device.status", map[string]any{
+					"online": online,
+					"error":  errText,
+				})
+			})
+		}()
+	wait:
+		for {
+			select {
+			case <-e.ctx.Done():
+				break wait
+			case <-e.reload:
+				e.mu.Lock()
+				changed := e.client != client
+				e.mu.Unlock()
+				if changed {
+					break wait
+				}
+			}
+		}
+		cancel()
+		<-done
+	}
+}
+
+func (e *Engine) onSignal(client *signal.Client, server string, msg signal.Message) {
+	e.mu.Lock()
+	if e.cfg.ServerURL != server || e.client != client {
+		e.mu.Unlock()
+		return
+	}
+	knownPin := e.pins[server][msg.From]
+	cfg := e.cfg
+	pairCode := e.pairingCode
+	e.mu.Unlock()
+	switch msg.Type {
+	case "signal":
+		if msg.Payload != nil {
+			if sm := e.sessions.Load(); sm != nil {
+				sm.Signal(client, msg.From, *msg.Payload, knownPin, cfg.STUN, session.Policy{
+					AutoAccept:        cfg.AutoAccept,
+					AllowControl:      cfg.AllowControl,
+					FPS:               cfg.FPS,
+					BitrateKbps:       cfg.BitrateKbps,
+					Resolution:        cfg.Resolution,
+					Codec:             cfg.Codec,
+					ActivePairingCode: pairCode,
+					UIOnline:          e.uiActive.Load(),
+					RelayEnabled:      cfg.RelayEnabled(),
+					RelayURL:          cfg.EffectiveRelayURL(),
+				})
+			}
+		}
+	case "peer_online":
+		if msg.Online == nil || !device.ValidID(msg.DeviceID) {
+			return
+		}
+		e.Event("", "device.online", struct {
+			DeviceID string `json:"device_id"`
+			Online   bool   `json:"online"`
+		}{msg.DeviceID, *msg.Online})
+		if !*msg.Online {
+			if sm := e.sessions.Load(); sm != nil {
+				sm.Offline(msg.DeviceID)
+			}
+		}
+	case "error":
+		e.Event("", "error", &ipc.Fault{Code: msg.Code, Message: msg.Message})
+	}
+}
+
+func (e *Engine) savePeer(server string, p signal.Peer) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.cfg.ServerURL != server {
+		return errors.New("signaling server changed during pairing")
+	}
+	if e.pins[server] == nil {
+		e.pins[server] = make(map[string]string)
+	}
+	old := e.pins[server][p.DeviceID]
+	e.pins[server][p.DeviceID] = p.Fingerprint
+	if err := config.WriteJSON(filepath.Join(e.dir, "peers.json"), e.pins); err != nil {
+		if old == "" {
+			delete(e.pins[server], p.DeviceID)
+		} else {
+			e.pins[server][p.DeviceID] = old
+		}
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) updateSettings(params json.RawMessage) error {
+	var p struct {
+		Server            *string   `json:"server_url"`
+		STUN              *[]string `json:"stun"`
+		AutoAccept        *bool     `json:"auto_accept"`
+		AllowControl      *bool     `json:"allow_control"`
+		FPS               *int      `json:"fps"`
+		BitrateKbps       *int      `json:"bitrate_kbps"`
+		Resolution        *string   `json:"resolution"`
+		Codec             *string   `json:"codec"`
+		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
+		EnableRelay       *bool     `json:"enable_relay"`
+		RelayURL          *string   `json:"relay_url"`
+		PairingRefresh    *string   `json:"pairing_refresh"`
+		PairingMode       *string   `json:"pairing_mode"`
+		PairingCustomCode *string   `json:"pairing_custom_code"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	next := e.cfg
+	if p.Server != nil {
+		next.ServerURL = strings.TrimRight(*p.Server, "/")
+	}
+	if p.STUN != nil {
+		next.STUN = *p.STUN
+	}
+	if p.AutoAccept != nil {
+		next.AutoAccept = *p.AutoAccept
+	}
+	if p.AllowControl != nil {
+		next.AllowControl = *p.AllowControl
+	}
+	if p.FPS != nil {
+		next.FPS = *p.FPS
+	}
+	if p.BitrateKbps != nil {
+		next.BitrateKbps = *p.BitrateKbps
+	}
+	if p.Resolution != nil {
+		next.Resolution = *p.Resolution
+	}
+	if p.Codec != nil {
+		next.Codec = *p.Codec
+	}
+	if p.AllowInsecureHTTP != nil {
+		next.AllowInsecureHTTP = *p.AllowInsecureHTTP
+	}
+	if p.EnableRelay != nil {
+		v := *p.EnableRelay
+		next.EnableRelay = &v
+	}
+	if p.RelayURL != nil {
+		next.RelayURL = strings.TrimRight(*p.RelayURL, "/")
+	}
+	if p.PairingRefresh != nil {
+		next.PairingRefresh = *p.PairingRefresh
+	}
+	if p.PairingMode != nil {
+		next.PairingMode = *p.PairingMode
+	}
+	if p.PairingCustomCode != nil {
+		next.PairingCustomCode = strings.TrimSpace(*p.PairingCustomCode)
+	}
+	if err := next.Save(e.dir); err != nil {
+		return err
+	}
+	changed := next.ServerURL != e.cfg.ServerURL
+	pairingChanged := next.PairingRefresh != e.cfg.PairingRefresh ||
+		next.PairingMode != e.cfg.PairingMode ||
+		next.PairingCustomCode != e.cfg.PairingCustomCode
+	e.cfg = next
+	if changed {
+		e.client = nil
+		select {
+		case e.reload <- struct{}{}:
+		default:
+		}
+	}
+	if pairingChanged {
+		e.triggerPairingRotate()
+	}
+	return nil
+}
+
+func resolveFriendlyPlatform(platform string) string {
+	switch strings.ToLower(platform) {
+	case "android":
+		return "Android"
+	case "ios":
+		return "iOS"
+	case "windows":
+		return "Windows"
+	case "darwin":
+		return "macOS"
+	case "linux":
+		return "Linux"
+	default:
+		return platform
+	}
+}
