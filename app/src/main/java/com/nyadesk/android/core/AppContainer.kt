@@ -60,10 +60,11 @@ class AppContainer(
     fun shutdown() {
         controllerSessionManager.close()
         hostSessionManager.close()
-        appScope.launch(Dispatchers.IO) {
-            netTransport.stop()
-        }
         appScope.cancel()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            runCatching { netTransport.stop() }
+                .onFailure { err -> Log.w(TAG, "Error stopping NetTransport: ${err.message}", err) }
+        }
     }
 
     companion object {

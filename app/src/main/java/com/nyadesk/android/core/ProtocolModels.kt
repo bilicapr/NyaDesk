@@ -21,7 +21,13 @@ val ProtocolJson: Json = Json {
  * and 64-bit unsigned session IDs (30-byte binary video frame headers).
  */
 object SessionIdCodec {
-    fun parseU64(sessionId: String): ULong? = sessionId.toULongOrNull()
+    /**
+     * Parses a canonical non-zero decimal u64 session ID string without leading zeros or signs,
+     * matching NyaDesk Protocol v0.2 §4 and `NyaDesk/net/internal/session/state.go:parseID`.
+     */
+    fun parseU64(sessionId: String): ULong? =
+        sessionId.toULongOrNull()?.takeIf { it != 0UL && it.toString() == sessionId }
+
     fun formatU64(id: ULong): String = id.toString()
 }
 

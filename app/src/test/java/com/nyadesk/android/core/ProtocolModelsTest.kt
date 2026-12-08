@@ -1,6 +1,7 @@
 package com.nyadesk.android.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -64,5 +65,14 @@ class ProtocolModelsTest {
         val str = SessionIdCodec.formatU64(id)
         assertEquals("18446744073709551615", str)
         assertEquals(id, SessionIdCodec.parseU64(str))
+        assertEquals(42UL, SessionIdCodec.parseU64("42"))
+
+        // Reject zero, leading zeros, signs, empty, or non-numeric strings per protocol.md §4
+        assertNull(SessionIdCodec.parseU64("0"))
+        assertNull(SessionIdCodec.parseU64("00"))
+        assertNull(SessionIdCodec.parseU64("042"))
+        assertNull(SessionIdCodec.parseU64("+42"))
+        assertNull(SessionIdCodec.parseU64(""))
+        assertNull(SessionIdCodec.parseU64("abc"))
     }
 }
