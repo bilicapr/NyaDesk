@@ -12,6 +12,7 @@ class NyaDeskApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLanguage.migrateAfterOsUpgrade(this)
         instance = this
         container = AppContainer(applicationContext)
         container.startAsync()

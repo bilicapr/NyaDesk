@@ -59,9 +59,9 @@ private val DarkExtendedColors = NyaDeskExtendedColors(
 val LocalNyaDeskColors = staticCompositionLocalOf { LightExtendedColors }
 
 private val NyaDeskLightColorScheme = lightColorScheme(
-    primary = NyaIndigo40,
+    primary = Color(0xFF2268C6),
     onPrimary = Color.White,
-    primaryContainer = NyaIndigo90,
+    primaryContainer = Color(0xFFDFECFF),
     onPrimaryContainer = NyaIndigo20,
     secondary = NyaMint40,
     onSecondary = Color.White,

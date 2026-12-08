@@ -1,5 +1,6 @@
 package com.nyadesk.android.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -29,20 +30,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.nyadesk.android.R
 import com.nyadesk.android.core.IncomingSessionEvent
 import com.nyadesk.android.ui.theme.MonoTelemetry
 import com.nyadesk.android.ui.theme.NyaDeskTheme
-import com.nyadesk.android.ui.viewmodel.formatDeviceId
+import com.nyadesk.android.domain.devices.formatDeviceId
 import kotlinx.coroutines.delay
 
 private const val DEFAULT_APPROVAL_TIMEOUT_SEC = 45
@@ -56,13 +60,15 @@ fun IncomingSessionDialog(
     timeoutSeconds: Int = DEFAULT_APPROVAL_TIMEOUT_SEC,
 ) {
     val extended = NyaDeskTheme.extendedColors
+    val deadline = rememberSaveable(incoming.sessionId) { SystemClock.elapsedRealtime() + timeoutSeconds * 1000L }
     var remainingSec by remember(incoming.sessionId) { mutableIntStateOf(timeoutSeconds) }
 
     LaunchedEffect(incoming.sessionId) {
-        remainingSec = timeoutSeconds
-        while (remainingSec > 0) {
-            delay(1000L)
-            remainingSec -= 1
+        while (true) {
+            val left = deadline - SystemClock.elapsedRealtime()
+            remainingSec = ((left.coerceAtLeast(0L) + 999L) / 1000L).toInt()
+            if (left <= 0) break
+            delay(minOf(left, 1000L))
         }
         onReject(incoming.sessionId, "Approval timed out")
     }
@@ -114,7 +120,7 @@ fun IncomingSessionDialog(
                             )
                         }
                         Text(
-                            text = "Incoming Connection",
+                            text = stringResource(R.string.incoming_title),
                             style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
@@ -144,9 +150,9 @@ fun IncomingSessionDialog(
                 ) {
                     Text(
                         text = if (incoming.hasPairingCode) {
-                            "Caller provided a valid pairing code and is requesting access to this device."
+                            stringResource(R.string.caller_verified)
                         } else {
-                            "Caller connected without a pairing code. Verify the device details before allowing."
+                            stringResource(R.string.caller_unverified)
                         },
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
                         style = MaterialTheme.typography.bodySmall,
@@ -170,21 +176,21 @@ fun IncomingSessionDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         IncomingDetailRow(
-                            label = "Device ID",
+                            label = stringResource(R.string.device_id),
                             value = formatDeviceId(incoming.fromDeviceId),
                             monospace = true,
                         )
                         IncomingDetailRow(
-                            label = "Name",
-                            value = incoming.fromName.ifBlank { "Unknown Device" },
+                            label = stringResource(R.string.name),
+                            value = incoming.fromName.ifBlank { stringResource(R.string.unknown_device) },
                         )
                         IncomingDetailRow(
-                            label = "Platform",
-                            value = incoming.fromPlatform.ifBlank { "Unknown" },
+                            label = stringResource(R.string.platform),
+                            value = incoming.fromPlatform.ifBlank { stringResource(R.string.unknown) },
                         )
                         IncomingDetailRow(
-                            label = "Public IP",
-                            value = incoming.fromPublicIp.ifBlank { "Direct LAN / Unknown" },
+                            label = stringResource(R.string.public_ip),
+                            value = incoming.fromPublicIp.ifBlank { stringResource(R.string.direct_unknown) },
                             monospace = incoming.fromPublicIp.isNotBlank(),
                         )
                     }
@@ -210,7 +216,7 @@ fun IncomingSessionDialog(
                                 modifier = Modifier.size(18.dp),
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text("Allow Control", fontWeight = FontWeight.SemiBold)
+                            Text(stringResource(R.string.allow_control), fontWeight = FontWeight.SemiBold)
                         }
                     }
 
@@ -232,7 +238,7 @@ fun IncomingSessionDialog(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("View Only")
+                            Text(stringResource(R.string.view_only))
                         }
 
                         Button(
@@ -253,7 +259,7 @@ fun IncomingSessionDialog(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Reject")
+                            Text(stringResource(R.string.reject))
                         }
                     }
                 }

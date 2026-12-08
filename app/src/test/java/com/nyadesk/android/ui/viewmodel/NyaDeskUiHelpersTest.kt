@@ -1,5 +1,13 @@
 package com.nyadesk.android.ui.viewmodel
 
+import com.nyadesk.android.domain.devices.TargetInputKind
+import com.nyadesk.android.domain.devices.RecentDevice
+import com.nyadesk.android.domain.devices.classifyTargetInput
+import com.nyadesk.android.domain.devices.formatDeviceId
+import com.nyadesk.android.domain.devices.formatPairingCode
+import com.nyadesk.android.domain.devices.orderRecentDevices
+import com.nyadesk.android.domain.devices.upsertRecentDevice
+import com.nyadesk.android.domain.devices.addFavoriteDevice
 import com.nyadesk.android.core.DeviceInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -38,6 +46,39 @@ class NyaDeskUiHelpersTest {
         assertEquals("123 456", formatPairingCode("123456"))
         assertEquals("4:05", formatCountdown(245))
         assertEquals("0:00", formatCountdown(-10))
+    }
+
+    @Test
+    fun favoriteSurvivesReconnectAndHistoryEviction() {
+        val favorite = RecentDevice("23456789A", lastUsedMs = 1L, favorite = true)
+        val history = (1..12).map { RecentDevice("%06d".format(it), lastUsedMs = it.toLong()) }
+        val ordered = orderRecentDevices(history + favorite)
+        assertEquals(11, ordered.size)
+        assertEquals(favorite, ordered.first())
+        assertEquals(12L, ordered[1].lastUsedMs)
+        val updated = upsertRecentDevice(ordered, RecentDevice(favorite.target, lastUsedMs = 99L))
+        assertEquals(favorite.copy(lastUsedMs = 99L), updated.first())
+        assertEquals(1, updated.count { it.target == favorite.target })
+    }
+
+    @Test
+    fun manualFavoritesRequireDeviceIdAndDoNotInventConnectionHistory() {
+        assertTrue(addFavoriteDevice(emptyList(), "123456", "Lab").isEmpty())
+        val saved = addFavoriteDevice(emptyList(), "abc def ghj", " Lab ").single()
+        assertTrue(saved.favorite)
+        assertEquals("ABCDEFGHJ", saved.target)
+        assertEquals(0L, saved.lastUsedMs)
+        val renamed = addFavoriteDevice(listOf(saved), "ABC-DEF-GHJ", "Studio")
+        val connected = upsertRecentDevice(renamed, RecentDevice(saved.target, lastUsedMs = 10L)).single()
+        assertEquals("Studio", connected.alias)
+        assertTrue(connected.favorite)
+        assertEquals(10L, connected.lastUsedMs)
+    }
+
+    @Test
+    fun previouslySavedRecentDoesNotBecomeFavorite() {
+        val old = com.nyadesk.android.core.ProtocolJson.decodeFromString(RecentDevice.serializer(), """{"target":"23456789A"}""")
+        assertFalse(old.favorite)
     }
 
     @Test

@@ -1,6 +1,5 @@
 package com.nyadesk.android.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,29 +15,21 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,31 +39,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.nyadesk.android.AppLanguage
+import com.nyadesk.android.R
+import com.nyadesk.android.domain.appearance.ThemeMode
 import com.nyadesk.android.ui.theme.MonoTelemetry
 import com.nyadesk.android.ui.theme.NyaDeskTheme
 import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
 import com.nyadesk.android.ui.viewmodel.SettingsFormState
-import java.util.Locale
-import kotlin.math.roundToInt
-
-private val RESOLUTION_OPTIONS = listOf(
-    "auto" to "Auto (1080p)",
-    "native" to "Native",
-    "1080p" to "1080p",
-    "720p" to "720p",
-    "540p" to "540p",
-)
-
-private val FPS_OPTIONS = listOf(30, 60, 90, 120, 144, 165, 240)
-private val BITRATE_PRESETS_KBPS = listOf(4000, 8000, 14000, 20000, 30000)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
+    themeMode: ThemeMode,
+    onThemeMode: (ThemeMode) -> Unit,
+    selectedLanguage: String,
+    onSelectLanguage: (String) -> Unit,
     uiState: NyaDeskUiState,
     onNavigateBack: () -> Unit,
     onReloadDeviceInfo: () -> Unit,
@@ -96,19 +80,19 @@ fun SettingsScreen(
                     IconButton(onClick = onNavigateBack) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
+                            contentDescription = stringResource(R.string.back),
                         )
                     }
                 },
                 title = {
                     Column {
                         Text(
-                            text = "Settings",
+                            text = stringResource(R.string.settings),
                             style = MaterialTheme.typography.titleLarge,
                         )
                         if (form.isDirty) {
                             Text(
-                                text = "Unsaved changes",
+                                text = stringResource(R.string.unsaved),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = extended.warning,
                             )
@@ -122,7 +106,7 @@ fun SettingsScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "Sync from engine",
+                            contentDescription = stringResource(R.string.sync_engine),
                         )
                     }
                     Button(
@@ -145,7 +129,7 @@ fun SettingsScreen(
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Save")
+                            Text(stringResource(R.string.save))
                         }
                     }
                 },
@@ -159,235 +143,48 @@ fun SettingsScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Section 1: Network & Signaling
-            item(key = "network_section") {
+            item(key = "app_language") {
                 SettingsCard(
-                    icon = Icons.Rounded.Cloud,
-                    title = "Signaling & Network",
-                    subtitle = "Server endpoint, STUN ICE servers, and relay fallback",
+                    icon = Icons.Rounded.Language,
+                    title = stringResource(R.string.language_title),
+                    subtitle = stringResource(R.string.language_hint),
                 ) {
-                    OutlinedTextField(
-                        value = form.serverUrl,
-                        onValueChange = { url -> onUpdateForm { it.copy(serverUrl = url) } },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Signaling Server URL") },
-                        placeholder = { Text("https://signaling.example.com") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        shape = MaterialTheme.shapes.small,
-                    )
-
-                    OutlinedTextField(
-                        value = form.stunServersText,
-                        onValueChange = { stun -> onUpdateForm { it.copy(stunServersText = stun) } },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                        maxLines = 4,
-                        label = { Text("STUN Servers (one per line)") },
-                        placeholder = { Text("stun.cloudflare.com:3478") },
-                        textStyle = MonoTelemetry.copy(fontSize = 13.sp),
-                        shape = MaterialTheme.shapes.small,
-                    )
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    SettingsSwitchRow(
-                        title = "Enable Relay Fallback",
-                        subtitle = "Route encrypted QUIC over WebSocket relay when symmetric NAT blocks P2P",
-                        checked = form.enableRelay,
-                        onCheckedChange = { enabled -> onUpdateForm { it.copy(enableRelay = enabled) } },
-                    )
-
-                    AnimatedVisibility(visible = form.enableRelay) {
-                        OutlinedTextField(
-                            value = form.relayUrl,
-                            onValueChange = { url -> onUpdateForm { it.copy(relayUrl = url) } },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 6.dp),
-                            singleLine = true,
-                            label = { Text("Custom Relay URL (optional)") },
-                            placeholder = { Text("Leave blank to use signaling server /v1/relay") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                            shape = MaterialTheme.shapes.small,
-                        )
-                    }
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    SettingsSwitchRow(
-                        title = "Allow Insecure HTTP",
-                        subtitle = "Dev/LAN testing only — allows plaintext http:// signaling to non-loopback hosts",
-                        checked = form.allowInsecureHttp,
-                        onCheckedChange = { allow -> onUpdateForm { it.copy(allowInsecureHttp = allow) } },
-                    )
-                }
-            }
-
-            // Section 2: Host Security Defaults
-            item(key = "host_security_section") {
-                SettingsCard(
-                    icon = Icons.Rounded.Security,
-                    title = "Host Security Defaults",
-                    subtitle = "Default approval and input policy when sharing this device",
-                ) {
-                    SettingsSwitchRow(
-                        title = "Auto-Accept Connections",
-                        subtitle = "Automatically approve incoming sessions with a valid pairing code",
-                        checked = form.autoAccept,
-                        onCheckedChange = { auto -> onUpdateForm { it.copy(autoAccept = auto) } },
-                    )
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    SettingsSwitchRow(
-                        title = "Allow Remote Input Control",
-                        subtitle = "Permit approved controllers to inject touch and keyboard input",
-                        checked = form.allowControl,
-                        onCheckedChange = { allow -> onUpdateForm { it.copy(allowControl = allow) } },
-                    )
-                }
-            }
-
-            // Section 3: Host Video Quality
-            item(key = "host_quality_section") {
-                SettingsCard(
-                    icon = Icons.Rounded.Tune,
-                    title = "Host Video Quality",
-                    subtitle = "Encoder defaults applied when streaming this device's screen",
-                ) {
-                    // Codec selector
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Video Codec",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            SegmentedButton(
-                                selected = form.codec.equals("h264", ignoreCase = true),
-                                onClick = { onUpdateForm { it.copy(codec = "h264") } },
-                                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                            ) {
-                                Text("H.264 (AVC)")
-                            }
-                            SegmentedButton(
-                                selected = form.codec.equals("hevc", ignoreCase = true),
-                                onClick = { onUpdateForm { it.copy(codec = "hevc") } },
-                                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
-                            ) {
-                                Text("H.265 (HEVC)")
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    // Resolution selector
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Resolution",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            RESOLUTION_OPTIONS.forEach { (key, label) ->
-                                FilterChip(
-                                    selected = form.resolution.equals(key, ignoreCase = true),
-                                    onClick = { onUpdateForm { it.copy(resolution = key) } },
-                                    label = { Text(label) },
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    // FPS selector
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Target Frame Rate",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = "${form.fps} fps",
-                                style = MonoTelemetry,
-                                color = MaterialTheme.colorScheme.primary,
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val languages = listOf("" to stringResource(R.string.system_language)) + AppLanguage.choices
+                        languages.forEach { (tag, label) ->
+                            FilterChip(
+                                selected = selectedLanguage == tag,
+                                onClick = { onSelectLanguage(tag) },
+                                label = { Text(label) },
                             )
                         }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            FPS_OPTIONS.forEach { fps ->
-                                FilterChip(
-                                    selected = form.fps == fps,
-                                    onClick = { onUpdateForm { it.copy(fps = fps) } },
-                                    label = { Text("$fps") },
-                                )
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = extended.cardBorder)
-
-                    // Bitrate slider + presets
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "Target Bitrate",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = "${form.bitrateKbps} kbps (${String.format(Locale.US, "%.1f", form.bitrateKbps / 1000f)} Mbps)",
-                                style = MonoTelemetry,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        Slider(
-                            value = form.bitrateKbps.coerceIn(1000, 30000).toFloat(),
-                            onValueChange = { raw ->
-                                val stepped = ((raw / 500f).roundToInt() * 500).coerceIn(1000, 30000)
-                                onUpdateForm { it.copy(bitrateKbps = stepped) }
-                            },
-                            valueRange = 1000f..30000f,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            BITRATE_PRESETS_KBPS.forEach { preset ->
-                                FilterChip(
-                                    selected = form.bitrateKbps == preset,
-                                    onClick = { onUpdateForm { it.copy(bitrateKbps = preset) } },
-                                    label = { Text("${preset / 1000} Mbps") },
-                                )
-                            }
-                        }
-                        Text(
-                            text = "Adaptive bitrate automatically steps down during network congestion.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
                     }
                 }
             }
 
+            item(key = "appearance") {
+                SettingsCard(
+                    icon = Icons.Rounded.Contrast,
+                    title = stringResource(R.string.theme_title),
+                    subtitle = stringResource(R.string.theme_hint),
+                ) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            val label = when (mode) {
+                                ThemeMode.SYSTEM -> R.string.system_language
+                                ThemeMode.LIGHT -> R.string.theme_light
+                                ThemeMode.DARK -> R.string.theme_dark
+                            }
+                            FilterChip(selected = themeMode == mode, onClick = { onThemeMode(mode) },
+                                label = { Text(stringResource(label)) })
+                        }
+                    }
+                }
+            }
+
+            item(key = "network_section") { NetworkSettingsCard(form, onUpdateForm) }
+            item(key = "host_security_section") { HostSecuritySettingsCard(form, onUpdateForm) }
+            item(key = "host_quality_section") { HostQualitySettingsCard(form, onUpdateForm) }
             // Section 4: Footer Actions & Device Metadata
             item(key = "device_meta") {
                 Surface(
@@ -401,17 +198,17 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "Engine Information",
+                            text = stringResource(R.string.engine_info),
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Device ID: ${uiState.formattedDeviceId}",
+                            text = stringResource(R.string.device_id_value, uiState.formattedDeviceId),
                             style = MonoTelemetry,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = "Platform: ${uiState.deviceInfo.platform.ifBlank { "android" }} · Engine: ${uiState.deviceInfo.version.ifBlank { "v0.2" }}",
+                            text = stringResource(R.string.platform_engine, uiState.deviceInfo.platform.ifBlank { "android" }, uiState.deviceInfo.version.ifBlank { "v0.2" }),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -422,7 +219,7 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = MaterialTheme.shapes.small,
                             ) {
-                                Text("Discard Unsaved Changes")
+                                Text(stringResource(R.string.discard_changes))
                             }
                         }
                     }
@@ -437,7 +234,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsCard(
+internal fun SettingsCard(
     icon: ImageVector,
     title: String,
     subtitle: String,
@@ -483,7 +280,7 @@ private fun SettingsCard(
 }
 
 @Composable
-private fun SettingsSwitchRow(
+internal fun SettingsSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,

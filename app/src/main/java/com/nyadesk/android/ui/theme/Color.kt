@@ -23,7 +23,7 @@ val NyaSakura20 = Color(0xFF5C0B35)
 val NyaSakura30 = Color(0xFF83184D)
 
 // Light Neutrals — crisp desktop-inspired alabaster & slate
-val LightBackground = Color(0xFFF6F8FC)
+val LightBackground = Color(0xFFEEF3F6)
 val LightSurface = Color(0xFFFFFFFF)
 val LightSurfaceVariant = Color(0xFFECEFF7)
 val LightSurfaceContainerLow = Color(0xFFF9FAFD)

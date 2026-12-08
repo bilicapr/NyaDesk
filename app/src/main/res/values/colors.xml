@@ -4,4 +4,5 @@
     <color name="nyadesk_primary_dark">#3F4FD6</color>
     <color name="nyadesk_surface_dark">#11131C</color>
     <color name="nyadesk_accent">#2DD4BF</color>
+    <color name="nyadesk_window_background">#EEF3F6</color>
 </resources>

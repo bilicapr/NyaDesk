@@ -9,6 +9,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
@@ -19,6 +20,7 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.nyadesk.android.AppLanguage
 import com.nyadesk.android.R
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,12 +64,14 @@ class HostForegroundService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var activeViewerCount: Int = 0
+    private var stopObservingLanguage: (() -> Unit)? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        stopObservingLanguage = AppLanguage.observeLegacyChanges(this, ::refreshNotificationLanguage)
         ensureNotificationChannel()
     }
 
@@ -184,7 +188,18 @@ class HostForegroundService : Service() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        refreshNotificationLanguage()
+    }
+
+    private fun refreshNotificationLanguage() {
+        ensureNotificationChannel()
+        if (mediaProjection != null) updateNotification(activeViewerCount)
+    }
+
     override fun onDestroy() {
+        stopObservingLanguage?.invoke()
         val hadProjection = mediaProjection != null
         releaseProjectionOnly()
         if (hadProjection) {
@@ -196,13 +211,13 @@ class HostForegroundService : Service() {
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java) ?: return
-            if (manager.getNotificationChannel(CHANNEL_ID) != null) return
+            val strings = AppLanguage.contextFor(this)
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                getString(R.string.host_notification_channel_name),
+                strings.getString(R.string.host_notification_channel_name),
                 NotificationManager.IMPORTANCE_LOW,
             ).apply {
-                description = getString(R.string.host_notification_channel_desc)
+                description = strings.getString(R.string.host_notification_channel_desc)
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
@@ -235,15 +250,16 @@ class HostForegroundService : Service() {
             )
         }
 
+        val strings = AppLanguage.contextFor(this)
         val contentText = if (viewerCount > 0) {
-            "Sharing screen with $viewerCount active viewer${if (viewerCount > 1) "s" else ""}."
+            strings.getString(R.string.notification_viewers, viewerCount)
         } else {
-            getString(R.string.host_notification_text)
+            strings.getString(R.string.host_notification_text)
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.host_notification_title))
+            .setContentTitle(strings.getString(R.string.host_notification_title))
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -256,7 +272,7 @@ class HostForegroundService : Service() {
             }
             .addAction(
                 0,
-                getString(R.string.host_notification_stop),
+                strings.getString(R.string.host_notification_stop),
                 stopPendingIntent,
             )
             .build()
