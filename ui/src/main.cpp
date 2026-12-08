@@ -6,9 +6,9 @@
 #include <QSurfaceFormat>
 #include <QSysInfo>
 
-#include "appstyle.h"
 #include "debuglog.h"
 #include "mainwindow.h"
+#include "preferences.h"
 
 namespace {
 
@@ -55,6 +55,7 @@ int main(int argc, char **argv) {
     glFmt.setSwapInterval(0);
     QSurfaceFormat::setDefaultFormat(glFmt);
     QApplication app(argc, argv);
+    app.setQuitOnLastWindowClosed(false); // Main window can be hidden in the tray.
     app.setOrganizationName(QStringLiteral("NyaDesk"));
     app.setApplicationName(QStringLiteral("NyaDesk"));
     app.setApplicationVersion(QStringLiteral(NYADESK_VERSION));
@@ -69,7 +70,7 @@ int main(int argc, char **argv) {
                  QCoreApplication::applicationFilePath()));
     loadBundledFonts();
     app.setWindowIcon(QIcon(QStringLiteral(":/nyadesk.png")));
-    app.setStyleSheet(AppStyle::styleSheet());
+    Preferences::instance();
 
     MainWindow window;
     window.show();

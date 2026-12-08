@@ -82,7 +82,7 @@ role（ui/host）关联。
 
 | event | data |
 |---|---|
-| `session.state` | `{session_id, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic"\|"relay", addr?, error?, recoverable?:bool}` |
+| `session.state` | `{session_id, request_id?, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic"\|"relay", addr?, error?, recoverable?:bool}` |
 | `session.permission` | `{session_id, view:bool, control:bool}` |
 | `session.incoming` | `{session_id, from_device_id, from_name?, from_platform?, from_public_ip?, fingerprint, auto_accept, requires_approval, has_pairing_code, allow_control, fps, bitrate_kbps, resolution, codec}`（host 与需要审批时的本机 ui 侧收到连接请求） |
 | `session.approved` | `{session_id, allow:{view:bool, control:bool}}`（由本机 UI 审批通过时通知 host） |
@@ -94,6 +94,11 @@ role（ui/host）关联。
 | `device.online` | `{device_id, online:bool}` |
 | `network.changed` | `{ok:true}`（本机网卡 IP 变化时触发） |
 | `error` | `{code, message}` |
+
+Desktop outbound session events may include `request_id`, the local IPC `session.connect`
+request's ID. Events can arrive before the response; use it to associate pre-response
+state with the pending request, then use `session_id` to route the session's media
+and events. It is never sent to the remote peer.
 
 ### 2.2 输入事件（type 3，JSON）
 

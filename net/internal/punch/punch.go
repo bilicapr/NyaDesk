@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,8 @@ type Socket struct {
 	probes       map[uint64]chan netip.AddrPort
 	cachedSTUN   netip.AddrPort
 	cachedAt     time.Time
+	cachedFor    []string
+	stunEpoch    uint64
 }
 
 // componentLogger namespaces punch diagnostics and falls back to the process
@@ -75,26 +78,31 @@ func (s *Socket) logger() *slog.Logger {
 	return componentLogger()
 }
 
-func (s *Socket) getCachedSTUN() (netip.AddrPort, bool) {
+func (s *Socket) stunSnapshot(servers []string) (netip.AddrPort, time.Duration, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cachedSTUN.IsValid() && time.Since(s.cachedAt) < stunCacheTTL {
-		return s.cachedSTUN, true
+	if age := time.Since(s.cachedAt); len(servers) > 0 && s.cachedSTUN.IsValid() && age < stunCacheTTL && slices.Equal(s.cachedFor, servers) {
+		return s.cachedSTUN, age, s.stunEpoch
 	}
-	return netip.AddrPort{}, false
+	return netip.AddrPort{}, 0, s.stunEpoch
 }
 
-func (s *Socket) setCachedSTUN(addr netip.AddrPort) {
+func (s *Socket) setCachedSTUN(addr netip.AddrPort, servers []string, epoch uint64) {
 	s.mu.Lock()
-	s.cachedSTUN = addr
-	s.cachedAt = time.Now()
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if epoch == s.stunEpoch {
+		s.cachedSTUN = addr
+		s.cachedAt = time.Now()
+		s.cachedFor = slices.Clone(servers)
+	}
 }
 
 func (s *Socket) invalidateSTUN() {
 	s.mu.Lock()
 	s.cachedSTUN = netip.AddrPort{}
 	s.cachedAt = time.Time{}
+	s.cachedFor = nil
+	s.stunEpoch++
 	s.mu.Unlock()
 }
 
@@ -383,7 +391,8 @@ func (s Sockets) WarmSTUN(ctx context.Context, servers []string) {
 	}
 	log := s.logger()
 	for _, socket := range s.all() {
-		go func(socket *Socket) {
+		_, _, epoch := socket.stunSnapshot(servers)
+		go func() {
 			start := time.Now()
 			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
@@ -394,14 +403,14 @@ func (s Sockets) WarmSTUN(ctx context.Context, servers []string) {
 			log.Debug("stun warmup started", "family", socket.Family, "servers", len(servers),
 				"local_addr", socket.conn.LocalAddr().String())
 			if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
-				socket.setCachedSTUN(addr)
+				socket.setCachedSTUN(addr, servers, epoch)
 				log.Info("stun warmup mapped", "family", socket.Family, "mapped", addr.String(),
 					"elapsed_ms", time.Since(start).Milliseconds())
 			} else {
 				log.Warn("stun warmup failed", "family", socket.Family, "error", err,
 					"elapsed_ms", time.Since(start).Milliseconds())
 			}
-		}(socket)
+		}()
 	}
 }
 
@@ -535,14 +544,19 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 		result = append(result, signal.Candidate{Addr: addr.String(), Family: family, Type: kind})
 	}
 	all := s.all()
-	var needSTUN []*Socket
+	type refresh struct {
+		socket *Socket
+		epoch  uint64
+	}
+	var needSTUN []refresh
 	for _, socket := range all {
-		if cached, ok := socket.getCachedSTUN(); ok {
+		cached, age, epoch := socket.stunSnapshot(servers)
+		if cached.IsValid() {
 			log.Debug("srflx candidate from cache", "addr", cached.String(), "family", socket.Family,
-				"age_ms", time.Since(socket.cachedAt).Milliseconds())
+				"age_ms", age.Milliseconds())
 			add(cached, socket.Family, "srflx")
 		} else if len(servers) > 0 {
-			needSTUN = append(needSTUN, socket)
+			needSTUN = append(needSTUN, refresh{socket, epoch})
 			log.Debug("srflx candidate needs stun", "family", socket.Family)
 		}
 	}
@@ -551,8 +565,9 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 	if trickleStarted {
 		log.Info("stun refresh started", "sockets", len(needSTUN), "servers", len(servers),
 			"timeout_ms", 2500)
-		for _, socket := range needSTUN {
-			go func(socket *Socket) {
+		for _, refresh := range needSTUN {
+			socket, epoch := refresh.socket, refresh.epoch
+			go func() {
 				start := time.Now()
 				qctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 				defer cancel()
@@ -561,7 +576,7 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 					family = "ip6"
 				}
 				if addr, err := stun.QueryAny(qctx, socket, family, servers); err == nil && addr.IsValid() {
-					socket.setCachedSTUN(addr)
+					socket.setCachedSTUN(addr, servers, epoch)
 					log.Info("srflx trickled", "addr", addr.String(), "family", socket.Family,
 						"elapsed_ms", time.Since(start).Milliseconds())
 					onCandidate(signal.Candidate{Addr: addr.String(), Family: socket.Family, Type: "srflx"})
@@ -569,7 +584,7 @@ func (s Sockets) GatherStream(ctx context.Context, servers []string, onCandidate
 					log.Warn("srflx refresh failed", "family", socket.Family, "error", err,
 						"elapsed_ms", time.Since(start).Milliseconds())
 				}
-			}(socket)
+			}()
 		}
 	}
 	log.Info("gather stream candidates", "count", len(result), "summary", candidateBrief(result),
@@ -600,9 +615,10 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 	var pending int
 	mappings := make(chan mapping, len(all))
 	for _, socket := range all {
-		if cached, ok := socket.getCachedSTUN(); ok {
+		cached, age, epoch := socket.stunSnapshot(servers)
+		if cached.IsValid() {
 			log.Debug("srflx candidate from cache", "addr", cached.String(), "family", socket.Family,
-				"age_ms", time.Since(socket.cachedAt).Milliseconds())
+				"age_ms", age.Milliseconds())
 			add(cached, socket.Family, "srflx")
 			continue
 		}
@@ -611,7 +627,7 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 			continue
 		}
 		pending++
-		go func(socket *Socket) {
+		go func() {
 			start := time.Now()
 			family := "ip4"
 			if socket.Family == "ipv6" {
@@ -619,7 +635,7 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 			}
 			m := mapping{family: socket.Family}
 			if addr, err := stun.QueryAny(ctx, socket, family, servers); err == nil && addr.IsValid() {
-				socket.setCachedSTUN(addr)
+				socket.setCachedSTUN(addr, servers, epoch)
 				m.addr = addr
 				log.Info("stun mapping gathered", "addr", addr.String(), "family", socket.Family,
 					"elapsed_ms", time.Since(start).Milliseconds())
@@ -628,7 +644,7 @@ func (s Sockets) Gather(ctx context.Context, servers []string) []signal.Candidat
 					"elapsed_ms", time.Since(start).Milliseconds())
 			}
 			mappings <- m
-		}(socket)
+		}()
 	}
 	for range pending {
 		m := <-mappings

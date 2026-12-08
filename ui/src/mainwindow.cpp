@@ -1,3 +1,5 @@
+#include "appstyle.h"
+#include "preferences.h"
 #include "mainwindow.h"
 
 #include <QClipboard>
@@ -62,21 +64,23 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     m_nav->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_nav->setIconSize(QSize(16, 16));
 
-    auto addHeader = [this](const QString &text) {
-        auto *item = new QListWidgetItem(text, m_nav);
+    auto addHeader = [this](const char *source) {
+        auto *item = new QListWidgetItem(m_nav);
+        I18n::update(m_nav, [item, source] { item->setText(I18n::tr(source)); });
         item->setFlags(Qt::NoItemFlags);
         item->setSizeHint(QSize(0, 30));
     };
-    auto addPage = [this](const QString &iconName, const QString &text, int page) {
-        auto *item = new QListWidgetItem(text, m_nav);
+    auto addPage = [this](const QString &iconName, const char *source, int page) {
+        auto *item = new QListWidgetItem(m_nav);
+        I18n::update(m_nav, [item, source] { item->setText(I18n::tr(source)); });
         item->setData(Qt::UserRole, page);
         item->setData(Qt::UserRole + 1, iconName);
         item->setIcon(Icons::icon(iconName, QColor(0x3c, 0x40, 0x48), 16));
         item->setSizeHint(QSize(0, 38));
     };
-    addHeader(QStringLiteral("远程协助"));
-    addPage(QStringLiteral("link"), QStringLiteral("开始协助"), 0);
-    addPage(QStringLiteral("bookmark-star"), QStringLiteral("收藏设备"), 1);
+    addHeader(QT_TRANSLATE_NOOP("NyaDesk", "远程协助"));
+    addPage(QStringLiteral("link"), QT_TRANSLATE_NOOP("NyaDesk", "开始协助"), 0);
+    addPage(QStringLiteral("bookmark-star"), QT_TRANSLATE_NOOP("NyaDesk", "收藏设备"), 1);
     sideLayout->addWidget(m_nav);
 
     m_signalRow = new QWidget(sidebar);
@@ -87,16 +91,17 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     m_signalIcon->setFixedSize(16, 16);
     m_signalIcon->setAlignment(Qt::AlignCenter);
     m_signalIcon->setStyleSheet(QStringLiteral("background:transparent;"));
-    m_signalText = new QLabel(QStringLiteral("正在连接信令…"), m_signalRow);
-    m_signalText->setStyleSheet(QStringLiteral("color:#d97706;font-size:12px;background:transparent;"));
+    m_signalText = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "正在连接信令…"), m_signalRow);
+    m_signalText->setObjectName(QStringLiteral("signalingBadge"));
+    AppStyle::setState(m_signalText, "signalState", QStringLiteral("pending"));
     sigLayout->addWidget(m_signalIcon);
     sigLayout->addWidget(m_signalText, 1);
     sideLayout->addWidget(m_signalRow);
     setSignalingBadge(false, true);
 
-    m_debugButton = new QPushButton(QStringLiteral("调试日志"), sidebar);
+    m_debugButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "调试日志"), sidebar);
     m_debugButton->setObjectName(QStringLiteral("navButton"));
-    m_debugButton->setIcon(Icons::icon(QStringLiteral("bug"), QColor(0x3c, 0x40, 0x48), 15));
+    AppStyle::bindColorIcon(m_debugButton, QStringLiteral("bug"), QColor(0x3c, 0x40, 0x48), 15);
     m_debugButton->setIconSize(QSize(15, 15));
     m_debugButton->setCursor(Qt::PointingHandCursor);
     connect(m_debugButton, &QPushButton::clicked, this, [this] {
@@ -104,7 +109,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     });
     sideLayout->addWidget(m_debugButton);
 
-    m_settingsButton = new QPushButton(QStringLiteral("设置"), sidebar);
+    m_settingsButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "设置"), sidebar);
     m_settingsButton->setObjectName(QStringLiteral("navButton"));
     m_settingsButton->setIcon(Icons::icon(QStringLiteral("settings"), QColor(0x3c, 0x40, 0x48), 15));
     m_settingsButton->setIconSize(QSize(15, 15));
@@ -135,9 +140,9 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     auto *barDot = new QLabel(QStringLiteral("●"), m_controlledBar);
     barDot->setStyleSheet(QStringLiteral("color:#7dd3fc;font-size:12px;background:transparent;"));
     barLayout->addWidget(barDot);
-    m_controlledText = new QLabel(QStringLiteral("本机正被远程控制"), m_controlledBar);
+    m_controlledText = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "本机正被远程控制"), m_controlledBar);
     barLayout->addWidget(m_controlledText, 1);
-    m_controlledDisconnect = new QPushButton(QStringLiteral("断开"), m_controlledBar);
+    m_controlledDisconnect = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "断开"), m_controlledBar);
     m_controlledDisconnect->setObjectName(QStringLiteral("controlledDisconnect"));
     m_controlledDisconnect->setCursor(Qt::PointingHandCursor);
     connect(m_controlledDisconnect, &QPushButton::clicked, this, [this] {
@@ -204,10 +209,6 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     connect(m_net, &NetClient::connectFailed, this, &MainWindow::onDaemonConnectFailed);
     connect(m_net, &NetClient::response, this, &MainWindow::onResponse);
     connect(m_net, &NetClient::eventReceived, this, &MainWindow::onEvent);
-    connect(m_net, &NetClient::videoFrame, this, [this](const QByteArray &payload) {
-        if (m_remoteWindow)
-            m_remoteWindow->handleVideoFrame(payload);
-    });
     connect(m_net, &NetClient::errorOccurred, this, &MainWindow::onError);
 
     connect(m_assist, &AssistPage::connectRequested, this, &MainWindow::onConnectRequested);
@@ -225,7 +226,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
             });
     connect(m_assist, &AssistPage::pairingRequested, this, [this] {
         if (!m_net->isConnected()) {
-            appendLog(QStringLiteral("守护进程未连接，操作已忽略。"));
+            appendLog(I18n::tr("守护进程未连接，操作已忽略。"));
             return;
         }
         const QString id = m_net->sendRequest(QStringLiteral("pairing.create"), {});
@@ -236,7 +237,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         m_assist->setPairingPolicy(refresh, mode, customCode);
         m_settings->setPairingPolicy(refresh, mode, customCode);
         if (!m_net->isConnected()) {
-            appendLog(QStringLiteral("守护进程未连接，验证码策略未保存。"));
+            appendLog(I18n::tr("守护进程未连接，验证码策略未保存。"));
             return;
         }
         QJsonObject params{
@@ -250,36 +251,35 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     connect(m_assist, &AssistPage::pairingPolicyChanged, this, syncPairingPolicy);
     connect(m_settings, &SettingsPage::pairingPolicyChanged, this, syncPairingPolicy);
     connect(m_settings, &SettingsPage::policyChanged, this, &MainWindow::onPolicyChanged);
-    connect(m_settings, &SettingsPage::saveRequested, this,
-            [this](const QString &url, const QStringList &stun, int fps, int bitrateKbps,
-                   const QString &resolution, const QString &codec, bool allowInsecureHttp,
-                   bool preferPhysicalUdp) {
-#ifndef Q_OS_WIN
-                Q_UNUSED(preferPhysicalUdp);
-#endif
-                if (!m_net->isConnected()) {
-                    m_settings->setSaveResult(false, QStringLiteral("守护进程未连接"));
-                    return;
-                }
-                QJsonObject params{
-                    {QStringLiteral("server_url"), url},
-                    {QStringLiteral("stun"), QJsonArray::fromStringList(stun)},
-                    {QStringLiteral("fps"), fps},
-                    {QStringLiteral("bitrate_kbps"), bitrateKbps},
-                    {QStringLiteral("resolution"), resolution},
-                    {QStringLiteral("codec"), codec},
-                    {QStringLiteral("allow_insecure_http"), allowInsecureHttp},
-#ifdef Q_OS_WIN
-                    {QStringLiteral("prefer_physical_udp"), preferPhysicalUdp},
-#endif
-                };
-                const QString id =
-                    m_net->sendRequest(QStringLiteral("settings.update"), params);
-                m_pending.insert(id, QStringLiteral("settings.update"));
-            });
+    connect(m_settings, &SettingsPage::qualitySaveRequested, this, [this](const QJsonObject &settings) {
+        if (!m_net->isConnected()) {
+            m_settings->setSaveResult(false, I18n::tr("守护进程未连接"));
+            return;
+        }
+        const QString id = m_net->sendRequest(QStringLiteral("settings.update"), settings);
+        m_pending.insert(id, QStringLiteral("quality.save"));
+    });
+    connect(m_settings, &SettingsPage::networkSaveRequested, this, [this](const QJsonObject &settings) {
+        if (!m_net->isConnected()) {
+            m_settings->setNetworkDisconnected();
+            return;
+        }
+        m_networkSaveId = m_net->sendRequest(QStringLiteral("settings.update"), settings);
+    });
 
     m_nav->setCurrentRow(1);
     setupTrayIcon();
+    connect(Preferences::instance(), &Preferences::themeChanged, this, [this] {
+        updateNavIcons();
+        m_settingsButton->setIcon(Icons::icon(QStringLiteral("settings"),
+            m_settingsButton->isChecked() ? QColor(0x2b, 0x6c, 0xf7) : QColor(0x3c, 0x40, 0x48), 15));
+        setSignalingBadge(m_signalingOnline, m_signalingConnecting, m_signalingError);
+    });
+    I18n::update(this, [this] {
+        setSignalingBadge(m_signalingOnline, m_signalingConnecting, m_signalingError);
+        if (!m_controlledSessionId.isEmpty())
+            updateControlledBanner();
+    });
 
     m_profile = qEnvironmentVariable("NYADESK_PROFILE", QStringLiteral("default"));
     m_procs = new ProcessManager(this);
@@ -288,6 +288,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     connect(m_attachTimer, &QTimer::timeout, this, &MainWindow::tryAttachDaemon);
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
         m_quitting = true;
+        closeRemoteWindows();
         if (m_tray)
             m_tray->hide();
         if (m_procs)
@@ -326,11 +327,11 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
             }
             m_assist->fillPeerInput(targetId);
             if (QMessageBox::question(
-                    this, QStringLiteral("识别到远程协助邀请"),
-                    QStringLiteral("检测到剪贴板中的设备 ID：%1%2\n是否立即发起远程控制？")
+                    this, I18n::tr("识别到远程协助邀请"),
+                    I18n::tr("检测到剪贴板中的设备 ID：%1%2\n是否立即发起远程控制？")
                         .arg(targetId,
                              targetCode.isEmpty() ? QString()
-                                                  : QStringLiteral("（含配对码）")),
+                                                  : I18n::tr("（含配对码）")),
                     QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes) {
                 m_settingsButton->setChecked(false);
                 m_nav->setCurrentRow(1);
@@ -354,13 +355,14 @@ void MainWindow::setupTrayIcon() {
         return;
 
     m_tray = new QSystemTrayIcon(QIcon(QStringLiteral(":/nyadesk.png")), this);
-    m_tray->setToolTip(QStringLiteral("NyaDesk 远程协助"));
+    I18n::bind(m_tray, &QSystemTrayIcon::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "NyaDesk 远程协助"));
 
     auto *trayMenu = new QMenu(this);
     const QColor iconColor(0x3c, 0x40, 0x48);
 
     auto *actShow = trayMenu->addAction(
-        Icons::icon(QStringLiteral("monitor"), iconColor, 15), QStringLiteral("显示主窗口"));
+        Icons::icon(QStringLiteral("monitor"), iconColor, 15), I18n::tr("显示主窗口"));
+    I18n::bind(actShow, &QAction::setText, QT_TRANSLATE_NOOP("NyaDesk", "显示主窗口"));
     connect(actShow, &QAction::triggered, this, [this] {
         showNormal();
         raise();
@@ -371,16 +373,9 @@ void MainWindow::setupTrayIcon() {
 
     auto *actQuit = trayMenu->addAction(
         Icons::icon(QStringLiteral("log-out"), QColor(0xe5, 0x39, 0x35), 15),
-        QStringLiteral("退出 NyaDesk"));
-    connect(actQuit, &QAction::triggered, this, [this] {
-        m_quitting = true;
-        closeAllApprovalPopups();
-        if (m_remoteWindow)
-            m_remoteWindow->close();
-        if (m_tray)
-            m_tray->hide();
-        qApp->quit();
-    });
+        I18n::tr("退出 NyaDesk"));
+    I18n::bind(actQuit, &QAction::setText, QT_TRANSLATE_NOOP("NyaDesk", "退出 NyaDesk"));
+    connect(actQuit, &QAction::triggered, this, &MainWindow::quitAfterSavingSettings);
 
     m_tray->setContextMenu(trayMenu);
     connect(m_tray, &QSystemTrayIcon::activated, this,
@@ -410,6 +405,7 @@ void MainWindow::updateNavIcons() {
 }
 
 void MainWindow::closeEvent(QCloseEvent *event) {
+    m_settings->saveNetworkText();
     const bool minimizeToTray =
         QSettings().value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
     if (!m_quitting && minimizeToTray && m_tray && m_tray->isVisible()) {
@@ -419,19 +415,13 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             m_trayNotified = true;
             m_tray->showMessage(
                 QStringLiteral("NyaDesk"),
-                QStringLiteral("NyaDesk 已最小化到系统托盘，仍可接收远程协助"),
+                I18n::tr("NyaDesk 已最小化到系统托盘，仍可接收远程协助"),
                 QSystemTrayIcon::Information, 3000);
         }
         return;
     }
-    m_quitting = true;
-    closeAllApprovalPopups();
-    if (m_remoteWindow)
-        m_remoteWindow->close();
-    if (m_tray)
-        m_tray->hide();
-    FramelessWindow::closeEvent(event);
-    qApp->quit();
+    event->ignore();
+    quitAfterSavingSettings();
 }
 
 void MainWindow::startDaemonConnection() {
@@ -450,8 +440,8 @@ void MainWindow::tryAttachDaemon() {
         return;
     if (++m_attachAttempts >= 75) {
         m_attachTimer->stop();
-        appendLog(QStringLiteral("无法连接本地 nyadesk-net 守护进程。"));
-        setSignalingBadge(false, false, QStringLiteral("本地服务未响应"));
+        appendLog(I18n::tr("无法连接本地 nyadesk-net 守护进程。"));
+        setSignalingBadge(false, false, I18n::tr("本地服务未响应"));
         return;
     }
     m_attachInFlight = true;
@@ -463,40 +453,42 @@ void MainWindow::onDaemonConnectFailed(const QString &) {
     if (m_initialProbe) {
         m_initialProbe = false;
         if (!m_procs->start(m_profile)) {
-            appendLog(QStringLiteral("本机服务启动失败：%1").arg(m_procs->lastError()));
+            appendLog(I18n::tr("本机服务启动失败：%1").arg(m_procs->lastError()));
             setSignalingBadge(false, false, m_procs->lastError());
-            m_settings->setServiceStatus(QStringLiteral("本机服务启动失败"));
             return;
         }
-        m_settings->setServiceStatus(QStringLiteral("由本程序启动（退出 NyaDesk 即停止）"));
         m_attachAttempts = 0;
         m_attachTimer->start();
     }
 }
 
 void MainWindow::setSignalingBadge(bool online, bool connecting, const QString &error) {
+    m_signalingOnline = online;
+    m_signalingConnecting = connecting;
+    m_signalingError = error;
     if (!m_signalRow || !m_signalIcon || !m_signalText)
         return;
     if (online) {
         m_signalIcon->setPixmap(Icons::pixmap(QStringLiteral("wifi"), QColor(0x1a, 0x9c, 0x5b), 14));
-        m_signalText->setText(QStringLiteral("信令已连接"));
-        m_signalText->setStyleSheet(QStringLiteral("color:#1a9c5b;font-size:12px;background:transparent;"));
-        m_signalRow->setToolTip(QStringLiteral("已连接信令服务器，可随时发起或接受远控"));
+        m_signalText->setText(I18n::tr("信令已连接"));
+        AppStyle::setState(m_signalText, "signalState", QStringLiteral("online"));
+        m_signalRow->setToolTip(I18n::tr("已连接信令服务器，可随时发起或接受远控"));
     } else if (connecting) {
         m_signalIcon->setPixmap(Icons::pixmap(QStringLiteral("loader"), QColor(0xd9, 0x77, 0x06), 14));
-        m_signalText->setText(QStringLiteral("正在连接信令…"));
-        m_signalText->setStyleSheet(QStringLiteral("color:#d97706;font-size:12px;background:transparent;"));
-        m_signalRow->setToolTip(QStringLiteral("正在连接信令服务器…"));
+        m_signalText->setText(I18n::tr("正在连接信令…"));
+        AppStyle::setState(m_signalText, "signalState", QStringLiteral("pending"));
+        m_signalRow->setToolTip(I18n::tr("正在连接信令服务器…"));
     } else {
         m_signalIcon->setPixmap(Icons::pixmap(QStringLiteral("wifi-off"), QColor(0xd6, 0x45, 0x45), 14));
-        m_signalText->setText(QStringLiteral("信令离线"));
-        m_signalText->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;background:transparent;"));
-        m_signalRow->setToolTip(error.isEmpty() ? QStringLiteral("信令服务器离线") : error);
+        m_signalText->setText(I18n::tr("信令离线"));
+        AppStyle::setState(m_signalText, "signalState", QStringLiteral("offline"));
+        m_signalRow->setToolTip(error.isEmpty() ? I18n::tr("信令服务器离线") : error);
     }
 }
 
 MainWindow::~MainWindow() {
     closeAllApprovalPopups();
+    closeRemoteWindows();
     // Destroy order matters: stopping the daemon makes the sockets emit
     // disconnect signals, which must not reach a half-destroyed window.
     if (m_net) {
@@ -518,12 +510,11 @@ void MainWindow::onDaemonConnected() {
     m_attachInFlight = false;
     if (m_attachTimer && m_attachTimer->isActive()) {
         m_attachTimer->stop();
-        appendLog(QStringLiteral("已启动本机服务（nyadesk-net / nyadesk-host）。"));
+        appendLog(I18n::tr("已启动本机服务（nyadesk-net / nyadesk-host）。"));
     } else if (m_initialProbe) {
         m_initialProbe = false;
-        m_settings->setServiceStatus(QStringLiteral("外部守护进程"));
     }
-    appendLog(QStringLiteral("已连接 nyadesk-net。"));
+    appendLog(I18n::tr("已连接 nyadesk-net。"));
     const QString id = m_net->sendRequest(QStringLiteral("device.info"), {});
     m_pending.insert(id, QStringLiteral("device.info"));
 
@@ -539,80 +530,103 @@ void MainWindow::onDaemonConnected() {
 
 void MainWindow::onDaemonDisconnected() {
     closeAllApprovalPopups();
-    m_connectingSessionId.clear();
-    m_cancelPendingJoin = false;
-    appendLog(QStringLiteral("与 nyadesk-net 的连接已断开。"));
+    finishConnectAttempt();
+    m_pending.clear();
+    m_networkSaveId.clear();
+    m_settings->setNetworkDisconnected();
+    if (m_quitting)
+        qApp->quit();
+    hideControlledBanner();
+    m_incomingPeers.clear();
+    for (const auto &connection : m_remoteWindows) {
+        if (connection.window && !connection.window->sessionEnded())
+            connection.window->notifyRemoteDisconnected(I18n::tr("与本地服务的连接已断开"));
+    }
+    appendLog(I18n::tr("与 nyadesk-net 的连接已断开。"));
     m_assist->setBusy(false);
-    setSignalingBadge(false, false, QStringLiteral("与本地守护进程断开"));
+    setSignalingBadge(false, false, I18n::tr("与本地守护进程断开"));
 }
 
-void MainWindow::connectToTarget(const QString &deviceId, const QString &pairingCode) {
-    m_cancelPendingJoin = false;
-    m_connectingSessionId.clear();
-    m_pendingPairingCode = pairingCode;
-    m_lastTargetDeviceId = deviceId;
-    m_lastTargetPairingCode = pairingCode;
-    const QString id = m_net->connectSession(deviceId, QString(), QStringLiteral("control"),
-                                             pairingCode);
-    m_pending.insert(id, QStringLiteral("session.connect"));
-    if (pairingCode.isEmpty()) {
-        m_assist->setBusy(true, QStringLiteral("等待对方同意连接…"));
-        appendLog(QStringLiteral("正在直连设备 %1（未使用配对码，等待对方确认…）").arg(deviceId));
-    } else {
-        m_assist->setBusy(true, QStringLiteral("正在建立直连…"));
-        appendLog(QStringLiteral("正在使用配对码连接设备 %1 …").arg(deviceId));
+bool MainWindow::connectToTarget(const QString &deviceId, const QString &pairingCode) {
+    if (m_quitting || !m_net->isConnected())
+        return false;
+    for (const auto &connection : m_remoteWindows) {
+        auto *window = connection.window.data();
+        if (window && !window->sessionEnded() && connection.target.deviceId == deviceId) {
+            if (window->isMinimized())
+                window->showNormal();
+            window->raise();
+            window->activateWindow();
+            return true;
+        }
     }
+    if (!m_connectRequestId.isEmpty())
+        return false;
+
+    m_connectingTarget = {deviceId, pairingCode};
+    m_connectRequestId = m_net->connectSession(deviceId, QString(), QStringLiteral("control"),
+                                                pairingCode);
+    m_pending.insert(m_connectRequestId, QStringLiteral("session.connect"));
+    if (pairingCode.isEmpty()) {
+        m_assist->setBusy(true, I18n::tr("等待对方同意连接…"));
+        appendLog(I18n::tr("正在直连设备 %1（未使用配对码，等待对方确认…）").arg(deviceId));
+    } else {
+        m_assist->setBusy(true, I18n::tr("正在建立直连…"));
+        appendLog(I18n::tr("正在使用配对码连接设备 %1 …").arg(deviceId));
+    }
+    return true;
 }
 
 void MainWindow::onConnectRequested(const QString &input, const QString &pairingCode) {
     if (!m_net->isConnected()) {
-        appendLog(QStringLiteral("守护进程未连接，操作已忽略。"));
-        m_assist->setConnectingStatus(QStringLiteral("本机服务未连接，请稍后重试"), true);
+        appendLog(I18n::tr("守护进程未连接，操作已忽略。"));
+        m_assist->setConnectingStatus(I18n::tr("本机服务未连接，请稍后重试"), true);
         return;
     }
-    m_cancelPendingJoin = false;
-    static const QString alphabet = QStringLiteral("23456789ABCDEFGHJKLMNPQRSTUVWXYZ");
+    static const QRegularExpression deviceIdPattern(QStringLiteral("^[23456789A-HJ-NP-Z]{9}$"));
     const QString upper = input.toUpper();
-    bool isDeviceId = upper.size() == 9;
-    for (const QChar c : upper) {
-        if (!alphabet.contains(c)) {
-            isDeviceId = false;
-            break;
-        }
-    }
-    if (isDeviceId) {
+    if (deviceIdPattern.match(upper).hasMatch()) {
         connectToTarget(upper, pairingCode);
         return;
     }
+    if (!m_connectRequestId.isEmpty())
+        return;
 
-    m_pendingPairingCode = input;
+    m_connectingTarget = {QString(), input};
+    const QJsonObject params{{QStringLiteral("code"), input}};
+    m_connectRequestId = m_net->sendRequest(QStringLiteral("pairing.join"), params);
+    m_pending.insert(m_connectRequestId, QStringLiteral("pairing.join"));
+    m_assist->setBusy(true, I18n::tr("正在查找设备…"));
+    appendLog(I18n::tr("正在查找设备 %1 …").arg(input));
+}
+
+void MainWindow::finishConnectAttempt() {
+    m_pending.remove(m_connectRequestId);
+    m_connectRequestId.clear();
     m_connectingSessionId.clear();
-    QJsonObject params{{QStringLiteral("code"), input}};
-    const QString id = m_net->sendRequest(QStringLiteral("pairing.join"), params);
-    m_pending.insert(id, QStringLiteral("pairing.join"));
-    m_assist->setBusy(true, QStringLiteral("正在查找设备…"));
-    appendLog(QStringLiteral("正在查找设备 %1 …").arg(input));
+    m_connectingTarget = {};
+    m_assist->setBusy(false);
 }
 
 void MainWindow::onCancelConnectRequested() {
-    m_pendingPairingCode.clear();
-    if (!m_connectingSessionId.isEmpty() && m_net && m_net->isConnected()) {
-        const QString sid = m_connectingSessionId;
-        m_connectingSessionId.clear();
-        m_net->closeSession(sid);
-        appendLog(QStringLiteral("已取消连接：%1").arg(sid));
+    if (!m_connectingSessionId.isEmpty()) {
+        if (m_net->isConnected())
+            m_net->closeSession(m_connectingSessionId);
+        appendLog(I18n::tr("已取消连接：%1").arg(m_connectingSessionId));
     } else {
-        m_cancelPendingJoin = true;
-        appendLog(QStringLiteral("已取消连接请求。"));
+        // Keep the RPC entry so a late session.connect response can close its session.
+        m_connectRequestId.clear();
+        appendLog(I18n::tr("已取消连接请求。"));
     }
-    m_assist->setBusy(false, QStringLiteral("已取消连接"));
+    finishConnectAttempt();
+    m_assist->setConnectingStatus(I18n::tr("已取消连接"), false);
 }
 
 void MainWindow::onPolicyChanged(bool autoAccept) {
     m_assist->setPolicy(autoAccept);
     m_settings->setPolicy(autoAccept);
     if (!m_net->isConnected()) {
-        appendLog(QStringLiteral("守护进程未连接，策略未保存。"));
+        appendLog(I18n::tr("守护进程未连接，策略未保存。"));
         return;
     }
     // The assist page no longer offers a view-only mode, so control is always
@@ -621,30 +635,43 @@ void MainWindow::onPolicyChanged(bool autoAccept) {
                        {QStringLiteral("allow_control"), true}};
     const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
     m_pending.insert(id, QStringLiteral("policy.update"));
-    appendLog(QStringLiteral("本机被控策略已更新：%1")
-                  .arg(autoAccept ? QStringLiteral("自动接受") : QStringLiteral("需确认")));
+    appendLog(I18n::tr("本机被控策略已更新：%1")
+                  .arg(autoAccept ? I18n::tr("自动接受") : I18n::tr("需确认")));
 }
 
 void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &result,
                             const QJsonObject &error) {
+    if (!m_networkSaveId.isEmpty() && id == m_networkSaveId) {
+        m_networkSaveId.clear();
+        if (!ok)
+            appendLog(I18n::tr("网络设置未保存：%1").arg(error.value(QStringLiteral("message")).toString()));
+        m_settings->finishNetworkSave(ok);
+        if (m_quitting && m_networkSaveId.isEmpty())
+            qApp->quit();
+        return;
+    }
     const QString kind = m_pending.take(id);
+    if ((kind == QLatin1String("session.connect") || kind == QLatin1String("pairing.join")) &&
+        id != m_connectRequestId) {
+        const QString sessionId = result.value(QStringLiteral("session_id")).toString();
+        if (ok && !sessionId.isEmpty() && m_net->isConnected())
+            m_net->closeSession(sessionId);
+        return;
+    }
     if (!ok) {
         const QString message =
-            QStringLiteral("请求失败 [%1]: %2")
+            I18n::tr("请求失败 [%1]: %2")
                 .arg(error.value(QStringLiteral("code")).toString(),
                      error.value(QStringLiteral("message")).toString());
         appendLog(message);
-        if (kind == QLatin1String("settings.update"))
+        if (kind == QLatin1String("quality.save"))
             m_settings->setSaveResult(false, message);
         if (kind == QLatin1String("session.connect") ||
             kind == QLatin1String("pairing.join")) {
-            m_pendingPairingCode.clear();
-            m_connectingSessionId.clear();
-            m_cancelPendingJoin = false;
-            m_assist->setBusy(false);
+            finishConnectAttempt();
             const QString errMsg = error.value(QStringLiteral("message")).toString();
             m_assist->setConnectingStatus(
-                errMsg.isEmpty() ? message : QStringLiteral("连接失败：%1").arg(errMsg), true);
+                errMsg.isEmpty() ? message : I18n::tr("连接失败：%1").arg(errMsg), true);
         }
         return;
     }
@@ -700,46 +727,29 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
     if (kind == QLatin1String("pairing.create")) {
         m_pairCode = result.value(QStringLiteral("code")).toString();
         m_assist->setPairingCode(m_pairCode);
-        appendLog(QStringLiteral("已刷新配对码。"));
+        appendLog(I18n::tr("已刷新配对码。"));
         return;
     }
 
     if (kind == QLatin1String("pairing.join")) {
-        if (m_cancelPendingJoin) {
-            m_cancelPendingJoin = false;
-            m_pendingPairingCode.clear();
-            m_assist->setBusy(false);
-            return;
+        const QString deviceId = result.value(QStringLiteral("device_id")).toString();
+        const QString pairingCode = m_connectingTarget.pairingCode;
+        finishConnectAttempt();
+        if (!deviceId.isEmpty()) {
+            appendLog(I18n::tr("找到设备 %1，正在建立连接 …").arg(deviceId));
+            connectToTarget(deviceId, pairingCode);
         }
-        m_pendingDeviceId = result.value(QStringLiteral("device_id")).toString();
-        const QString pairingCode = m_pendingPairingCode;
-        m_pendingPairingCode.clear();
-        appendLog(QStringLiteral("找到设备 %1，正在建立连接 …").arg(m_pendingDeviceId));
-        connectToTarget(m_pendingDeviceId, pairingCode);
         return;
     }
 
     if (kind == QLatin1String("session.connect")) {
-        const QString sid = result.value(QStringLiteral("session_id")).toString();
-        if (m_cancelPendingJoin) {
-            m_cancelPendingJoin = false;
-            if (!sid.isEmpty() && m_net && m_net->isConnected())
-                m_net->closeSession(sid);
-            m_connectingSessionId.clear();
-            m_assist->setBusy(false);
-            return;
-        }
-        m_connectingSessionId = sid;
-        appendLog(QStringLiteral("会话已创建：%1").arg(sid));
+        m_connectingSessionId = result.value(QStringLiteral("session_id")).toString();
+        appendLog(I18n::tr("会话已创建：%1").arg(m_connectingSessionId));
         return;
     }
 
-    if (kind == QLatin1String("settings.update")) {
+    if (kind == QLatin1String("quality.save")) {
         m_settings->setSaveResult(true, QString());
-        // Pull the new server URL/STUN/policy so the pages reflect the save and
-        // the signaling status refreshes once the daemon reconnects.
-        const QString info = m_net->sendRequest(QStringLiteral("device.info"), {});
-        m_pending.insert(info, QStringLiteral("device.info"));
         return;
     }
 }
@@ -748,81 +758,66 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
     if (event == QLatin1String("session.state")) {
         const QString state = data.value(QStringLiteral("state")).toString();
         const QString sessionId = data.value(QStringLiteral("session_id")).toString();
-        const bool asHost = data.value(QStringLiteral("role")).toString() == QLatin1String("host");
-        if (state == QLatin1String("connected")) {
-            closeApprovalPopup(sessionId);
-            if (asHost) {
-                // 本机是被控端：不打开远程窗口，改为常驻的被控提示条。
+        if (sessionId.isEmpty())
+            return;
+        const bool connected = state == QLatin1String("connected");
+        const bool failed = state == QLatin1String("failed");
+        const bool ended = failed || state == QLatin1String("closed");
+        const QJsonValue error = data.value(QStringLiteral("error"));
+        QString reason = error.isObject() ? error.toObject().value(QStringLiteral("message")).toString()
+                                          : error.toString();
+        if (error.toObject().value(QStringLiteral("code")).toString() == QLatin1String("DEVICE_OFFLINE"))
+            reason = I18n::tr("对方设备未上线");
+        const QString transport = data.value(QStringLiteral("transport")).toString();
+        const QString address = data.value(QStringLiteral("addr")).toString();
+        if (data.value(QStringLiteral("role")).toString() == QLatin1String("host")) {
+            if (connected) {
+                closeApprovalPopup(sessionId);
                 showControlledBanner(sessionId);
-                appendLog(QStringLiteral("本机开始被远程控制：%1（%2 %3）")
-                              .arg(m_incomingPeers.value(sessionId, sessionId),
-                                   data.value(QStringLiteral("transport")).toString(),
-                                   data.value(QStringLiteral("addr")).toString()));
-            } else {
-                if (sessionId == m_connectingSessionId)
-                    m_connectingSessionId.clear();
-                m_assist->setBusy(false);
-                appendLog(QStringLiteral("会话 %1 已连接（%2 %3）")
-                              .arg(sessionId,
-                                   data.value(QStringLiteral("transport")).toString(),
-                                   data.value(QStringLiteral("addr")).toString()));
-                openRemoteWindow(sessionId, QStringLiteral("远程设备 %1").arg(sessionId));
-            }
-        } else if (state == QLatin1String("failed")) {
-            const bool wasPopup = m_approvalPopups.contains(sessionId);
-            closeApprovalPopup(sessionId);
-            const QString errText = data.value(QStringLiteral("error")).toString();
-            if (asHost) {
+                appendLog(I18n::tr("本机开始被远程控制：%1（%2 %3）")
+                              .arg(m_incomingPeers.value(sessionId, sessionId), transport, address));
+            } else if (ended) {
+                closeApprovalPopup(sessionId);
                 if (sessionId == m_controlledSessionId)
                     hideControlledBanner();
                 m_incomingPeers.remove(sessionId);
-                appendLog(QStringLiteral("被控会话异常结束：%1").arg(errText));
-                return;
+                appendLog(failed ? I18n::tr("被控会话异常结束：%1").arg(reason)
+                                 : I18n::tr("本机被控结束：%1").arg(sessionId));
             }
-            if (!wasPopup && (sessionId == m_connectingSessionId || m_connectingSessionId.isEmpty())) {
-                if (sessionId == m_connectingSessionId)
-                    m_connectingSessionId.clear();
-                m_assist->setBusy(false);
-                m_assist->setConnectingStatus(
-                    errText.isEmpty() ? QStringLiteral("连接失败")
-                                      : QStringLiteral("连接失败：%1").arg(errText),
-                    true);
+            return;
+        }
+
+        const QString requestId = data.value(QStringLiteral("request_id")).toString();
+        const bool dialing = sessionId == m_connectingSessionId ||
+                             (!requestId.isEmpty() && requestId == m_connectRequestId);
+        if (dialing)
+            m_connectingSessionId = sessionId;
+        if (connected) {
+            if (dialing) {
+                const RemoteTarget target = m_connectingTarget;
+                finishConnectAttempt();
+                appendLog(I18n::tr("会话 %1 已连接（%2 %3）").arg(sessionId, transport, address));
+                openRemoteWindow(sessionId, target);
+                if (auto *window = m_remoteWindows.value(sessionId).window.data())
+                    window->setStatus(-1.0, address, transport);
             }
-            appendLog(QStringLiteral("会话 %1 失败：%2").arg(sessionId, errText));
-            if (m_remoteWindow && m_remoteWindow->sessionId() == sessionId)
-                m_remoteWindow->notifyRemoteDisconnected(errText);
-        } else if (state == QLatin1String("closed")) {
-            const bool wasPopup = m_approvalPopups.contains(sessionId);
-            closeApprovalPopup(sessionId);
-            if (asHost) {
-                if (sessionId == m_controlledSessionId)
-                    hideControlledBanner();
-                m_incomingPeers.remove(sessionId);
-                appendLog(QStringLiteral("本机被控结束：%1").arg(sessionId));
-                return;
+        } else if (ended) {
+            if (dialing) {
+                finishConnectAttempt();
+                const QString status = failed ? (reason.isEmpty() ? I18n::tr("连接失败")
+                                                                : I18n::tr("连接失败：%1").arg(reason))
+                                              : I18n::tr("连接已取消");
+                m_assist->setConnectingStatus(status, failed);
             }
-            if (!wasPopup && !sessionId.isEmpty() && sessionId == m_connectingSessionId) {
-                m_connectingSessionId.clear();
-                m_assist->setBusy(false);
-                m_assist->setConnectingStatus(QStringLiteral("连接已取消"), false);
+            if (auto *window = m_remoteWindows.value(sessionId).window.data()) {
+                window->notifyRemoteDisconnected(failed ? reason : I18n::tr("对方已结束远程协助"));
             }
-            appendLog(QStringLiteral("会话 %1 已关闭").arg(sessionId));
-            if (m_remoteWindow && m_remoteWindow->sessionId() == sessionId)
-                m_remoteWindow->notifyRemoteDisconnected(QStringLiteral("对方已结束远程协助"));
-        } else if (state == QLatin1String("connecting")) {
-            if (sessionId == m_connectingSessionId) {
-                m_assist->setConnectingStatus(
-                    m_lastTargetPairingCode.isEmpty() ? QStringLiteral("等待对方同意连接…")
-                                                      : QStringLiteral("正在建立直连…"),
-                    false);
-            }
-            appendLog(QStringLiteral("会话 %1 状态：%2").arg(sessionId, state));
-        } else if (state == QLatin1String("authorizing")) {
-            if (sessionId == m_connectingSessionId)
-                m_assist->setConnectingStatus(QStringLiteral("正在验证权限…"), false);
-            appendLog(QStringLiteral("会话 %1 状态：%2").arg(sessionId, state));
+            appendLog(failed ? I18n::tr("会话 %1 失败：%2").arg(sessionId, reason)
+                             : I18n::tr("会话 %1 已关闭").arg(sessionId));
         } else {
-            appendLog(QStringLiteral("会话 %1 状态：%2").arg(sessionId, state));
+            if (dialing && state == QLatin1String("authorizing"))
+                m_assist->setConnectingStatus(I18n::tr("正在验证权限…"), false);
+            appendLog(I18n::tr("会话 %1 状态：%2").arg(sessionId, state));
         }
         return;
     }
@@ -836,7 +831,7 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
         const QString code = data.value(QStringLiteral("code")).toString();
         m_pairCode = code;
         m_assist->setPairingCode(code);
-        appendLog(QStringLiteral("配对码已自动更新。"));
+        appendLog(I18n::tr("配对码已自动更新。"));
         return;
     }
 
@@ -844,51 +839,35 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
         const bool online = data.value(QStringLiteral("online")).toBool();
         const QString error = data.value(QStringLiteral("error")).toString();
         setSignalingBadge(online, false, error);
-        appendLog(online ? QStringLiteral("信令服务器已连接")
-                         : QStringLiteral("信令服务器断开：%1").arg(
-                               error.isEmpty() ? QStringLiteral("连接失败") : error));
+        appendLog(online ? I18n::tr("信令服务器已连接")
+                         : I18n::tr("信令服务器断开：%1").arg(
+                               error.isEmpty() ? I18n::tr("连接失败") : error));
         return;
     }
 
-    if (event == QLatin1String("session.stats")) {
-        if (m_remoteWindow &&
-            m_remoteWindow->sessionId() == data.value(QStringLiteral("session_id")).toString()) {
-            m_remoteWindow->setStatus(data.value(QStringLiteral("rtt_ms")).toDouble(),
-                                      data.value(QStringLiteral("addr")).toString());
+    const QString sessionId = data.value(QStringLiteral("session_id")).toString();
+    if (auto *window = m_remoteWindows.value(sessionId).window.data()) {
+        if (event == QLatin1String("session.stats")) {
+            window->setStatus(data.value(QStringLiteral("rtt_ms")).toDouble(),
+                              data.value(QStringLiteral("addr")).toString(),
+                              data.value(QStringLiteral("transport")).toString());
+            return;
         }
-        return;
-    }
-
-    if (event == QLatin1String("session.permission")) {
-        if (m_remoteWindow &&
-            m_remoteWindow->sessionId() == data.value(QStringLiteral("session_id")).toString()) {
-            m_remoteWindow->setPermission(
-                data.value(QStringLiteral("view")).toBool(),
-                data.value(QStringLiteral("control")).toBool());
+        if (event == QLatin1String("session.permission")) {
+            window->setPermission(data.value(QStringLiteral("view")).toBool(),
+                                  data.value(QStringLiteral("control")).toBool());
+            return;
         }
-        return;
-    }
-
-    if (event == QLatin1String("session.control")) {
-        if (m_remoteWindow &&
-            m_remoteWindow->sessionId() == data.value(QStringLiteral("session_id")).toString()) {
-            m_remoteWindow->handleControlEvent(data);
+        if (event == QLatin1String("session.control")) {
+            window->handleControlEvent(data);
+            return;
         }
-        return;
     }
 
     if (event == QLatin1String("error")) {
         const QString code = data.value(QStringLiteral("code")).toString();
         const QString message = data.value(QStringLiteral("message")).toString();
-        appendLog(QStringLiteral("守护进程错误：%1 %2").arg(code, message));
-        // An offer aimed at an offline device is rejected before any
-        // session.state arrives, so the assist page would keep showing
-        // "connecting" until the answer timeout. Report it right away.
-        if (code == QLatin1String("DEVICE_OFFLINE")) {
-            m_connectingSessionId.clear();
-            m_assist->setBusy(false);
-            m_assist->setConnectingStatus(QStringLiteral("对方设备未上线"), true);
-        }
+        appendLog(I18n::tr("守护进程错误：%1 %2").arg(code, message));
         return;
     }
 }
@@ -927,11 +906,11 @@ void MainWindow::handleIncoming(const QJsonObject &data) {
                                     ? req.fromDeviceId
                                     : QStringLiteral("%1 (%2)").arg(req.fromName.trimmed(),
                                                                     req.fromDeviceId);
-    appendLog(QStringLiteral("收到远程协助请求：%1 [%2 / %3]")
+    appendLog(I18n::tr("收到远程协助请求：%1 [%2 / %3]")
                   .arg(displayFrom,
-                       req.fromPlatform.trimmed().isEmpty() ? QStringLiteral("未知")
+                       req.fromPlatform.trimmed().isEmpty() ? I18n::tr("未知")
                                                             : req.fromPlatform.trimmed(),
-                       req.fromPublicIp.trimmed().isEmpty() ? QStringLiteral("局域网直连 / 未知")
+                       req.fromPublicIp.trimmed().isEmpty() ? I18n::tr("局域网直连 / 未知")
                                                             : req.fromPublicIp.trimmed()));
 
     connect(popup, &ApprovalPopup::accepted, this,
@@ -940,15 +919,15 @@ void MainWindow::handleIncoming(const QJsonObject &data) {
                 m_incomingPeers.insert(sid, displayFrom);
                 if (m_net && m_net->isConnected())
                     m_net->acceptSession(sid, view, control);
-                appendLog(control ? QStringLiteral("已同意远程控制：%1").arg(displayFrom)
-                                  : QStringLiteral("已同意仅观看：%1").arg(displayFrom));
+                appendLog(control ? I18n::tr("已同意远程控制：%1").arg(displayFrom)
+                                  : I18n::tr("已同意仅观看：%1").arg(displayFrom));
             });
     connect(popup, &ApprovalPopup::rejected, this,
             [this, displayFrom](const QString &sid, const QString &reason) {
                 m_approvalPopups.remove(sid);
                 if (m_net && m_net->isConnected())
                     m_net->rejectSession(sid, reason);
-                appendLog(QStringLiteral("已拒绝连接请求：%1（%2）").arg(displayFrom, reason));
+                appendLog(I18n::tr("已拒绝连接请求：%1（%2）").arg(displayFrom, reason));
             });
 
     popup->positionBottomRight(activeCount);
@@ -994,9 +973,9 @@ void MainWindow::updateControlledBanner() {
                               .arg((secs % 3600) / 60, 2, 10, QLatin1Char('0'))
                               .arg(secs % 60, 2, 10, QLatin1Char('0'));
     const QString who = m_incomingPeers.value(m_controlledSessionId).trimmed();
-    m_controlledText->setText(QStringLiteral("本机正被远程控制  %1  ·  %2")
+    m_controlledText->setText(I18n::tr("本机正被远程控制  %1  ·  %2")
                                   .arg(clock,
-                                       who.isEmpty() ? QStringLiteral("未知设备") : who));
+                                       who.isEmpty() ? I18n::tr("未知设备") : who));
 }
 
 void MainWindow::hideControlledBanner() {
@@ -1007,44 +986,65 @@ void MainWindow::hideControlledBanner() {
         m_controlledBar->setVisible(false);
 }
 
-void MainWindow::openRemoteWindow(const QString &sessionId, const QString &title) {
-    if (m_remoteWindow && m_remoteWindow->sessionId() == sessionId) {
-        m_remoteWindow->show();
-        m_remoteWindow->raise();
+void MainWindow::quitAfterSavingSettings() {
+    if (m_quitting)
         return;
+    m_quitting = true;
+    m_settings->saveNetworkText();
+    closeAllApprovalPopups();
+    closeRemoteWindows();
+    if (m_networkSaveId.isEmpty()) {
+        qApp->quit();
+    } else {
+        QTimer::singleShot(1500, qApp, &QCoreApplication::quit);
     }
-    if (m_remoteWindow)
-        m_remoteWindow->close();
-    m_remoteWindow = new RemoteViewWindow(m_net, sessionId, title, nullptr);
-    m_remoteWindow->setAttribute(Qt::WA_DeleteOnClose);
-    connect(m_remoteWindow, &RemoteViewWindow::closed, this,
-            [this](const QString &) { m_remoteWindow = nullptr; });
-    connect(m_remoteWindow, &RemoteViewWindow::newConnectionRequested, this, [this] {
-        showNormal();
-        raise();
-        activateWindow();
-    });
-    connect(m_remoteWindow, &RemoteViewWindow::reconnectRequested, this, [this] {
-        if (!m_lastTargetDeviceId.isEmpty() && m_net && m_net->isConnected()) {
-            connectToTarget(m_lastTargetDeviceId, m_lastTargetPairingCode);
-        } else {
-            showNormal();
-            raise();
-            activateWindow();
-        }
-    });
-    m_remoteWindow->setPermission(true, true);
-    m_remoteWindow->show();
+}
 
-    // Test hook: save only the remote window once frames have arrived.
+void MainWindow::activateMainWindow() {
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::closeRemoteWindows() {
+    const auto connections = m_remoteWindows.values();
+    for (const auto &connection : connections) {
+        if (connection.window)
+            connection.window->close();
+    }
+}
+
+void MainWindow::openRemoteWindow(const QString &sessionId, const RemoteTarget &target) {
+    if (m_quitting || m_remoteWindows.contains(sessionId))
+        return;
+    const auto connections = m_remoteWindows.values();
+    for (const auto &connection : connections) {
+        if (connection.window && connection.window->sessionEnded() &&
+            connection.target.deviceId == target.deviceId)
+            connection.window->close();
+    }
+    const QString title = AssistPage::deviceDisplayName(target.deviceId);
+    auto *window = new RemoteViewWindow(m_net, sessionId, title);
+    m_remoteWindows.insert(sessionId, {target, window});
+    connect(window, &RemoteViewWindow::closed, this, [this](const QString &id) {
+        m_remoteWindows.remove(id);
+        DebugLog::instance()->removeSessionPerf(id);
+    });
+    connect(window, &RemoteViewWindow::reconnectRequested, this, [this, window, target] {
+        if (connectToTarget(target.deviceId, target.pairingCode))
+            window->close();
+        else
+            activateMainWindow();
+    });
+    window->show();
+
+    // Test hook: capture this session even if another window opens first.
     const QString shot = qEnvironmentVariable("NYADESK_SCREENSHOT");
     if (!shot.isEmpty()) {
-        QTimer::singleShot(6000, this, [this, shot] {
-            if (!m_remoteWindow)
-                return;
-            const bool saved = m_remoteWindow->grab().save(shot);
-            appendLog(saved ? QStringLiteral("截图已保存：%1").arg(shot)
-                            : QStringLiteral("截图保存失败：%1").arg(shot));
+        QTimer::singleShot(6000, window, [this, window, shot] {
+            const bool saved = window->grab().save(shot);
+            appendLog(saved ? I18n::tr("截图已保存：%1").arg(shot)
+                            : I18n::tr("截图保存失败：%1").arg(shot));
         });
     }
 }

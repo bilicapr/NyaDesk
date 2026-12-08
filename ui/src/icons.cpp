@@ -1,4 +1,5 @@
 #include "icons.h"
+#include "appstyle.h"
 
 #include <QByteArray>
 #include <QGuiApplication>
@@ -316,7 +317,18 @@ QHash<QString, QPixmap> &pixmapCache() {
 
 } // namespace
 
-QPixmap pixmap(const QString &name, const QColor &color, int sizePx) {
+QPixmap pixmap(const QString &name, const QColor &requestedColor, int sizePx) {
+    QColor color = requestedColor;
+    if (AppStyle::dark()) {
+        if (color.lightness() < 132 && color.saturation() < 85)
+            color = QColor(0xcc, 0xd6, 0xe8);
+        else if (color == QColor(0x2b, 0x6c, 0xf7))
+            color = QColor(0x81, 0xad, 0xff);
+        else if (color == QColor(0x1a, 0x9c, 0x5b))
+            color = QColor(0x55, 0xd4, 0x98);
+        else if (color == QColor(0xd6, 0x45, 0x45) || color == QColor(0xe5, 0x39, 0x35))
+            color = QColor(0xff, 0x8e, 0x8c);
+    }
     const int sz = sizePx > 0 ? sizePx : 16;
     const qreal dpr = effectiveDpr();
     const QString key = QStringLiteral("%1|%2|%3|%4")

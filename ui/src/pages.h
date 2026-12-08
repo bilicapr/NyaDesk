@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QWidget>
@@ -27,6 +28,7 @@ class AssistPage : public QWidget {
 
 public:
     explicit AssistPage(QWidget *parent = nullptr);
+    static QString deviceDisplayName(const QString &id);
     void setDeviceId(const QString &deviceId, const QString &name);
     void setPolicy(bool autoAccept);
     void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
@@ -116,20 +118,26 @@ public:
     void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
-    void setServiceStatus(const QString &text);
+    void setNetworkDisconnected();
+    void saveNetworkText();
+    void finishNetworkSave(bool ok);
 
     static void applySystemSleepPolicy(bool preventSleep);
     static QString defaultSaveDir();
 
 signals:
-    void saveRequested(const QString &serverUrl, const QStringList &stun, int fps,
-                       int bitrateKbps, const QString &resolution, const QString &codec,
-                       bool allowInsecureHttp, bool preferPhysicalUdp);
+    void qualitySaveRequested(const QJsonObject &settings);
+    void networkSaveRequested(const QJsonObject &settings);
     void policyChanged(bool autoAccept);
     void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+
 private:
-    void save();
+    void saveQuality();
+    void queueNetworkSettings(const QJsonObject &settings);
+    void sendNetworkSettings();
     void selectTab(int index);
     void openCustomCodeDialog();
     void openLockPasswordDialog();
@@ -168,7 +176,13 @@ private:
     QComboBox *m_fps = nullptr;
     QComboBox *m_bitrate = nullptr;
     QLabel *m_qualityStatus = nullptr;
-    QLabel *m_status = nullptr;
-    QLabel *m_service = nullptr;
+    QWidget *m_networkControls = nullptr;
+    QTimer *m_networkSaveTimer = nullptr;
+    QJsonObject m_savedNetworkSettings;
+    QJsonObject m_queuedNetworkSettings;
+    QJsonObject m_savingNetworkSettings;
+    bool m_networkReady = false;
+    bool m_serverEdited = false;
+    bool m_stunEdited = false;
     QPlainTextEdit *m_log = nullptr;
 };

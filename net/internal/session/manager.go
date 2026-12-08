@@ -68,22 +68,33 @@ type queuedInput struct {
 }
 
 type Manager struct {
-	ctx       context.Context
+	ctx      context.Context
+	network  *networkPath
+	id       *device.Identity
+	sink     Sink
+	log      *slog.Logger
+	password string
+	mu       sync.Mutex
+	sessions map[string]*entry
+	stopped  bool
+	workers  sync.WaitGroup
+	retired  sync.WaitGroup
+}
+
+// networkPath is immutable except for refs, guarded by Manager.mu. Running
+// sessions hold onto the UDP sockets on which they negotiated their connection.
+type networkPath struct {
 	sockets   punch.Sockets
 	transport *quicx.Transport
-	id        *device.Identity
-	sink      Sink
-	log       *slog.Logger
-	password  string
-	mu        sync.Mutex
-	sessions  map[string]*entry
-	stopped   bool
-	workers   sync.WaitGroup
+	owned     bool
+	refs      int
 }
 
 type entry struct {
+	network                             *networkPath
 	id                                  string
 	number                              uint64
+	requestID                           string
 	peer, role                          string
 	devicePin, certPin, password        string
 	pairingCode, fromName, fromPlatform string
@@ -124,6 +135,7 @@ type entry struct {
 
 type stateEvent struct {
 	SessionID   string     `json:"session_id"`
+	RequestID   string     `json:"request_id,omitempty"`
 	Role        string     `json:"role,omitempty"`
 	State       State      `json:"state"`
 	Transport   string     `json:"transport"`
@@ -133,7 +145,66 @@ type stateEvent struct {
 }
 
 func New(ctx context.Context, sockets punch.Sockets, transport *quicx.Transport, id *device.Identity, sink Sink, log *slog.Logger, password string) *Manager {
-	return &Manager{ctx: ctx, sockets: sockets, transport: transport, id: id, sink: sink, log: log, password: password, sessions: make(map[string]*entry)}
+	return &Manager{ctx: ctx, network: &networkPath{sockets: sockets, transport: transport, refs: 1}, id: id, sink: sink, log: log, password: password, sessions: make(map[string]*entry)}
+}
+
+// NewOwned is New with the manager taking responsibility for shutting down the
+// initial sockets and transport, just as it does for replacements.
+func NewOwned(ctx context.Context, sockets punch.Sockets, transport *quicx.Transport, id *device.Identity, sink Sink, log *slog.Logger, password string) *Manager {
+	m := New(ctx, sockets, transport, id, sink, log, password)
+	m.network.owned = true
+	return m
+}
+
+// ReplaceNetwork transfers ownership of the new path to the manager if it is
+// still running. Existing/pending sessions continue on their original path.
+func (m *Manager) ReplaceNetwork(sockets punch.Sockets, transport *quicx.Transport) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.stopped || m.ctx.Err() != nil {
+		return false
+	}
+	m.releaseNetwork(m.network)
+	m.network = &networkPath{sockets: sockets, transport: transport, owned: true, refs: 1}
+	return true
+}
+
+func (m *Manager) RefreshSTUN(stun []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.stopped {
+		m.network.sockets.InvalidateSTUNCache()
+		m.network.sockets.WarmSTUN(m.ctx, stun)
+	}
+}
+
+// releaseNetwork runs under m.mu but shutdown runs outside it: transport
+// cleanup can wait on QUIC listeners and must not block session dispatch.
+func (m *Manager) releaseNetwork(path *networkPath) {
+	if path == nil {
+		return
+	}
+	path.refs--
+	if path.refs == 0 && path.owned {
+		m.retired.Go(func() {
+			if path.transport != nil {
+				path.transport.Close()
+			}
+			path.sockets.Close()
+		})
+	}
+}
+
+func (m *Manager) runNegotiation(e *entry, work func()) {
+	e.network.refs++
+	m.workers.Go(func() {
+		defer func() {
+			m.mu.Lock()
+			m.releaseNetwork(e.network)
+			m.mu.Unlock()
+		}()
+		work()
+	})
 }
 
 func (m *Manager) add(e *entry) error {
@@ -157,6 +228,8 @@ func (m *Manager) add(e *entry) error {
 	e.input = make(chan queuedInput, inputQueueCap)
 	e.mouseNotify = make(chan struct{}, 1)
 	e.pressed = make(map[button]struct{})
+	e.network = m.network
+	e.network.refs++
 	m.sessions[e.id] = e
 	m.move(e, Connecting, nil, "session created")
 	return nil
@@ -183,7 +256,7 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault, reasons ...string
 	}
 	m.log.Info("session state", attrs...)
 	recoverable := failure != nil && (failure.Code == NetworkLost || failure.Code == WriteTimeout || failure.Code == ProbeTimeout)
-	ev := stateEvent{SessionID: e.id, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
+	ev := stateEvent{SessionID: e.id, RequestID: e.requestID, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
 	m.sink.Event(e.role, "session.state", ev)
 	// A controlled machine must see every session that actually comes up,
 	// whether the user approved it by hand or auto_accept waved it through.
@@ -224,10 +297,12 @@ func (m *Manager) finishLocked(e *entry, failure *ipc.Fault) {
 			e.link.CloseFailure(failure.Code)
 		}
 	}
+	m.releaseNetwork(e.network)
 }
 
 // StartOption configures optional parameters such as relay fallback for Start.
 type StartOption struct {
+	RequestID    string
 	RelayEnabled bool
 	RelayURL     string
 }
@@ -238,13 +313,16 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, from
 	number, id := newID()
 	relayEnabled := true
 	relayURL := ""
+	requestID := ""
 	if len(opts) > 0 {
+		requestID = opts[0].RequestID
 		relayEnabled = opts[0].RelayEnabled
 		relayURL = opts[0].RelayURL
 	}
 	e := &entry{
 		id:           id,
 		number:       number,
+		requestID:    requestID,
 		role:         ipc.UI,
 		peer:         peer,
 		devicePin:    pin,
@@ -261,7 +339,7 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, from
 	if err := m.add(e); err != nil {
 		return "", err
 	}
-	m.workers.Go(func() { m.offer(e) })
+	m.runNegotiation(e, func() { m.offer(e) })
 	return id, nil
 }
 
@@ -471,7 +549,7 @@ func (m *Manager) Accept(id string, allow quicx.Permission) error {
 	}
 	e.approval = true
 	e.approved = true
-	m.workers.Go(func() { m.answer(e, allow) })
+	m.runNegotiation(e, func() { m.answer(e, allow) })
 	return nil
 }
 
@@ -530,12 +608,16 @@ func (m *Manager) Disconnected(role string) {
 
 func (m *Manager) Close() {
 	m.mu.Lock()
-	m.stopped = true
-	for _, e := range m.sessions {
-		m.finishLocked(e, nil)
+	if !m.stopped {
+		m.stopped = true
+		for _, e := range m.sessions {
+			m.finishLocked(e, nil)
+		}
+		m.releaseNetwork(m.network)
 	}
 	m.mu.Unlock()
 	m.workers.Wait()
+	m.retired.Wait()
 }
 
 // stunWaitForCandidates bounds how long the first offer/answer waits for a
@@ -563,7 +645,7 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 			Candidate: &cand,
 		})
 	}
-	local := m.sockets.GatherStream(e.ctx, e.stun, trickle)
+	local := e.network.sockets.GatherStream(e.ctx, e.stun, trickle)
 	m.log.Info("gather stream returned", "session_id", e.id, "role", e.role,
 		"count", len(local), "has_srflx", hasSrflx(local), "summary", candidateSummary(local),
 		"elapsed_ms", time.Since(start).Milliseconds())
@@ -572,7 +654,7 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 			"timeout_ms", gatherTimeout.Milliseconds())
 		ctx, cancel := context.WithTimeout(e.ctx, gatherTimeout)
 		defer cancel()
-		local = m.sockets.Gather(ctx, e.stun)
+		local = e.network.sockets.Gather(ctx, e.stun)
 		m.log.Info("blocking gather returned", "session_id", e.id, "role", e.role,
 			"count", len(local), "summary", candidateSummary(local),
 			"elapsed_ms", time.Since(start).Milliseconds())
@@ -585,7 +667,7 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 			"wait_ms", stunWaitForCandidates.Milliseconds())
 		ctx, cancel := context.WithTimeout(e.ctx, stunWaitForCandidates)
 		defer cancel()
-		if refreshed := m.sockets.Gather(ctx, e.stun); len(refreshed) > 0 {
+		if refreshed := e.network.sockets.Gather(ctx, e.stun); len(refreshed) > 0 {
 			local = refreshed
 			m.log.Info("srflx wait returned candidates", "session_id", e.id, "role", e.role,
 				"count", len(local), "has_srflx", hasSrflx(local), "summary", candidateSummary(local),
@@ -645,7 +727,7 @@ func (m *Manager) probe(ctx context.Context, e *entry, candidates []signal.Candi
 		"timeout_ms", probeTimeout.Milliseconds())
 	m.log.Info("probe starting", "session_id", e.id, "role", e.role,
 		"started_at", start.Format(time.RFC3339Nano))
-	endpoints, err := m.sockets.Probe(pctx, e.number, candidates, e.updates)
+	endpoints, err := e.network.sockets.Probe(pctx, e.number, candidates, e.updates)
 	duration := time.Since(start)
 	if err == nil {
 		m.log.Info("udp probes received", "session_id", e.id, "role", e.role,
@@ -830,7 +912,7 @@ func (m *Manager) dialViaRelay(e *entry, rd RelayDialer, certPin string) (*quic.
 		"remote", remote.String(), "local", pc.LocalAddr().String(),
 		"elapsed_ms", time.Since(start).Milliseconds())
 	quicStart := time.Now()
-	conn, cleanup, err := m.transport.DialPacketConn(rctx, pc, remote, e.id, quicx.PeerIdentity{
+	conn, cleanup, err := e.network.transport.DialPacketConn(rctx, pc, remote, e.id, quicx.PeerIdentity{
 		ID:                e.peer,
 		DeviceFingerprint: e.devicePin,
 		CertFingerprint:   certPin,
@@ -874,7 +956,7 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 
 	// Single family: dial in order.
 	if len(v6) == 0 || len(v4) == 0 {
-		c, err := m.dialSequential(ctx, e.id, endpoints, peer)
+		c, err := m.dialSequential(ctx, e, endpoints, peer)
 		if err != nil {
 			m.log.Info("sequential dial finished", "session_id", e.id, "role", e.role,
 				"endpoints", len(endpoints), "error", err)
@@ -890,7 +972,7 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 	defer stopRace()
 	resCh := make(chan dialRes, 2)
 	go func() {
-		c, err := m.dialSequential(raceCtx, e.id, v6, peer)
+		c, err := m.dialSequential(raceCtx, e, v6, peer)
 		resCh <- dialRes{c, err}
 	}()
 	stagger := time.NewTimer(250 * time.Millisecond)
@@ -904,7 +986,7 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 		m.log.Debug("happy eyeballs starting ipv4 branch", "session_id", e.id, "endpoints", len(v4),
 			"v4_list", addrList(v4))
 		go func() {
-			c, err := m.dialSequential(raceCtx, e.id, v4, peer)
+			c, err := m.dialSequential(raceCtx, e, v4, peer)
 			resCh <- dialRes{c, err}
 		}()
 	}
@@ -960,29 +1042,29 @@ func (m *Manager) dial(e *entry, endpoints []netip.AddrPort, pin string) (*quic.
 	return nil, firstErr
 }
 
-func (m *Manager) dialSequential(ctx context.Context, sessionID string, endpoints []netip.AddrPort, peer quicx.PeerIdentity) (*quic.Conn, error) {
+func (m *Manager) dialSequential(ctx context.Context, e *entry, endpoints []netip.AddrPort, peer quicx.PeerIdentity) (*quic.Conn, error) {
 	var last error
 	for i, addr := range endpoints {
 		start := time.Now()
 		attempt, stop := context.WithTimeout(ctx, 2*time.Second)
-		c, err := m.transport.Dial(attempt, addr, sessionID, peer)
+		c, err := e.network.transport.Dial(attempt, addr, e.id, peer)
 		stop()
 		if err == nil {
-			m.log.Info("sequential dial connected", "session_id", sessionID, "addr", addr.String(),
+			m.log.Info("sequential dial connected", "session_id", e.id, "addr", addr.String(),
 				"attempt", i+1, "of", len(endpoints), "elapsed_ms", time.Since(start).Milliseconds())
 			return c, nil
 		}
-		m.log.Debug("sequential dial attempt failed", "session_id", sessionID, "addr", addr.String(),
+		m.log.Debug("sequential dial attempt failed", "session_id", e.id, "addr", addr.String(),
 			"attempt", i+1, "of", len(endpoints), "elapsed_ms", time.Since(start).Milliseconds(),
 			"error", err)
 		if isIdentityMismatch(err) {
-			m.log.Warn("sequential dial stopped", "session_id", sessionID, "addr", addr.String(),
+			m.log.Warn("sequential dial stopped", "session_id", e.id, "addr", addr.String(),
 				"reason", "peer identity mismatch")
 			return nil, quicx.ErrPeerIdentity
 		}
 		last = err
 		if ctx.Err() != nil {
-			m.log.Debug("sequential dial canceled", "session_id", sessionID, "addr", addr.String(),
+			m.log.Debug("sequential dial canceled", "session_id", e.id, "addr", addr.String(),
 				"error", ctx.Err())
 			break
 		}
@@ -1005,7 +1087,7 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 		return
 	}
 	peerID := quicx.PeerIdentity{ID: e.peer, DeviceFingerprint: e.devicePin, CertFingerprint: e.certPin}
-	pending, stop := m.transport.Expect(e.id, peerID)
+	pending, stop := e.network.transport.Expect(e.id, peerID)
 	defer stop()
 	sendStart := time.Now()
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
@@ -1122,7 +1204,7 @@ func (m *Manager) acceptDirectOrRelay(
 		}
 		m.log.Info("host relay websocket connected", "session_id", e.id,
 			"local", pc.LocalAddr().String(), "elapsed_ms", time.Since(start).Milliseconds())
-		h, clean, err := m.transport.AcceptPacketConn(rctx, pc, e.id, peerID)
+		h, clean, err := e.network.transport.AcceptPacketConn(rctx, pc, e.id, peerID)
 		if err != nil {
 			m.log.Warn("host relay quic accept failed", "session_id", e.id,
 				"elapsed_ms", time.Since(start).Milliseconds(), "error", err)

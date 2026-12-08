@@ -93,18 +93,18 @@ public:
     // %APPDATA%\NyaDesk\logs on Windows, the same folder the daemons use
     // for settings.json / device.json.
     static QString logDirectory();
-    static void showDialog(QWidget *parent = nullptr);
+    static void showDialog(QWidget *parent = nullptr, const QString &sessionId = {});
 
     void append(const QString &source, const QString &level, const QString &message);
     void appendProcessOutput(const QString &source, const QByteArray &chunk);
-    void updateUiPerf(const UiPerfSnapshot &snap);
-    void updateHostPerf(const QJsonObject &data);
-    void resetSessionPerf();
+    void updateUiPerf(const QString &sessionId, const UiPerfSnapshot &snap);
+    void updateHostPerf(const QString &sessionId, const QJsonObject &data);
+    void removeSessionPerf(const QString &sessionId);
 
     QVector<DebugEntry> entries() const;
     int entryCount() const;
-    UiPerfSnapshot uiPerf() const;
-    HostPerfSnapshot hostPerf() const;
+    UiPerfSnapshot uiPerf(const QString &sessionId) const;
+    HostPerfSnapshot hostPerf(const QString &sessionId) const;
     QString dumpAllText() const;
     void clear();
 
@@ -112,7 +112,7 @@ signals:
     void entryAdded(const DebugEntry &entry);
     void cleared();
     void perfUpdated();
-    void forceIdrRequested();
+    void forceIdrRequested(QWidget *owner);
 
 private:
     explicit DebugLog(QObject *parent = nullptr);
@@ -127,8 +127,9 @@ private:
     mutable QMutex m_mutex;
     std::deque<DebugEntry> m_entries;
     QHash<QString, QString> m_lineBuffers;
-    UiPerfSnapshot m_uiPerf;
-    HostPerfSnapshot m_hostPerf;
+    QHash<QString, UiPerfSnapshot> m_uiPerf;
+    QHash<QString, HostPerfSnapshot> m_hostPerf;
+    QString m_recentPerfSession;
     QPointer<class DebugDialog> m_dialog;
     QFile *m_logFile = nullptr;
     QString m_logFilePath;
@@ -139,7 +140,7 @@ class DebugDialog : public QDialog {
     Q_OBJECT
 
 public:
-    explicit DebugDialog(QWidget *parent = nullptr);
+    explicit DebugDialog(QWidget *parent, const QString &sessionId);
 
 private:
     void rebuildLogView();
@@ -157,6 +158,7 @@ private:
     QPlainTextEdit *m_view = nullptr;
     QLabel *m_statusLabel = nullptr;
     QVector<QPushButton *> m_filterButtons;
+    QString m_sessionId;
     QString m_activeFilter = QStringLiteral("ALL");
     int m_displayedCount = 0;
 };

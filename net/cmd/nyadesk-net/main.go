@@ -15,12 +15,10 @@ import (
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
-	"nyadesk/net/internal/punch"
-	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.13"
+const version = "0.2.14"
 
 func main() {
 	if err := run(); err != nil {
@@ -102,22 +100,16 @@ func run() error {
 		stop()
 		<-app.signalDone
 	}()
-	sockets, err := punch.OpenWithOptions(*port, punch.OpenOptions{PreferPhysicalUDP: cfg.PreferPhysicalUDP}, log)
+	app.p2pPort = *port
+	sockets, transport, err := app.openP2P(*port, cfg.PreferPhysicalUDP)
 	if err != nil {
-		return fmt.Errorf("open UDP sockets: %w", err)
+		return err
 	}
-	defer sockets.Close()
-	// Pre-warm STUN mappings asynchronously so the first connection does not stall on STUN.
 	sockets.WarmSTUN(ctx, cfg.STUN)
-	go app.watchNetwork(sockets)
-	transport, err := quicx.New(ctx, sockets, id, log)
-	if err != nil {
-		return fmt.Errorf("start QUIC listeners: %w", err)
-	}
-	defer transport.Close()
-	sm := session.New(ctx, sockets, transport, id, app, log, os.Getenv("NYADESK_SESSION_PASSWORD"))
+	sm := session.NewOwned(ctx, sockets, transport, id, app, log, os.Getenv("NYADESK_SESSION_PASSWORD"))
 	app.sessions.Store(sm)
 	defer sm.Close()
+	go app.watchNetwork()
 	endpoint, err := ipc.Start(ctx, *profile, app)
 	if err != nil {
 		return fmt.Errorf("start local IPC: %w", err)

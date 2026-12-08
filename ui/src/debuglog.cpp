@@ -1,3 +1,5 @@
+#include "appstyle.h"
+#include "preferences.h"
 #include "debuglog.h"
 #include "icons.h"
 
@@ -214,10 +216,12 @@ void DebugLog::pruneLogFilesLocked() {
     prune(QStringLiteral("nyadesk-crash-*.dmp"), kMaxCrashDumps, QString());
 }
 
-void DebugLog::showDialog(QWidget *parent) {
+void DebugLog::showDialog(QWidget *parent, const QString &sessionId) {
     auto *log = instance();
-    if (!log->m_dialog) {
-        log->m_dialog = new DebugDialog(parent);
+    if (log->m_dialog && log->m_dialog->parentWidget() != parent)
+        log->m_dialog->close();
+    if (!log->m_dialog || log->m_dialog->parentWidget() != parent) {
+        log->m_dialog = new DebugDialog(parent, sessionId);
         log->m_dialog->setAttribute(Qt::WA_DeleteOnClose);
     }
     log->m_dialog->show();
@@ -325,11 +329,13 @@ void DebugLog::appendProcessOutput(const QString &source, const QByteArray &chun
     }
 }
 
-void DebugLog::updateUiPerf(const UiPerfSnapshot &snap) {
+void DebugLog::updateUiPerf(const QString &sessionId, const UiPerfSnapshot &snap) {
     {
         QMutexLocker lock(&m_mutex);
-        m_uiPerf = snap;
-        m_uiPerf.valid = true;
+        auto &stats = m_uiPerf[sessionId];
+        stats = snap;
+        stats.valid = true;
+        m_recentPerfSession = sessionId;
     }
     const QString line = QStringLiteral(
         "[UI-PERF] rx=%1fps dec=%2fps loss=%3% (lost=%4/%5) idr=%6 rate=%7kbps avg=%8KB "
@@ -358,11 +364,11 @@ void DebugLog::updateUiPerf(const UiPerfSnapshot &snap) {
     const QString lvl = (snap.lossPct > 1.0 || snap.decFailCount > 0 || snap.dropOvfCount > 0)
                             ? QStringLiteral("WARN")
                             : QStringLiteral("INFO");
-    append(QStringLiteral("PERF"), lvl, line);
+    append(QStringLiteral("PERF"), lvl, QStringLiteral("session=%1 %2").arg(sessionId, line));
     emit perfUpdated();
 }
 
-void DebugLog::updateHostPerf(const QJsonObject &data) {
+void DebugLog::updateHostPerf(const QString &sessionId, const QJsonObject &data) {
     HostPerfSnapshot s;
     s.valid = true;
     s.capFps = data.value(QStringLiteral("cap_fps")).toDouble();
@@ -397,7 +403,8 @@ void DebugLog::updateHostPerf(const QJsonObject &data) {
 
     {
         QMutexLocker lock(&m_mutex);
-        m_hostPerf = s;
+        m_hostPerf.insert(sessionId, s);
+        m_recentPerfSession = sessionId;
     }
 
     const QString abrSuffix =
@@ -435,15 +442,23 @@ void DebugLog::updateHostPerf(const QJsonObject &data) {
     const QString lvl = (s.qDrop > 0 || s.encSkip > 0 || s.qWaitTimeout > 2)
                             ? QStringLiteral("WARN")
                             : QStringLiteral("INFO");
-    append(QStringLiteral("REMOTE"), lvl, line);
+    append(QStringLiteral("REMOTE"), lvl, QStringLiteral("session=%1 %2").arg(sessionId, line));
     emit perfUpdated();
 }
 
-void DebugLog::resetSessionPerf() {
+void DebugLog::removeSessionPerf(const QString &sessionId) {
     {
         QMutexLocker lock(&m_mutex);
-        m_uiPerf = UiPerfSnapshot{};
-        m_hostPerf = HostPerfSnapshot{};
+        m_uiPerf.remove(sessionId);
+        m_hostPerf.remove(sessionId);
+        if (m_recentPerfSession == sessionId) {
+            if (!m_uiPerf.isEmpty())
+                m_recentPerfSession = m_uiPerf.constBegin().key();
+            else if (!m_hostPerf.isEmpty())
+                m_recentPerfSession = m_hostPerf.constBegin().key();
+            else
+                m_recentPerfSession.clear();
+        }
     }
     emit perfUpdated();
 }
@@ -462,14 +477,14 @@ int DebugLog::entryCount() const {
     return static_cast<int>(m_entries.size());
 }
 
-UiPerfSnapshot DebugLog::uiPerf() const {
+UiPerfSnapshot DebugLog::uiPerf(const QString &sessionId) const {
     QMutexLocker lock(&m_mutex);
-    return m_uiPerf;
+    return m_uiPerf.value(sessionId.isEmpty() ? m_recentPerfSession : sessionId);
 }
 
-HostPerfSnapshot DebugLog::hostPerf() const {
+HostPerfSnapshot DebugLog::hostPerf(const QString &sessionId) const {
     QMutexLocker lock(&m_mutex);
-    return m_hostPerf;
+    return m_hostPerf.value(sessionId.isEmpty() ? m_recentPerfSession : sessionId);
 }
 
 QString DebugLog::dumpAllText() const {
@@ -497,24 +512,11 @@ void DebugLog::clear() {
 // DebugDialog
 // ============================================================================
 
-DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
-    setWindowTitle(QStringLiteral("NyaDesk 调试日志与性能诊断"));
+DebugDialog::DebugDialog(QWidget *parent, const QString &sessionId)
+    : QDialog(parent), m_sessionId(sessionId) {
+    I18n::bind(this, &QWidget::setWindowTitle, QT_TRANSLATE_NOOP("NyaDesk", "NyaDesk 调试日志与性能诊断"));
     resize(980, 660);
-    setStyleSheet(QStringLiteral(
-        "QDialog { background: #0f131a; color: #e6edf3; }"
-        "QLabel#perfCard { background: #161b24; border: 1px solid #262e3d; border-radius: 10px; "
-        "  padding: 10px 12px; color: #dbe4ef; font-family: 'HarmonyOS Sans SC', 'HarmonyOS Sans SC Medium', 'Microsoft YaHei UI', sans-serif; font-size: 12px; }"
-        "QPushButton { background: #1e2532; color: #dbe4ef; border: 1px solid #2f394a; "
-        "  border-radius: 8px; padding: 5px 11px; font-size: 12px; }"
-        "QPushButton:hover { background: #283244; border-color: #425068; }"
-        "QPushButton:checked { background: #2563eb; border-color: #3b82f6; color: #ffffff; }"
-        "QPushButton#accentBtn { background: #1d4ed8; border-color: #3b82f6; color: #ffffff; }"
-        "QPushButton#accentBtn:hover { background: #2563eb; }"
-        "QLineEdit { background: #161b24; color: #e6edf3; border: 1px solid #2a3342; "
-        "  border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
-        "QCheckBox { color: #9fb0c7; font-size: 12px; spacing: 6px; }"
-        "QPlainTextEdit { background: #0a0d12; color: #d4dce7; border: 1px solid #232b38; "
-        "  border-radius: 10px; font-family: 'Cascadia Mono', 'Consolas', 'HarmonyOS Sans SC', monospace; font-size: 12px; }"));
+    setObjectName(QStringLiteral("debugDialog"));
 
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(14, 12, 14, 12);
@@ -549,18 +551,18 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
         const char *label;
     };
     const FilterDef filters[] = {
-        {"ALL", "全部"},
-        {"PERF", "性能诊断"},
-        {"WARN", "警告 / 错误"},
-        {"IPC", "IPC/媒体"},
-        {"WIN", "窗口"},
+        {"ALL", QT_TRANSLATE_NOOP("NyaDesk", "全部")},
+        {"PERF", QT_TRANSLATE_NOOP("NyaDesk", "性能诊断")},
+        {"WARN", QT_TRANSLATE_NOOP("NyaDesk", "警告 / 错误")},
+        {"IPC", QT_TRANSLATE_NOOP("NyaDesk", "IPC/媒体")},
+        {"WIN", QT_TRANSLATE_NOOP("NyaDesk", "窗口")},
         {"UI", "UI"},
         {"NET", "NET"},
-        {"HOST", "本机 HOST"},
-        {"REMOTE", "远端 HOST"},
+        {"HOST", QT_TRANSLATE_NOOP("NyaDesk", "本机 HOST")},
+        {"REMOTE", QT_TRANSLATE_NOOP("NyaDesk", "远端 HOST")},
     };
     for (const auto &f : filters) {
-        auto *btn = new QPushButton(QString::fromUtf8(f.label), this);
+        auto *btn = I18n::make<QPushButton>(f.label, this);
         btn->setCheckable(true);
         btn->setChecked(QString::fromLatin1(f.id) == m_activeFilter);
         btn->setCursor(Qt::PointingHandCursor);
@@ -576,12 +578,12 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
     }
 
     m_searchEdit = new QLineEdit(this);
-    m_searchEdit->setPlaceholderText(QStringLiteral("过滤关键字（如 loss / drop / NVENC / DXGI / QUIC）…"));
+    I18n::bind(m_searchEdit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "过滤关键字（如 loss / drop / NVENC / DXGI / QUIC）…"));
     m_searchEdit->setClearButtonEnabled(true);
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { rebuildLogView(); });
     filterRow->addWidget(m_searchEdit, 1);
 
-    m_autoScroll = new QCheckBox(QStringLiteral("自动滚动"), this);
+    m_autoScroll = I18n::make<QCheckBox>(QT_TRANSLATE_NOOP("NyaDesk", "自动滚动"), this);
     m_autoScroll->setChecked(true);
     filterRow->addWidget(m_autoScroll);
 
@@ -599,37 +601,37 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
     bottomRow->setSpacing(8);
 
     m_statusLabel = new QLabel(this);
-    m_statusLabel->setStyleSheet(QStringLiteral("color:#8b9bb0;font-size:12px;"));
+    m_statusLabel->setObjectName(QStringLiteral("hint"));
     bottomRow->addWidget(m_statusLabel, 1);
 
-    auto *idrBtn = new QPushButton(QStringLiteral("强制刷新关键帧 (IDR)"), this);
-    idrBtn->setIcon(Icons::icon(QStringLiteral("zap"), QColor(0xfb, 0xbf, 0x24), 14));
+    auto *idrBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "强制刷新关键帧 (IDR)"), this);
+    AppStyle::bindColorIcon(idrBtn, QStringLiteral("zap"), QColor(0xfb, 0xbf, 0x24), 14);
     idrBtn->setIconSize(QSize(14, 14));
     idrBtn->setCursor(Qt::PointingHandCursor);
-    connect(idrBtn, &QPushButton::clicked, this, [] {
-        emit DebugLog::instance()->forceIdrRequested();
+    connect(idrBtn, &QPushButton::clicked, this, [this] {
+        emit DebugLog::instance()->forceIdrRequested(parentWidget());
         DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
-                                     QStringLiteral("手动请求刷新远端关键帧 (force_idr)"));
+                                     I18n::tr("手动请求刷新远端关键帧 (force_idr)"));
     });
     bottomRow->addWidget(idrBtn);
 
-    auto *copyBtn = new QPushButton(QStringLiteral("复制全部日志"), this);
+    auto *copyBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "复制全部日志"), this);
     copyBtn->setObjectName(QStringLiteral("accentBtn"));
-    copyBtn->setIcon(Icons::icon(QStringLiteral("copy"), QColor(0xff, 0xff, 0xff), 14));
+    AppStyle::bindColorIcon(copyBtn, QStringLiteral("copy"), QColor(0xff, 0xff, 0xff), 14);
     copyBtn->setIconSize(QSize(14, 14));
     copyBtn->setCursor(Qt::PointingHandCursor);
     connect(copyBtn, &QPushButton::clicked, this, &DebugDialog::copyAllLogs);
     bottomRow->addWidget(copyBtn);
 
-    auto *exportBtn = new QPushButton(QStringLiteral("导出 .log 文件"), this);
-    exportBtn->setIcon(Icons::icon(QStringLiteral("download"), QColor(0xdb, 0xe4, 0xef), 14));
+    auto *exportBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "导出 .log 文件"), this);
+    AppStyle::bindColorIcon(exportBtn, QStringLiteral("download"), QColor(0x4e, 0x59, 0x69), 14);
     exportBtn->setIconSize(QSize(14, 14));
     exportBtn->setCursor(Qt::PointingHandCursor);
     connect(exportBtn, &QPushButton::clicked, this, &DebugDialog::exportLogs);
     bottomRow->addWidget(exportBtn);
 
-    auto *clearBtn = new QPushButton(QStringLiteral("清空"), this);
-    clearBtn->setIcon(Icons::icon(QStringLiteral("trash"), QColor(0xf8, 0x71, 0x71), 14));
+    auto *clearBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "清空"), this);
+    AppStyle::bindColorIcon(clearBtn, QStringLiteral("trash"), QColor(0xf8, 0x71, 0x71), 14);
     clearBtn->setIconSize(QSize(14, 14));
     clearBtn->setCursor(Qt::PointingHandCursor);
     connect(clearBtn, &QPushButton::clicked, this, [] { DebugLog::instance()->clear(); });
@@ -642,8 +644,11 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
     connect(log, &DebugLog::cleared, this, &DebugDialog::rebuildLogView, Qt::QueuedConnection);
     connect(log, &DebugLog::perfUpdated, this, &DebugDialog::refreshPerfCards, Qt::QueuedConnection);
 
-    refreshPerfCards();
-    rebuildLogView();
+    I18n::update(this, [this] {
+        refreshPerfCards();
+        rebuildLogView();
+    });
+    connect(Preferences::instance(), &Preferences::themeChanged, this, &DebugDialog::refreshPerfCards);
 }
 
 bool DebugDialog::matchesFilter(const DebugEntry &entry) const {
@@ -713,7 +718,7 @@ void DebugDialog::rebuildLogView() {
         auto *bar = m_view->verticalScrollBar();
         bar->setValue(bar->maximum());
     }
-    m_statusLabel->setText(QStringLiteral("显示 %1 / 共 %2 条日志")
+    m_statusLabel->setText(I18n::tr("显示 %1 / 共 %2 条日志")
                                .arg(m_displayedCount)
                                .arg(all.size()));
 }
@@ -729,23 +734,21 @@ void DebugDialog::appendSingleEntry(const DebugEntry &entry) {
         auto *bar = m_view->verticalScrollBar();
         bar->setValue(bar->maximum());
     }
-    m_statusLabel->setText(QStringLiteral("显示 %1 / 共 %2 条日志")
+    m_statusLabel->setText(I18n::tr("显示 %1 / 共 %2 条日志")
                                .arg(m_displayedCount)
                                .arg(DebugLog::instance()->entryCount()));
 }
 
 void DebugDialog::refreshPerfCards() {
-    const auto ui = DebugLog::instance()->uiPerf();
+    const auto ui = DebugLog::instance()->uiPerf(m_sessionId);
     if (!ui.valid) {
-        m_uiCard->setText(QStringLiteral(
-            "<b style='color:#38bdf8'>主控端 (接收 / 解码 / 渲染)</b><br>"
+        m_uiCard->setText(I18n::tr("<b style='color:#38bdf8'>主控端 (接收 / 解码 / 渲染)</b><br>"
             "<span style='color:#64748b'>尚未建立远控画面连接</span>"));
     } else {
         const QString lossColor = ui.lossPct > 1.0 ? QStringLiteral("#f87171") : QStringLiteral("#4ade80");
         const QString fpsColor = ui.decFps < 15.0 ? QStringLiteral("#fbbf24") : QStringLiteral("#4ade80");
         const QString decColor = ui.decAvgMs > 12.0 ? QStringLiteral("#fbbf24") : QStringLiteral("#cbd5e1");
-        m_uiCard->setText(QStringLiteral(
-            "<b style='color:#38bdf8'>主控端 (接收 / 解码)</b> &nbsp; "
+        m_uiCard->setText(I18n::tr("<b style='color:#38bdf8'>主控端 (接收 / 解码)</b> &nbsp; "
             "<span style='color:#94a3b8'>%1 · %2 · %3</span><br>"
             "接收/解码：<b style='color:%4'>%5 / %6 fps</b> &nbsp;|&nbsp; "
             "丢帧率：<b style='color:%7'>%8%</b> (缺序 %9 帧)<br>"
@@ -753,7 +756,7 @@ void DebugDialog::refreshPerfCards() {
             "解码耗时：<span style='color:%14'>%15 / %16 ms</span> (失败=%17) &nbsp;|&nbsp; "
             "队列=%18 丢弃(KF=%19, 溢出=%20, 待IDR=%21)")
             .arg(ui.resolution.isEmpty() ? QStringLiteral("--") : ui.resolution,
-                 ui.hwDecode ? QStringLiteral("硬解") : QStringLiteral("软解"),
+                 ui.hwDecode ? I18n::tr("硬解") : I18n::tr("软解"),
                  ui.codec.isEmpty() ? QStringLiteral("--") : ui.codec,
                  fpsColor)
             .arg(ui.rxFps, 0, 'f', 1)
@@ -775,10 +778,9 @@ void DebugDialog::refreshPerfCards() {
             .arg(ui.dropIdrCount));
     }
 
-    const auto host = DebugLog::instance()->hostPerf();
+    const auto host = DebugLog::instance()->hostPerf(m_sessionId);
     if (!host.valid) {
-        m_hostCard->setText(QStringLiteral(
-            "<b style='color:#4ade80'>被控端 (DXGI 采集 / 编码 / 队列)</b><br>"
+        m_hostCard->setText(I18n::tr("<b style='color:#4ade80'>被控端 (DXGI 采集 / 编码 / 队列)</b><br>"
             "<span style='color:#64748b'>等待被控端回报性能数据（若被控端为旧版本，升级至最新版安装包后自动显示）</span>"));
     } else {
         const QString dropColor = (host.qDrop > 0 || host.encSkip > 0)
@@ -787,10 +789,9 @@ void DebugDialog::refreshPerfCards() {
         const QString hwColor = host.encHw ? QStringLiteral("#4ade80") : QStringLiteral("#fbbf24");
         const QString bitrateInfo =
             (host.abrKbps > 0 && host.abrKbps != host.targetKbps)
-                ? QStringLiteral("ABR %1 / 目标 %2 kbps").arg(host.abrKbps).arg(host.targetKbps)
+                ? I18n::tr("ABR %1 / 目标 %2 kbps").arg(host.abrKbps).arg(host.targetKbps)
                 : QStringLiteral("%1kbps").arg(host.targetKbps);
-        m_hostCard->setText(QStringLiteral(
-            "<b style='color:#4ade80'>被控端 (采集 / 编码 / 发送)</b> &nbsp; "
+        m_hostCard->setText(I18n::tr("<b style='color:#4ade80'>被控端 (采集 / 编码 / 发送)</b> &nbsp; "
             "<span style='color:%1'>%2</span> · %3 · %4x%5 (目标 %6fps, %7)<br>"
             "采集：<b>%8 fps</b> (静帧=%9, 耗时 %10/%11 ms) &nbsp;|&nbsp; "
             "编码：<b>%12 fps</b> (耗时 %13/%14 ms, IDR=%15)<br>"
@@ -798,7 +799,7 @@ void DebugDialog::refreshPerfCards() {
             "背压等待：%20 ms (超时 %21 次) &nbsp;|&nbsp; "
             "<b style='color:%22'>被控端丢帧=%23</b> (满=%24, 超时=%25, 等IDR=%26, 编码跳过=%27)")
             .arg(hwColor,
-                 host.encHw ? QStringLiteral("硬编") : QStringLiteral("软编(CPU)"),
+                 host.encHw ? I18n::tr("硬编") : I18n::tr("软编(CPU)"),
                  host.encCodec)
             .arg(host.width)
             .arg(host.height)
@@ -829,7 +830,7 @@ void DebugDialog::refreshPerfCards() {
 
 void DebugDialog::copyAllLogs() {
     QApplication::clipboard()->setText(DebugLog::instance()->dumpAllText());
-    m_statusLabel->setText(QStringLiteral("已复制全部日志到剪贴板（%1 条）")
+    m_statusLabel->setText(I18n::tr("已复制全部日志到剪贴板（%1 条）")
                                .arg(DebugLog::instance()->entryCount()));
 }
 
@@ -841,15 +842,15 @@ void DebugDialog::exportLogs() {
         QDir(dir).filePath(QStringLiteral("NyaDesk_debug_%1.log")
                                .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
     const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("导出调试日志"), defaultPath, QStringLiteral("Log Files (*.log *.txt)"));
+        this, I18n::tr("导出调试日志"), defaultPath, QStringLiteral("Log Files (*.log *.txt)"));
     if (path.isEmpty())
         return;
     QFile file(path);
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
         QTextStream out(&file);
         out << DebugLog::instance()->dumpAllText();
-        m_statusLabel->setText(QStringLiteral("日志已导出：%1").arg(path));
+        m_statusLabel->setText(I18n::tr("日志已导出：%1").arg(path));
     } else {
-        m_statusLabel->setText(QStringLiteral("导出失败：%1").arg(file.errorString()));
+        m_statusLabel->setText(I18n::tr("导出失败：%1").arg(file.errorString()));
     }
 }

@@ -17,6 +17,7 @@ class NetClient;
 class RemoteView;
 class QLabel;
 class QPushButton;
+class QTabBar;
 class QWidget;
 
 class RemoteViewWindow : public FramelessWindow {
@@ -30,14 +31,13 @@ public:
 
     QString sessionId() const { return m_sessionId; }
     void setPermission(bool view, bool control);
-    void handleVideoFrame(const QByteArray &payload);
+    bool sessionEnded() const { return m_sessionEnded; }
     void handleControlEvent(const QJsonObject &data);
-    void setStatus(double rttMs, const QString &addr = {});
+    void setStatus(double rttMs, const QString &addr, const QString &transport);
     void notifyRemoteDisconnected(const QString &reason = {});
 
 signals:
     void closed(const QString &sessionId);
-    void newConnectionRequested();
     void reconnectRequested();
 
 protected:
@@ -51,7 +51,12 @@ private:
     void applyMiniOpacity(int percent);
     void requestDisconnect();
     void openControlCenter(QWidget *anchor);
-    void updateTabTitle();
+    void rebuildScreenTabs();
+    void updateSelectedScreen(int index);
+    void selectScreen(int index);
+    void selectNextScreen();
+    void requestMonitorList();
+    void detachVideoSink();
     void updateSignalIndicator();
     void updatePerfPill();
     void updateMuteIcon();
@@ -73,7 +78,10 @@ private:
     ControlCenterState m_state;
 
     // Top bar elements
-    QLabel *m_tabTitle = nullptr;
+    QTabBar *m_screenTabs = nullptr;
+    QTimer m_screenSwitchTimer;
+    int m_renderedScreen = -1;
+    int m_requestedScreen = -1;
     QLabel *m_signalBars = nullptr;
     QLabel *m_perfPill = nullptr;
     QLabel *m_duration = nullptr;
@@ -93,8 +101,8 @@ private:
     QTimer m_clock;
     QElapsedTimer m_start;
     double m_rttMs = -1.0;
+    QString m_transport;
     QString m_sessionId;
-    QString m_peerTitle;
     QRect m_normalGeometry;
     QByteArray m_lastClipboardHash;
     bool m_viewAllowed = true;

@@ -6,6 +6,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QHash>
 #include <QLocalSocket>
 #include <QObject>
 #include <QString>
@@ -46,7 +47,9 @@ public:
     explicit MediaReaderWorker(QObject *parent = nullptr);
     ~MediaReaderWorker() override;
 
-    void setVideoSink(VideoSink sink);
+    void setVideoSink(quint64 sessionId, VideoSink sink);
+    void clearVideoSinks();
+    void dispatchVideo(const char *payload, qsizetype size);
 
 public slots:
     void startConnection(const QString &serverName);
@@ -54,7 +57,6 @@ public slots:
 
 signals:
     void mediaError(const QString &message);
-    void fallbackVideoFrame(const QByteArray &payload);
 
 private slots:
     void onConnected();
@@ -84,7 +86,7 @@ private:
     qint64 m_connectStartedUs = 0;
 
     std::mutex m_sinkMutex;
-    VideoSink m_sink;
+    QHash<quint64, VideoSink> m_videoSinks;
 };
 
 // NetClient speaks the NyaDesk local IPC protocol (proto/protocol.md §2)
@@ -113,7 +115,7 @@ public:
 
     // Registers a thread-safe direct sink called from the Media IO thread
     // (zero GUI-thread hops for incoming video frames).
-    void setVideoPacketSink(MediaReaderWorker::VideoSink sink);
+    void setVideoPacketSink(quint64 sessionId, MediaReaderWorker::VideoSink sink);
 
     // Low-level request; returns the request id used in the response signal.
     QString sendRequest(const QString &method, const QJsonObject &params);
@@ -141,7 +143,6 @@ signals:
     void response(const QString &id, bool ok, const QJsonObject &result,
                   const QJsonObject &error);
     void eventReceived(const QString &event, const QJsonObject &data);
-    void videoFrame(const QByteArray &payload);
     void errorOccurred(const QString &message);
 
 private slots:

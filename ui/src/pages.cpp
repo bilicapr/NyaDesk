@@ -1,3 +1,5 @@
+#include "appstyle.h"
+#include "preferences.h"
 #include "pages.h"
 
 #include <QAction>
@@ -13,10 +15,12 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFont>
+#include <QEvent>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -69,6 +73,24 @@ QLabel *makeHint(const QString &text, QWidget *parent) {
 QLabel *makeCardTitle(const QString &text, QWidget *parent) {
     auto *label = new QLabel(text, parent);
     label->setObjectName(QStringLiteral("cardTitle"));
+    return label;
+}
+
+QLabel *makePageTitle(const char *source, QWidget *parent) {
+    auto *label = makePageTitle(QString(), parent);
+    I18n::bind(label, &QLabel::setText, source);
+    return label;
+}
+
+QLabel *makeHint(const char *source, QWidget *parent) {
+    auto *label = makeHint(QString(), parent);
+    I18n::bind(label, &QLabel::setText, source);
+    return label;
+}
+
+QLabel *makeCardTitle(const char *source, QWidget *parent) {
+    auto *label = makeCardTitle(QString(), parent);
+    I18n::bind(label, &QLabel::setText, source);
     return label;
 }
 
@@ -175,12 +197,20 @@ int findFavoriteIndex(const QList<FavoriteDevice> &items, const QString &id) {
 
 } // namespace
 
+QString AssistPage::deviceDisplayName(const QString &id) {
+    const auto favorites = loadFavorites();
+    const int index = findFavoriteIndex(favorites, id);
+    if (index >= 0 && !favorites.at(index).alias.isEmpty())
+        return favorites.at(index).alias;
+    return formatDeviceId(id);
+}
+
 AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *root = new QVBoxLayout(this);
     root->setContentsMargins(32, 22, 32, 24);
     root->setSpacing(16);
 
-    root->addWidget(makePageTitle(QStringLiteral("远程协助"), this));
+    root->addWidget(makePageTitle(QT_TRANSLATE_NOOP("NyaDesk", "远程协助"), this));
 
     // --- 本设备卡片 ---
     auto *selfCard = makeCard(this);
@@ -192,10 +222,9 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *selfHead = new QHBoxLayout(selfHeadBox);
     selfHead->setContentsMargins(22, 16, 22, 16);
     selfHead->setSpacing(12);
-    selfHead->addWidget(makeCardTitle(QStringLiteral("本设备"), selfHeadBox));
+    selfHead->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "本设备"), selfHeadBox));
     selfHead->addStretch();
-    auto *allowLabel = new QLabel(QStringLiteral("允许他人远程协助"), selfHeadBox);
-    allowLabel->setStyleSheet(QStringLiteral("color:#1f2329;font-size:13px;"));
+    auto *allowLabel = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "允许他人远程协助"), selfHeadBox);
     selfHead->addWidget(allowLabel);
     m_autoAccept = new SwitchButton(selfHeadBox);
     selfHead->addWidget(m_autoAccept);
@@ -212,12 +241,12 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *idCol = new QVBoxLayout();
     idCol->setContentsMargins(0, 0, 0, 0);
     idCol->setSpacing(10);
-    auto *idCaption = makeHint(QStringLiteral("本设备ID"), selfBody);
+    auto *idCaption = makeHint(QT_TRANSLATE_NOOP("NyaDesk", "本设备ID"), selfBody);
     idCaption->setMinimumHeight(20);
     idCol->addWidget(idCaption);
     m_deviceId = new QLabel(QStringLiteral("— — —"), selfBody);
     m_deviceId->setStyleSheet(
-        QStringLiteral("color:#111418;font-size:23px;font-weight:700;letter-spacing:0.5px;"));
+        QStringLiteral("font-size:23px;font-weight:700;letter-spacing:0.5px;"));
     m_deviceId->setMinimumHeight(34);
     m_deviceId->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_deviceId->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -235,7 +264,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *modeRow = new QHBoxLayout();
     modeRow->setContentsMargins(0, 0, 0, 0);
     modeRow->setSpacing(0);
-    auto *modeCaption = makeHint(QStringLiteral("验证方式："), selfBody);
+    auto *modeCaption = makeHint(QT_TRANSLATE_NOOP("NyaDesk", "验证方式："), selfBody);
     modeCaption->setWordWrap(false);
     modeCaption->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     modeCaption->setMinimumHeight(20);
@@ -249,22 +278,23 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         QStringLiteral("custom"),
         QStringLiteral("both"),
     };
-    const QStringList modeLabels = {
-        QStringLiteral("仅使用临时验证码"),
-        QStringLiteral("仅使用自定义验证码"),
-        QStringLiteral("同时使用两种验证码"),
+    static const char *const modeLabels[] = {
+        QT_TRANSLATE_NOOP("NyaDesk", "仅使用临时验证码"),
+        QT_TRANSLATE_NOOP("NyaDesk", "仅使用自定义验证码"),
+        QT_TRANSLATE_NOOP("NyaDesk", "同时使用两种验证码"),
     };
     for (int i = 0; i < modeKeys.size(); ++i) {
-        QAction *action = m_pairModeMenu->addAction(modeLabels.at(i));
+        QAction *action = m_pairModeMenu->addAction(QString());
+        I18n::bind(action, &QAction::setText, modeLabels[i]);
         action->setCheckable(true);
         action->setData(modeKeys.at(i));
         action->setChecked(modeKeys.at(i) == m_mode);
         m_pairModeGroup->addAction(action);
     }
-    m_pairModeButton = new QPushButton(modeLabels.at(0), selfBody);
+    m_pairModeButton = new QPushButton(selfBody);
     m_pairModeButton->setObjectName(QStringLiteral("inlineDropdown"));
     m_pairModeButton->setLayoutDirection(Qt::RightToLeft);
-    m_pairModeButton->setIcon(Icons::icon(QStringLiteral("chevron-down"), QColor(0x6b, 0x72, 0x80), 12));
+    AppStyle::bindColorIcon(m_pairModeButton, QStringLiteral("chevron-down"), QColor(0x6b, 0x72, 0x80), 12);
     m_pairModeButton->setIconSize(QSize(12, 12));
     m_pairModeButton->setCursor(Qt::PointingHandCursor);
     m_pairModeButton->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
@@ -284,7 +314,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     m_customCode = new QLineEdit(selfBody);
     m_customCode->setObjectName(QStringLiteral("customCodeInput"));
-    m_customCode->setPlaceholderText(QStringLiteral("6位自定义码"));
+    I18n::bind(m_customCode, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6位自定义码"));
     m_customCode->setMaxLength(6);
     m_customCode->setFixedWidth(96);
     m_customCode->setFixedHeight(22);
@@ -306,13 +336,12 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *codeRow = new QHBoxLayout();
     codeRow->setContentsMargins(0, 0, 0, 0);
     codeRow->setSpacing(8);
-    m_pairCode = new QLabel(QStringLiteral("获取中…"), selfBody);
+    m_pairCode = new QLabel(selfBody);
     QFont codeFont = m_pairCode->font();
     codeFont.setPointSize(16);
     codeFont.setBold(true);
     codeFont.setLetterSpacing(QFont::AbsoluteSpacing, 3);
     m_pairCode->setFont(codeFont);
-    m_pairCode->setStyleSheet(QStringLiteral("color:#111418;"));
     m_pairCode->setMinimumHeight(34);
     m_pairCode->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_pairCode->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -325,7 +354,6 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_pairToggleButton->setIconSize(QSize(18, 18));
     m_pairToggleButton->setFixedSize(28, 28);
     m_pairToggleButton->setCursor(Qt::PointingHandCursor);
-    m_pairToggleButton->setToolTip(QStringLiteral("显示 / 隐藏验证码"));
     connect(m_pairToggleButton, &QPushButton::clicked, this, [this] {
         m_pairVisible = !m_pairVisible;
         updatePairDisplay();
@@ -334,7 +362,8 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     // 刷新策略齿轮：立即刷新是动作，下面五个是互斥的刷新间隔。
     m_refreshMenu = new QMenu(this);
-    QAction *refreshNow = m_refreshMenu->addAction(QStringLiteral("立即刷新"));
+    QAction *refreshNow = m_refreshMenu->addAction(QString());
+    I18n::bind(refreshNow, &QAction::setText, QT_TRANSLATE_NOOP("NyaDesk", "立即刷新"));
     connect(refreshNow, &QAction::triggered, this, &AssistPage::pairingRequested);
     m_refreshMenu->addSeparator();
     m_refreshGroup = new QActionGroup(this);
@@ -343,12 +372,14 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         QStringLiteral("after_session"), QStringLiteral("1h"), QStringLiteral("12h"),
         QStringLiteral("24h"), QStringLiteral("off"),
     };
-    const QStringList refreshLabels = {
-        QStringLiteral("每次远控结束"), QStringLiteral("每小时"), QStringLiteral("每 12 小时"),
-        QStringLiteral("每 24 小时"), QStringLiteral("关闭"),
+    static const char *const refreshLabels[] = {
+        QT_TRANSLATE_NOOP("NyaDesk", "每次远控结束"), QT_TRANSLATE_NOOP("NyaDesk", "每小时"),
+        QT_TRANSLATE_NOOP("NyaDesk", "每 12 小时"), QT_TRANSLATE_NOOP("NyaDesk", "每 24 小时"),
+        QT_TRANSLATE_NOOP("NyaDesk", "关闭"),
     };
     for (int i = 0; i < refreshKeys.size(); ++i) {
-        QAction *action = m_refreshMenu->addAction(refreshLabels.at(i));
+        QAction *action = m_refreshMenu->addAction(QString());
+        I18n::bind(action, &QAction::setText, refreshLabels[i]);
         action->setCheckable(true);
         action->setData(refreshKeys.at(i));
         action->setChecked(refreshKeys.at(i) == m_refresh);
@@ -362,18 +393,18 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     m_pairMenuButton = new QPushButton(selfBody);
     m_pairMenuButton->setObjectName(QStringLiteral("iconFlat"));
-    m_pairMenuButton->setIcon(Icons::icon(QStringLiteral("settings"), QColor(0x26, 0x2a, 0x30), 18));
+    AppStyle::bindColorIcon(m_pairMenuButton, QStringLiteral("settings"), QColor(0x26, 0x2a, 0x30), 18);
     m_pairMenuButton->setIconSize(QSize(18, 18));
     m_pairMenuButton->setFixedSize(28, 28);
     m_pairMenuButton->setCursor(Qt::PointingHandCursor);
-    m_pairMenuButton->setToolTip(QStringLiteral("刷新策略"));
+    I18n::bind(m_pairMenuButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "刷新策略"));
     connect(m_pairMenuButton, &QPushButton::clicked, this, [this] {
         m_refreshMenu->exec(m_pairMenuButton->mapToGlobal(QPoint(0, m_pairMenuButton->height() + 4)));
     });
     codeRow->addWidget(m_pairMenuButton, 0, Qt::AlignVCenter);
     codeRow->addSpacing(12);
 
-    m_copyShareButton = new QPushButton(QStringLiteral("复制并分享"), selfBody);
+    m_copyShareButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "复制并分享"), selfBody);
     m_copyShareButton->setObjectName(QStringLiteral("outlineBtn"));
     m_copyShareButton->setFixedSize(124, 34);
     m_copyShareButton->setCursor(Qt::PointingHandCursor);
@@ -383,9 +414,9 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     connect(m_copyIdTimer, &QTimer::timeout, this, [this] {
         if (!m_copyShareButton)
             return;
-        m_copyShareButton->setText(QStringLiteral("复制并分享"));
+        m_copyShareButton->setText(I18n::tr("复制并分享"));
         m_copyShareButton->setIcon(QIcon());
-        m_copyShareButton->setStyleSheet(QString());
+        AppStyle::setState(m_copyShareButton, "copied", false);
     });
     connect(m_copyShareButton, &QPushButton::clicked, this, [this] {
         QStringList parts;
@@ -396,14 +427,13 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         if (parts.isEmpty())
             return;
         QGuiApplication::clipboard()->setText(parts.join(QLatin1Char('\n')));
-        flashCopied(m_copyShareButton, m_copyIdTimer, QStringLiteral("复制并分享"));
+        flashCopied(m_copyShareButton, m_copyIdTimer, I18n::tr("复制并分享"));
     });
     codeRow->addWidget(m_copyShareButton, 0, Qt::AlignVCenter);
 
     codeCol->addLayout(codeRow);
 
-    m_pairHint = makeHint(QStringLiteral("每次远控结束刷新"), selfBody);
-    m_pairHint->setStyleSheet(QStringLiteral("color:#8c939e;font-size:12px;"));
+    m_pairHint = makeHint(QString(), selfBody);
     codeCol->addWidget(m_pairHint);
     infoRow->addLayout(codeCol, 1);
 
@@ -421,9 +451,8 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     auto *peerHeadLayout = new QVBoxLayout(peerHead);
     peerHeadLayout->setContentsMargins(22, 18, 22, 16);
     peerHeadLayout->setSpacing(6);
-    peerHeadLayout->addWidget(makeCardTitle(QStringLiteral("远控伙伴设备"), peerHead));
-    peerHeadLayout->addWidget(makeHint(
-        QStringLiteral("通过其他设备的【设备ID】及【设备验证码】启动远程控制"), peerHead));
+    peerHeadLayout->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "远控伙伴设备"), peerHead));
+    peerHeadLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "通过其他设备的【设备ID】及【设备验证码】启动远程控制"), peerHead));
     peerLayout->addWidget(peerHead);
 
     peerLayout->addWidget(makeSeparator(peerCard));
@@ -433,7 +462,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     peerBodyLayout->setContentsMargins(22, 20, 22, 22);
     peerBodyLayout->setSpacing(0);
 
-    peerBodyLayout->addWidget(makeHint(QStringLiteral("伙伴的设备ID"), peerBody));
+    peerBodyLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "伙伴的设备ID"), peerBody));
     peerBodyLayout->addSpacing(10);
 
     auto *inputRow = new QHBoxLayout();
@@ -441,14 +470,9 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     inputRow->setSpacing(12);
     m_input = new QLineEdit(peerBody);
     m_input->setObjectName(QStringLiteral("partnerInput"));
-    m_input->setPlaceholderText(QStringLiteral("请输入设备ID"));
-    {
-        QPalette pal = m_input->palette();
-        pal.setColor(QPalette::PlaceholderText, QColor(0x9c, 0xa3, 0xaf));
-        m_input->setPalette(pal);
-    }
+    I18n::bind(m_input, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "请输入设备ID"));
     m_input->setFixedSize(184, 34);
-    m_connectButton = new QPushButton(QStringLiteral("连接"), peerBody);
+    m_connectButton = new QPushButton(peerBody);
     m_connectButton->setObjectName(QStringLiteral("connectBtn"));
     m_connectButton->setCursor(Qt::PointingHandCursor);
     m_connectButton->setFixedSize(130, 34);
@@ -460,7 +484,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     m_connectStatus = new QLabel(peerBody);
     m_connectStatus->setWordWrap(true);
-    m_connectStatus->setStyleSheet(QStringLiteral("color:#3370ff;font-size:12px;margin-top:8px;"));
+    m_connectStatus->setObjectName(QStringLiteral("connectStatus"));
     m_connectStatus->hide();
     peerBodyLayout->addWidget(m_connectStatus);
 
@@ -470,13 +494,13 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     auto *recentRow = new QHBoxLayout();
     recentRow->setContentsMargins(0, 0, 0, 0);
-    auto *recentTitle = new QLabel(QStringLiteral("最近连接"), peerBody);
+    auto *recentTitle = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "最近连接"), peerBody);
     recentTitle->setObjectName(QStringLiteral("sectionLabel"));
     recentRow->addWidget(recentTitle);
     recentRow->addStretch();
-    auto *clearRecents = new QPushButton(QStringLiteral("清除记录"), peerBody);
+    auto *clearRecents = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "清除记录"), peerBody);
     clearRecents->setObjectName(QStringLiteral("textActionBtn"));
-    clearRecents->setIcon(Icons::icon(QStringLiteral("trash"), QColor(0x4e, 0x59, 0x69), 14));
+    AppStyle::bindColorIcon(clearRecents, QStringLiteral("trash"), QColor(0x4e, 0x59, 0x69), 14);
     clearRecents->setIconSize(QSize(14, 14));
     clearRecents->setCursor(Qt::PointingHandCursor);
     connect(clearRecents, &QPushButton::clicked, this, [this] {
@@ -520,6 +544,14 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
 
     updatePairDisplay();
     rebuildRecents();
+    connect(Preferences::instance(), &Preferences::themeChanged, this, &AssistPage::updatePairDisplay);
+    I18n::update(this, [this] {
+        if (const auto *action = m_pairModeGroup->checkedAction())
+            m_pairModeButton->setText(action->text());
+        m_connectButton->setText(m_busy ? I18n::tr("取消") : I18n::tr("连接"));
+        updatePairHint();
+        updatePairDisplay();
+    });
 }
 
 void AssistPage::setDeviceId(const QString &deviceId, const QString &name) {
@@ -577,28 +609,28 @@ void AssistPage::updatePairHint() {
     if (!m_pairHint)
         return;
     if (m_pairCodeRaw.isEmpty()) {
-        m_pairHint->setText(QStringLiteral("连接信令服务器后自动生成验证码"));
+        m_pairHint->setText(I18n::tr("连接信令服务器后自动生成验证码"));
         return;
     }
     if ((m_mode == QStringLiteral("custom") || m_mode == QStringLiteral("both"))
         && m_customCodeValue.isEmpty()) {
-        m_pairHint->setText(QStringLiteral("请先填写 6 位自定义验证码"));
+        m_pairHint->setText(I18n::tr("请先填写 6 位自定义验证码"));
         return;
     }
     if (m_mode == QStringLiteral("custom")) {
-        m_pairHint->setText(QStringLiteral("自定义验证码长期有效"));
+        m_pairHint->setText(I18n::tr("自定义验证码长期有效"));
         return;
     }
     if (m_refresh == QStringLiteral("1h")) {
-        m_pairHint->setText(QStringLiteral("每小时刷新"));
+        m_pairHint->setText(I18n::tr("每小时刷新"));
     } else if (m_refresh == QStringLiteral("12h")) {
-        m_pairHint->setText(QStringLiteral("每 12 小时刷新"));
+        m_pairHint->setText(I18n::tr("每 12 小时刷新"));
     } else if (m_refresh == QStringLiteral("24h")) {
-        m_pairHint->setText(QStringLiteral("每 24 小时刷新"));
+        m_pairHint->setText(I18n::tr("每 24 小时刷新"));
     } else if (m_refresh == QStringLiteral("off")) {
-        m_pairHint->setText(QStringLiteral("已关闭自动刷新"));
+        m_pairHint->setText(I18n::tr("已关闭自动刷新"));
     } else {
-        m_pairHint->setText(QStringLiteral("每次远控结束刷新"));
+        m_pairHint->setText(I18n::tr("每次远控结束刷新"));
     }
 }
 
@@ -615,26 +647,28 @@ void AssistPage::updatePairDisplay() {
             m_pairVisible ? QStringLiteral("eye") : QStringLiteral("eye-closed"),
             QColor(0x26, 0x2a, 0x30), 18));
         m_pairToggleButton->setIconSize(QSize(18, 18));
-        m_pairToggleButton->setToolTip(m_pairVisible ? QStringLiteral("隐藏验证码")
-                                                     : QStringLiteral("显示验证码"));
+        m_pairToggleButton->setToolTip(m_pairVisible ? I18n::tr("隐藏验证码")
+                                                     : I18n::tr("显示验证码"));
     }
     if (m_pairCodeRaw.isEmpty()) {
-        m_pairCode->setStyleSheet(QStringLiteral("color:#8c939e;font-size:14px;font-weight:400;"));
-        m_pairCode->setText(QStringLiteral("获取中…"));
+        m_pairCode->setObjectName(QStringLiteral("hint"));
+        m_pairCode->setStyleSheet(QStringLiteral("font-size:14px;font-weight:400;"));
+        m_pairCode->setText(I18n::tr("获取中…"));
         if (m_pairToggleButton)
             m_pairToggleButton->setEnabled(false);
         return;
     }
+    m_pairCode->setObjectName(QStringLiteral("pairCode"));
     if (m_pairToggleButton)
         m_pairToggleButton->setEnabled(true);
     if (!m_pairVisible) {
         m_pairCode->setStyleSheet(
-            QStringLiteral("color:#111418;font-size:19px;font-weight:700;letter-spacing:3px;"));
+            QStringLiteral("font-size:19px;font-weight:700;letter-spacing:3px;"));
         m_pairCode->setText(QString(8, QChar(0x2022)));
         return;
     }
     m_pairCode->setStyleSheet(
-        QStringLiteral("color:#111418;font-size:21px;font-weight:700;letter-spacing:1.5px;"));
+        QStringLiteral("font-size:21px;font-weight:700;letter-spacing:1.5px;"));
     m_pairCode->setText(m_pairCodeRaw.size() == 6
                             ? m_pairCodeRaw.left(3) + QLatin1Char(' ') + m_pairCodeRaw.right(3)
                             : m_pairCodeRaw);
@@ -644,10 +678,10 @@ void AssistPage::flashCopied(QPushButton *button, QTimer *timer, const QString &
     Q_UNUSED(originalText);
     if (!button || !timer)
         return;
-    button->setText(QStringLiteral("已复制"));
+    button->setText(I18n::tr("已复制"));
     button->setIcon(Icons::icon(QStringLiteral("check"), QColor(0x1a, 0x9c, 0x5b), 14));
     button->setIconSize(QSize(14, 14));
-    button->setStyleSheet(QStringLiteral("color:#1a9c5b;border-color:#1a9c5b;"));
+    AppStyle::setState(button, "copied", true);
     timer->start();
 }
 
@@ -657,12 +691,12 @@ void AssistPage::setBusy(bool busy, const QString &status) {
     if (busy) {
         m_connectButton->setEnabled(true);
         m_connectButton->setObjectName(QStringLiteral("danger"));
-        m_connectButton->setText(QStringLiteral("取消"));
+        m_connectButton->setText(I18n::tr("取消"));
         m_connectButton->setIcon(QIcon());
-        setConnectingStatus(status.isEmpty() ? QStringLiteral("正在连接…") : status, false);
+        setConnectingStatus(status.isEmpty() ? I18n::tr("正在连接…") : status, false);
     } else {
         m_connectButton->setObjectName(QStringLiteral("connectBtn"));
-        m_connectButton->setText(QStringLiteral("连接"));
+        m_connectButton->setText(I18n::tr("连接"));
         m_connectButton->setIcon(QIcon());
         // Nothing to connect to until the field has an ID.
         m_connectButton->setEnabled(!m_input->text().trimmed().isEmpty());
@@ -698,9 +732,7 @@ void AssistPage::setConnectingStatus(const QString &status, bool isError) {
         return;
     }
     m_connectStatus->setText(status);
-    m_connectStatus->setStyleSheet(
-        isError ? QStringLiteral("color:#d64545;font-size:12px;margin-top:8px;")
-                : QStringLiteral("color:#3370ff;font-size:12px;margin-top:8px;"));
+    AppStyle::setState(m_connectStatus, "error", isError);
     m_connectStatus->show();
 }
 
@@ -741,7 +773,7 @@ void AssistPage::rebuildRecents() {
     const QStringList list = settings.value(QStringLiteral("recent/devices")).toStringList();
     const QList<FavoriteDevice> favs = loadFavorites();
     if (list.isEmpty()) {
-        m_recentLayout->addWidget(makeHint(QStringLiteral("暂无记录"), host), 0, 0);
+        m_recentLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "暂无记录"), host), 0, 0);
         return;
     }
     // 收藏/置顶的排前面，其余保持原有顺序。
@@ -780,7 +812,7 @@ void AssistPage::rebuildRecents() {
         star->setIconSize(QSize(14, 14));
         star->setFixedSize(16, 16);
         star->setCursor(Qt::PointingHandCursor);
-        star->setToolTip(isPinned ? QStringLiteral("取消收藏") : QStringLiteral("收藏设备"));
+        star->setToolTip(isPinned ? I18n::tr("取消收藏") : I18n::tr("收藏设备"));
         connect(star, &QPushButton::clicked, this, [this, id, isPinned] {
             QList<FavoriteDevice> next = loadFavorites();
             const int pos = findFavoriteIndex(next, id);
@@ -800,7 +832,7 @@ void AssistPage::rebuildRecents() {
         name->setObjectName(QStringLiteral("recentId"));
         name->setCursor(Qt::PointingHandCursor);
         if (displayText != id)
-            name->setToolTip(QStringLiteral("设备ID：%1").arg(id));
+            name->setToolTip(I18n::tr("设备ID：%1").arg(id));
         connect(name, &QPushButton::clicked, this, [this, id] {
             m_input->setText(id);
             m_connectButton->setEnabled(true);
@@ -809,11 +841,11 @@ void AssistPage::rebuildRecents() {
 
         auto *remove = new QPushButton(cell);
         remove->setObjectName(QStringLiteral("recentRemove"));
-        remove->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x9a, 0xa0, 0xa8), 10));
+        AppStyle::bindColorIcon(remove, QStringLiteral("close"), QColor(0x9a, 0xa0, 0xa8), 10);
         remove->setIconSize(QSize(10, 10));
         remove->setCursor(Qt::PointingHandCursor);
         remove->setFixedSize(16, 16);
-        remove->setToolTip(QStringLiteral("移除记录"));
+        I18n::bind(remove, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "移除记录"));
         connect(remove, &QPushButton::clicked, this, [this, id] {
             QSettings store;
             QStringList next = store.value(QStringLiteral("recent/devices")).toStringList();
@@ -843,10 +875,10 @@ FavoritesPage::FavoritesPage(QWidget *parent) : QWidget(parent) {
 
     auto *headRow = new QHBoxLayout();
     headRow->setContentsMargins(0, 0, 0, 0);
-    headRow->addWidget(makePageTitle(QStringLiteral("收藏设备"), this));
+    headRow->addWidget(makePageTitle(QT_TRANSLATE_NOOP("NyaDesk", "收藏设备"), this));
     headRow->addStretch();
 
-    auto *addButton = new QPushButton(QStringLiteral("添加收藏设备"), this);
+    auto *addButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "添加收藏设备"), this);
     addButton->setObjectName(QStringLiteral("outlineBtn"));
     addButton->setFixedHeight(34);
     addButton->setMinimumWidth(116);
@@ -890,7 +922,7 @@ void FavoritesPage::openEditor(const QString &existingId) {
 
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("favDialog"));
-    dialog.setWindowTitle(isEdit ? QStringLiteral("编辑收藏设备") : QStringLiteral("添加收藏设备"));
+    dialog.setWindowTitle(isEdit ? I18n::tr("编辑收藏设备") : I18n::tr("添加收藏设备"));
     dialog.setModal(true);
     dialog.setFixedWidth(380);
 
@@ -899,28 +931,28 @@ void FavoritesPage::openEditor(const QString &existingId) {
     layout->setSpacing(10);
 
     layout->addWidget(makeCardTitle(
-        isEdit ? QStringLiteral("编辑收藏设备") : QStringLiteral("添加收藏设备"), &dialog));
+        isEdit ? I18n::tr("编辑收藏设备") : I18n::tr("添加收藏设备"), &dialog));
     layout->addSpacing(4);
 
-    layout->addWidget(makeHint(QStringLiteral("设备ID"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "设备ID"), &dialog));
     auto *idEdit = new QLineEdit(&dialog);
-    idEdit->setPlaceholderText(QStringLiteral("请输入 9 位设备ID"));
+    I18n::bind(idEdit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "请输入 9 位设备ID"));
     idEdit->setFixedHeight(34);
     if (isEdit)
         idEdit->setText(favs.at(existingIdx).id);
     layout->addWidget(idEdit);
 
-    layout->addWidget(makeHint(QStringLiteral("备注名称（选填）"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "备注名称（选填）"), &dialog));
     auto *aliasEdit = new QLineEdit(&dialog);
-    aliasEdit->setPlaceholderText(QStringLiteral("留空则直接显示设备ID"));
+    I18n::bind(aliasEdit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "留空则直接显示设备ID"));
     aliasEdit->setFixedHeight(34);
     if (isEdit)
         aliasEdit->setText(favs.at(existingIdx).alias);
     layout->addWidget(aliasEdit);
 
-    layout->addWidget(makeHint(QStringLiteral("设备验证码（选填，填写后可一键免确认直连）"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "设备验证码（选填，填写后可一键免确认直连）"), &dialog));
     auto *codeEdit = new QLineEdit(&dialog);
-    codeEdit->setPlaceholderText(QStringLiteral("6 位设备验证码（选填）"));
+    I18n::bind(codeEdit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6 位设备验证码（选填）"));
     codeEdit->setMaxLength(6);
     codeEdit->setFixedHeight(34);
     codeEdit->setEchoMode(QLineEdit::Password);
@@ -929,7 +961,7 @@ void FavoritesPage::openEditor(const QString &existingId) {
     layout->addWidget(codeEdit);
 
     auto *errorLabel = new QLabel(&dialog);
-    errorLabel->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errorLabel->setObjectName(QStringLiteral("errorLabel"));
     errorLabel->hide();
     layout->addWidget(errorLabel);
 
@@ -937,14 +969,14 @@ void FavoritesPage::openEditor(const QString &existingId) {
     auto *btnRow = new QHBoxLayout();
     btnRow->setSpacing(10);
     btnRow->addStretch();
-    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    auto *cancelBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "取消"), &dialog);
     cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
     cancelBtn->setFixedSize(80, 32);
     cancelBtn->setCursor(Qt::PointingHandCursor);
     connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
     btnRow->addWidget(cancelBtn);
 
-    auto *saveBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    auto *saveBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "保存"), &dialog);
     saveBtn->setObjectName(QStringLiteral("primary"));
     saveBtn->setFixedSize(80, 32);
     saveBtn->setCursor(Qt::PointingHandCursor);
@@ -953,7 +985,7 @@ void FavoritesPage::openEditor(const QString &existingId) {
         QString cleanId = idEdit->text().simplified();
         cleanId.remove(QLatin1Char(' '));
         if (cleanId.isEmpty()) {
-            errorLabel->setText(QStringLiteral("请输入设备ID"));
+            errorLabel->setText(I18n::tr("请输入设备ID"));
             errorLabel->show();
             idEdit->setFocus();
             return;
@@ -1006,11 +1038,10 @@ void FavoritesPage::rebuildList() {
         auto *emptyLayout = new QVBoxLayout(emptyCard);
         emptyLayout->setContentsMargins(24, 40, 24, 40);
         emptyLayout->setSpacing(8);
-        auto *title = new QLabel(QStringLiteral("暂无收藏设备"), emptyCard);
+        auto *title = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "暂无收藏设备"), emptyCard);
         title->setAlignment(Qt::AlignCenter);
-        title->setStyleSheet(QStringLiteral("font-size:14px;color:#4e5969;"));
-        auto *hint = makeHint(
-            QStringLiteral("点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏"),
+        title->setObjectName(QStringLiteral("favoriteEmpty"));
+        auto *hint = makeHint(QT_TRANSLATE_NOOP("NyaDesk", "点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏"),
             emptyCard);
         hint->setAlignment(Qt::AlignCenter);
         emptyLayout->addWidget(title);
@@ -1033,18 +1064,18 @@ void FavoritesPage::rebuildList() {
         badge->setObjectName(QStringLiteral("favBadge"));
         badge->setFixedSize(34, 34);
         badge->setAlignment(Qt::AlignCenter);
-        badge->setPixmap(Icons::pixmap(QStringLiteral("win-grid"), QColor(0xff, 0xff, 0xff), 18));
+        AppStyle::bindPixmap(badge, QStringLiteral("win-grid"), QColor(0xff, 0xff, 0xff), 18);
         row->addWidget(badge);
 
         const QString labelText = fav.alias.isEmpty() ? fav.id : fav.alias;
         auto *nameLabel = new QLabel(labelText, card);
         nameLabel->setObjectName(QStringLiteral("favName"));
         if (!fav.alias.isEmpty())
-            nameLabel->setToolTip(QStringLiteral("设备ID：%1").arg(fav.id));
+            nameLabel->setToolTip(I18n::tr("设备ID：%1").arg(fav.id));
         row->addWidget(nameLabel);
         row->addStretch();
 
-        auto *connectBtn = new QPushButton(QStringLiteral("连接"), card);
+        auto *connectBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "连接"), card);
         connectBtn->setObjectName(QStringLiteral("outlineBtn"));
         connectBtn->setFixedSize(72, 30);
         connectBtn->setCursor(Qt::PointingHandCursor);
@@ -1067,19 +1098,19 @@ void FavoritesPage::rebuildList() {
 
         auto *moreBtn = new QPushButton(card);
         moreBtn->setObjectName(QStringLiteral("iconFlat"));
-        moreBtn->setIcon(Icons::icon(QStringLiteral("more"), QColor(0x26, 0x2a, 0x30), 16));
+        AppStyle::bindColorIcon(moreBtn, QStringLiteral("more"), QColor(0x26, 0x2a, 0x30), 16);
         moreBtn->setIconSize(QSize(16, 16));
         moreBtn->setFixedSize(28, 28);
         moreBtn->setCursor(Qt::PointingHandCursor);
-        moreBtn->setToolTip(QStringLiteral("更多操作"));
+        I18n::bind(moreBtn, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "更多操作"));
         connect(moreBtn, &QPushButton::clicked, this, [this, moreBtn, devId] {
             QMenu menu(this);
             QAction *editAct = menu.addAction(
                 Icons::icon(QStringLiteral("edit"), QColor(0x3c, 0x40, 0x48), 14),
-                QStringLiteral("编辑"));
+                I18n::tr("编辑"));
             QAction *delAct = menu.addAction(
                 Icons::icon(QStringLiteral("trash"), QColor(0x3c, 0x40, 0x48), 14),
-                QStringLiteral("删除设备"));
+                I18n::tr("删除设备"));
             QAction *chosen = menu.exec(
                 moreBtn->mapToGlobal(QPoint(0, moreBtn->height() + 4)));
             if (chosen == editAct) {
@@ -1136,20 +1167,20 @@ QFrame *makeSettingsCard(QWidget *parent) {
     return card;
 }
 
-QWidget *makeSettingsRow(QWidget *parent, const QString &iconName, const QString &title,
-                         const QString &subtitle, QWidget *rightWidget, bool indentWithoutIcon = false) {
+QWidget *makeSettingsRow(QWidget *parent, const QString &iconName, const char *title,
+                         const char *subtitle, QWidget *rightWidget, bool indentWithoutIcon = false) {
     auto *row = new QWidget(parent);
     auto *layout = new QHBoxLayout(row);
     layout->setContentsMargins(20, 15, 20, 15);
     layout->setSpacing(14);
-    row->setMinimumHeight(subtitle.isEmpty() ? 60 : 68);
+    row->setMinimumHeight(subtitle ? 68 : 60);
 
     if (!iconName.isEmpty()) {
         auto *iconLbl = new QLabel(row);
         iconLbl->setFixedSize(22, 22);
         iconLbl->setAlignment(Qt::AlignCenter);
         iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
-        iconLbl->setPixmap(Icons::pixmap(iconName, QColor(0x1f, 0x23, 0x29), 20));
+        AppStyle::bindPixmap(iconLbl, iconName, QColor(0x1f, 0x23, 0x29), 20);
         layout->addWidget(iconLbl, 0, Qt::AlignVCenter);
     } else if (indentWithoutIcon) {
         layout->addSpacing(36);
@@ -1158,11 +1189,12 @@ QWidget *makeSettingsRow(QWidget *parent, const QString &iconName, const QString
     auto *textCol = new QVBoxLayout();
     textCol->setContentsMargins(0, 0, 0, 0);
     textCol->setSpacing(3);
-    auto *titleLbl = new QLabel(title, row);
+    auto *titleLbl = I18n::make<QLabel>(title, row);
     titleLbl->setObjectName(QStringLiteral("settingsRowTitle"));
+    titleLbl->setWordWrap(true);
     textCol->addWidget(titleLbl);
-    if (!subtitle.isEmpty()) {
-        auto *subLbl = new QLabel(subtitle, row);
+    if (subtitle) {
+        auto *subLbl = I18n::make<QLabel>(subtitle, row);
         subLbl->setObjectName(QStringLiteral("settingsRowSub"));
         subLbl->setWordWrap(true);
         textCol->addWidget(subLbl);
@@ -1175,6 +1207,12 @@ QWidget *makeSettingsRow(QWidget *parent, const QString &iconName, const QString
     return row;
 }
 
+void addTranslatedItem(QComboBox *box, const char *source, const QVariant &data = {}) {
+    const int index = box->count();
+    box->addItem(QString(), data);
+    I18n::update(box, [box, index, source] { box->setItemText(index, I18n::tr(source)); });
+}
+
 QWidget *makeSwitchControl(QWidget *parent, SwitchButton **outSwitch, bool initialState) {
     auto *box = new QWidget(parent);
     box->setStyleSheet(QStringLiteral("background:transparent;"));
@@ -1182,13 +1220,16 @@ QWidget *makeSwitchControl(QWidget *parent, SwitchButton **outSwitch, bool initi
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(10);
 
-    auto *stateLbl = new QLabel(initialState ? QStringLiteral("开") : QStringLiteral("关"), box);
+    auto *stateLbl = new QLabel(box);
     stateLbl->setObjectName(QStringLiteral("settingsState"));
     auto *sw = new SwitchButton(box);
     sw->setChecked(initialState);
     sw->setProperty("_stateLabel", QVariant::fromValue<QObject *>(stateLbl));
+    I18n::update(stateLbl, [stateLbl, sw] {
+        stateLbl->setText(sw->isChecked() ? I18n::tr("开") : I18n::tr("关"));
+    });
     QObject::connect(sw, &QAbstractButton::toggled, stateLbl, [stateLbl](bool checked) {
-        stateLbl->setText(checked ? QStringLiteral("开") : QStringLiteral("关"));
+        stateLbl->setText(checked ? I18n::tr("开") : I18n::tr("关"));
     });
     layout->addWidget(stateLbl);
     layout->addWidget(sw);
@@ -1206,7 +1247,7 @@ void setSwitchCheckedSilent(SwitchButton *sw, bool checked) {
         sw->setChecked(checked);
     }
     if (auto *lbl = qobject_cast<QLabel *>(sw->property("_stateLabel").value<QObject *>()))
-        lbl->setText(checked ? QStringLiteral("开") : QStringLiteral("关"));
+        lbl->setText(checked ? I18n::tr("开") : I18n::tr("关"));
 }
 
 QScrollArea *makeTabScroll(QWidget *parent, QVBoxLayout **outLayout) {
@@ -1257,7 +1298,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     root->setContentsMargins(32, 22, 32, 16);
     root->setSpacing(0);
 
-    root->addWidget(makePageTitle(QStringLiteral("设置"), this));
+    root->addWidget(makePageTitle(QT_TRANSLATE_NOOP("NyaDesk", "设置"), this));
     root->addSpacing(14);
 
     // --- 顶部下划线标签栏（常规 · 安全 · 画质 · 网络） ---
@@ -1267,17 +1308,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     tabRow->setContentsMargins(0, 0, 0, 0);
     tabRow->setSpacing(28);
 
-    const QStringList tabNames = {
-        QStringLiteral("常规"),
-        QStringLiteral("安全"),
-        QStringLiteral("画质"),
-        QStringLiteral("网络"),
+    static const char *const tabNames[] = {
+        QT_TRANSLATE_NOOP("NyaDesk", "常规"), QT_TRANSLATE_NOOP("NyaDesk", "安全"),
+        QT_TRANSLATE_NOOP("NyaDesk", "画质"), QT_TRANSLATE_NOOP("NyaDesk", "网络"),
     };
-    for (int i = 0; i < tabNames.size(); ++i) {
+    for (int i = 0; i < int(std::size(tabNames)); ++i) {
         auto *col = new QVBoxLayout();
         col->setContentsMargins(0, 0, 0, 0);
         col->setSpacing(4);
-        auto *btn = new QPushButton(tabNames.at(i), tabBar);
+        auto *btn = I18n::make<QPushButton>(tabNames[i], tabBar);
         btn->setObjectName(QStringLiteral("settingsTab"));
         btn->setCheckable(true);
         btn->setCursor(Qt::PointingHandCursor);
@@ -1307,6 +1346,52 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     QVBoxLayout *genLayout = nullptr;
     m_tabs->addWidget(makeTabScroll(m_tabs, &genLayout));
 
+    {
+        auto *card = makeSettingsCard(m_tabs);
+        auto *layout = new QVBoxLayout(card);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        auto *prefs = Preferences::instance();
+
+        auto *language = new QComboBox(card);
+        language->setObjectName(QStringLiteral("languageSelector"));
+        language->addItem(I18n::tr("跟随系统"), QStringLiteral("system"));
+        addTranslatedItem(language, QT_TRANSLATE_NOOP("NyaDesk", "简体中文"), QStringLiteral("zh_CN"));
+        addTranslatedItem(language, QT_TRANSLATE_NOOP("NyaDesk", "繁體中文"), QStringLiteral("zh_TW"));
+        language->addItem(QStringLiteral("English"), QStringLiteral("en"));
+        addTranslatedItem(language, QT_TRANSLATE_NOOP("NyaDesk", "日本語"), QStringLiteral("ja"));
+        language->setCurrentIndex(language->findData(prefs->language()));
+        I18n::update(language, [language] {
+            language->setItemText(0, I18n::tr("跟随系统"));
+            language->setAccessibleName(I18n::tr("界面语言"));
+        });
+        connect(language, &QComboBox::activated, this, [language, prefs](int index) {
+            prefs->setLanguage(language->itemData(index).toString());
+        });
+        layout->addWidget(makeSettingsRow(card, QStringLiteral("globe"),
+                                         QT_TRANSLATE_NOOP("NyaDesk", "界面语言"), nullptr, language));
+        layout->addWidget(makeSeparator(card));
+
+        auto *theme = new QComboBox(card);
+        theme->setObjectName(QStringLiteral("themeSelector"));
+        theme->addItem(QString(), QStringLiteral("system"));
+        theme->addItem(QString(), QStringLiteral("light"));
+        theme->addItem(QString(), QStringLiteral("dark"));
+        theme->setCurrentIndex(theme->findData(prefs->theme()));
+        I18n::update(theme, [theme] {
+            theme->setItemText(0, I18n::tr("跟随系统"));
+            theme->setItemText(1, I18n::tr("浅色"));
+            theme->setItemText(2, I18n::tr("深色"));
+            theme->setAccessibleName(I18n::tr("外观"));
+        });
+        connect(theme, &QComboBox::activated, this, [theme, prefs](int index) {
+            prefs->setTheme(theme->itemData(index).toString());
+        });
+        layout->addWidget(makeSettingsRow(card, QStringLiteral("monitor-sun"),
+                                         QT_TRANSLATE_NOOP("NyaDesk", "外观"), nullptr, theme));
+        genLayout->addWidget(card);
+    }
+
     // 1. 开机自动启动
     {
         auto *card = makeSettingsCard(m_tabs);
@@ -1318,7 +1403,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             setWindowsAutoStartEnabled(checked);
         });
         cl->addWidget(makeSettingsRow(card, QStringLiteral("monitor-check"),
-                                      QStringLiteral("开机自动启动"), {}, swCtrl));
+                                      QT_TRANSLATE_NOOP("NyaDesk", "开机自动启动"), {}, swCtrl));
         genLayout->addWidget(card);
     }
 
@@ -1335,8 +1420,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             applySystemSleepPolicy(checked);
         });
         cl->addWidget(makeSettingsRow(
-            card, QStringLiteral("monitor-sun"), QStringLiteral("防止电脑休眠"),
-            QStringLiteral("休眠将导致电脑无法远程控制（强烈推荐开启）"), swCtrl));
+            card, QStringLiteral("monitor-sun"), QT_TRANSLATE_NOOP("NyaDesk", "防止电脑休眠"),
+            QT_TRANSLATE_NOOP("NyaDesk", "休眠将导致电脑无法远程控制（强烈推荐开启）"), swCtrl));
         genLayout->addWidget(card);
     }
 
@@ -1354,8 +1439,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             s.setValue(QStringLiteral("settings/clipboard_detect"), checked);
         });
         cl->addWidget(makeSettingsRow(
-            card, QStringLiteral("clipboard"), QStringLiteral("远程协助剪贴板识别"),
-            QStringLiteral("开启后，可检测剪贴板中邀请协助的信息，快速发起远控"), swCtrl));
+            card, QStringLiteral("clipboard"), QT_TRANSLATE_NOOP("NyaDesk", "远程协助剪贴板识别"),
+            QT_TRANSLATE_NOOP("NyaDesk", "开启后，可检测剪贴板中邀请协助的信息，快速发起远控"), swCtrl));
         genLayout->addWidget(card);
     }
 
@@ -1371,13 +1456,13 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         iconLbl->setFixedSize(22, 22);
         iconLbl->setAlignment(Qt::AlignCenter);
         iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
-        iconLbl->setPixmap(Icons::pixmap(QStringLiteral("folder-down"), QColor(0x1f, 0x23, 0x29), 20));
+        AppStyle::bindPixmap(iconLbl, QStringLiteral("folder-down"), QColor(0x1f, 0x23, 0x29), 20);
         row->addWidget(iconLbl, 0, Qt::AlignVCenter);
 
         auto *textCol = new QVBoxLayout();
         textCol->setContentsMargins(0, 0, 0, 0);
         textCol->setSpacing(3);
-        auto *titleLbl = new QLabel(QStringLiteral("截图与文件存储路径"), card);
+        auto *titleLbl = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "截图与文件存储路径"), card);
         titleLbl->setObjectName(QStringLiteral("settingsRowTitle"));
         textCol->addWidget(titleLbl);
         m_saveDirLabel = new QLabel(defaultSaveDir(), card);
@@ -1388,14 +1473,14 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
 
         auto *editDirBtn = new QPushButton(card);
         editDirBtn->setObjectName(QStringLiteral("iconFlat"));
-        editDirBtn->setIcon(Icons::icon(QStringLiteral("edit"), QColor(0x3c, 0x40, 0x48), 16));
+        AppStyle::bindColorIcon(editDirBtn, QStringLiteral("edit"), QColor(0x3c, 0x40, 0x48), 16);
         editDirBtn->setIconSize(QSize(16, 16));
         editDirBtn->setFixedSize(30, 30);
         editDirBtn->setCursor(Qt::PointingHandCursor);
-        editDirBtn->setToolTip(QStringLiteral("更改存储路径"));
+        I18n::bind(editDirBtn, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "更改存储路径"));
         connect(editDirBtn, &QPushButton::clicked, this, [this] {
             const QString picked = QFileDialog::getExistingDirectory(
-                this, QStringLiteral("选择存储路径"), defaultSaveDir());
+                this, I18n::tr("选择存储路径"), defaultSaveDir());
             if (picked.isEmpty())
                 return;
             const QString native = QDir::toNativeSeparators(picked);
@@ -1407,11 +1492,11 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
 
         auto *openDirBtn = new QPushButton(card);
         openDirBtn->setObjectName(QStringLiteral("iconFlat"));
-        openDirBtn->setIcon(Icons::icon(QStringLiteral("folder"), QColor(0x3c, 0x40, 0x48), 16));
+        AppStyle::bindColorIcon(openDirBtn, QStringLiteral("folder"), QColor(0x3c, 0x40, 0x48), 16);
         openDirBtn->setIconSize(QSize(16, 16));
         openDirBtn->setFixedSize(30, 30);
         openDirBtn->setCursor(Qt::PointingHandCursor);
-        openDirBtn->setToolTip(QStringLiteral("打开文件夹"));
+        I18n::bind(openDirBtn, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "打开文件夹"));
         connect(openDirBtn, &QPushButton::clicked, this, [] {
             const QString dir = defaultSaveDir();
             QDir().mkpath(dir);
@@ -1429,9 +1514,9 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         cl->setContentsMargins(0, 0, 0, 0);
         cl->setSpacing(0);
         m_closeAction = new QComboBox(card);
-        m_closeAction->addItem(QStringLiteral("隐藏至系统托盘"), QStringLiteral("tray"));
-        m_closeAction->addItem(QStringLiteral("直接退出程序"), QStringLiteral("quit"));
-        m_closeAction->setFixedWidth(136);
+        addTranslatedItem(m_closeAction, QT_TRANSLATE_NOOP("NyaDesk", "隐藏至系统托盘"), QStringLiteral("tray"));
+        addTranslatedItem(m_closeAction, QT_TRANSLATE_NOOP("NyaDesk", "直接退出程序"), QStringLiteral("quit"));
+        m_closeAction->setMinimumWidth(182);
         const bool minToTray =
             store.value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
         m_closeAction->setCurrentIndex(minToTray ? 0 : 1);
@@ -1441,7 +1526,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
                        m_closeAction->currentData().toString() == QStringLiteral("tray"));
         });
         cl->addWidget(makeSettingsRow(card, QStringLiteral("layout"),
-                                      QStringLiteral("关闭窗口时"), {}, m_closeAction));
+                                      QT_TRANSLATE_NOOP("NyaDesk", "关闭窗口时"), {}, m_closeAction));
         genLayout->addWidget(card);
     }
 
@@ -1464,7 +1549,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             emit policyChanged(checked);
         });
         cl->addWidget(makeSettingsRow(card, QStringLiteral("shield"),
-                                      QStringLiteral("允许他人远程协助"), {}, swCtrl));
+                                      QT_TRANSLATE_NOOP("NyaDesk", "允许他人远程协助"), {}, swCtrl));
         secLayout->addWidget(card);
     }
 
@@ -1476,24 +1561,24 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         cl->setSpacing(0);
 
         auto *connWay = new QComboBox(card);
-        connWay->addItem(QStringLiteral("验证码连接"));
-        connWay->setFixedWidth(132);
+        addTranslatedItem(connWay, QT_TRANSLATE_NOOP("NyaDesk", "验证码连接"));
+        connWay->setMinimumWidth(132);
         cl->addWidget(makeSettingsRow(
-            card, QStringLiteral("lock"), QStringLiteral("远程协助连接本设备的方式"),
-            QStringLiteral("通过本机【设备 ID】和【设备验证码】即可发起远程协助"), connWay));
+            card, QStringLiteral("lock"), QT_TRANSLATE_NOOP("NyaDesk", "远程协助连接本设备的方式"),
+            QT_TRANSLATE_NOOP("NyaDesk", "通过本机【设备 ID】和【设备验证码】即可发起远程协助"), connWay));
 
         cl->addWidget(makeSeparator(card));
 
         m_pairModeCombo = new QComboBox(card);
-        m_pairModeCombo->addItem(QStringLiteral("仅使用临时验证码"), QStringLiteral("temporary"));
-        m_pairModeCombo->addItem(QStringLiteral("仅使用自定义验证码"), QStringLiteral("custom"));
-        m_pairModeCombo->addItem(QStringLiteral("同时使用两种验证码"), QStringLiteral("both"));
-        m_pairModeCombo->setFixedWidth(164);
+        addTranslatedItem(m_pairModeCombo, QT_TRANSLATE_NOOP("NyaDesk", "仅使用临时验证码"), QStringLiteral("temporary"));
+        addTranslatedItem(m_pairModeCombo, QT_TRANSLATE_NOOP("NyaDesk", "仅使用自定义验证码"), QStringLiteral("custom"));
+        addTranslatedItem(m_pairModeCombo, QT_TRANSLATE_NOOP("NyaDesk", "同时使用两种验证码"), QStringLiteral("both"));
+        m_pairModeCombo->setMinimumWidth(208);
         connect(m_pairModeCombo, &QComboBox::currentIndexChanged, this, [this](int) {
             m_mode = m_pairModeCombo->currentData().toString();
             emit pairingPolicyChanged(m_refresh, m_mode, m_customCodeValue);
         });
-        cl->addWidget(makeSettingsRow(card, {}, QStringLiteral("验证码连接"), {},
+        cl->addWidget(makeSettingsRow(card, {}, QT_TRANSLATE_NOOP("NyaDesk", "验证码连接"), {},
                                       m_pairModeCombo, true));
 
         cl->addWidget(makeSeparator(card));
@@ -1507,14 +1592,14 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         auto *customTextCol = new QVBoxLayout();
         customTextCol->setContentsMargins(0, 0, 0, 0);
         customTextCol->setSpacing(2);
-        auto *customTitle = new QLabel(QStringLiteral("自定义验证码"), customRow);
+        auto *customTitle = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "自定义验证码"), customRow);
         customTitle->setObjectName(QStringLiteral("settingsRowTitle"));
         customTextCol->addWidget(customTitle);
-        m_customCodeState = new QLabel(QStringLiteral("未设置"), customRow);
+        m_customCodeState = new QLabel(customRow);
         m_customCodeState->setObjectName(QStringLiteral("settingsRowSub"));
         customTextCol->addWidget(m_customCodeState);
         customLayout->addLayout(customTextCol, 1);
-        auto *editCodeBtn = new QPushButton(QStringLiteral("修改"), customRow);
+        auto *editCodeBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "修改"), customRow);
         editCodeBtn->setObjectName(QStringLiteral("outlineBtn"));
         editCodeBtn->setFixedSize(76, 30);
         editCodeBtn->setCursor(Qt::PointingHandCursor);
@@ -1532,10 +1617,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         cl->setContentsMargins(0, 0, 0, 0);
         cl->setSpacing(0);
         auto *swCtrl = makeSwitchControl(card, &m_allowInsecureHttp, false);
-        connect(m_allowInsecureHttp, &QAbstractButton::toggled, this, [this](bool) { save(); });
+        m_allowInsecureHttp->setEnabled(false);
+        connect(m_allowInsecureHttp, &QAbstractButton::toggled, this, [this](bool checked) {
+            queueNetworkSettings(QJsonObject{{QStringLiteral("allow_insecure_http"), checked}});
+            if (checked && m_serverEdited)
+                saveNetworkText();
+        });
         cl->addWidget(makeSettingsRow(
-            card, QStringLiteral("shield-alert"), QStringLiteral("允许不安全 HTTP 信令"),
-            QStringLiteral("仅测试环境使用：明文传输设备令牌（http 默认仅允许回环地址）"), swCtrl));
+            card, QStringLiteral("shield-alert"), QT_TRANSLATE_NOOP("NyaDesk", "允许不安全 HTTP 信令"),
+            QT_TRANSLATE_NOOP("NyaDesk", "仅测试环境使用：明文传输设备令牌（http 默认仅允许回环地址）"), swCtrl));
         secLayout->addWidget(card);
     }
 
@@ -1549,8 +1639,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         const bool lockOn = store.value(QStringLiteral("security/client_lock"), false).toBool();
         auto *swCtrl = makeSwitchControl(card, &m_clientLock, lockOn);
         cl->addWidget(makeSettingsRow(
-            card, QStringLiteral("lock"), QStringLiteral("客户端锁定"),
-            QStringLiteral("防止客户端设置被修改，保障数据与使用安全"), swCtrl));
+            card, QStringLiteral("lock"), QT_TRANSLATE_NOOP("NyaDesk", "客户端锁定"),
+            QT_TRANSLATE_NOOP("NyaDesk", "防止客户端设置被修改，保障数据与使用安全"), swCtrl));
 
         m_lockDetails = new QWidget(card);
         auto *dl = new QVBoxLayout(m_lockDetails);
@@ -1560,12 +1650,12 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         dl->addWidget(makeSeparator(m_lockDetails));
         const bool hasPwd = !store.value(QStringLiteral("security/lock_hash")).toString().isEmpty();
         m_lockPwdBtn = new QPushButton(
-            hasPwd ? QStringLiteral("修改") : QStringLiteral("设置"), m_lockDetails);
+            hasPwd ? I18n::tr("修改") : I18n::tr("设置"), m_lockDetails);
         m_lockPwdBtn->setObjectName(QStringLiteral("outlineBtn"));
         m_lockPwdBtn->setFixedSize(76, 30);
         m_lockPwdBtn->setCursor(Qt::PointingHandCursor);
         connect(m_lockPwdBtn, &QPushButton::clicked, this, &SettingsPage::openLockPasswordDialog);
-        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QStringLiteral("安全密码"), {},
+        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QT_TRANSLATE_NOOP("NyaDesk", "安全密码"), {},
                                       m_lockPwdBtn, true));
 
         dl->addWidget(makeSeparator(m_lockDetails));
@@ -1576,8 +1666,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             QSettings().setValue(QStringLiteral("security/lock_on_assist"), checked);
         });
         dl->addWidget(makeSettingsRow(
-            m_lockDetails, {}, QStringLiteral("远程协助本设备期间，自动锁定客户端"),
-            QStringLiteral("远程协助结束后，客户端将自动解锁"), assistSw, true));
+            m_lockDetails, {}, QT_TRANSLATE_NOOP("NyaDesk", "远程协助本设备期间，自动锁定客户端"),
+            QT_TRANSLATE_NOOP("NyaDesk", "远程协助结束后，客户端将自动解锁"), assistSw, true));
 
         dl->addWidget(makeSeparator(m_lockDetails));
         auto *minSw = makeSwitchControl(
@@ -1586,7 +1676,7 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         connect(m_lockOnMinimize, &QAbstractButton::toggled, this, [](bool checked) {
             QSettings().setValue(QStringLiteral("security/lock_on_minimize"), checked);
         });
-        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QStringLiteral("最小化时自动锁定客户端"),
+        dl->addWidget(makeSettingsRow(m_lockDetails, {}, QT_TRANSLATE_NOOP("NyaDesk", "最小化时自动锁定客户端"),
                                       {}, minSw, true));
 
         m_lockDetails->setVisible(lockOn);
@@ -1615,15 +1705,15 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         cl->setSpacing(0);
 
         m_resolution = new QComboBox(card);
-        m_resolution->addItem(QStringLiteral("智能 1080P (自动)"), QStringLiteral("auto"));
-        m_resolution->addItem(QStringLiteral("原生 (2K/4K)"), QStringLiteral("native"));
+        addTranslatedItem(m_resolution, QT_TRANSLATE_NOOP("NyaDesk", "智能 1080P (自动)"), QStringLiteral("auto"));
+        addTranslatedItem(m_resolution, QT_TRANSLATE_NOOP("NyaDesk", "原生 (2K/4K)"), QStringLiteral("native"));
         m_resolution->addItem(QStringLiteral("1080p"), QStringLiteral("1080p"));
         m_resolution->addItem(QStringLiteral("720p"), QStringLiteral("720p"));
         m_resolution->addItem(QStringLiteral("540p"), QStringLiteral("540p"));
         m_resolution->setFixedWidth(164);
         cl->addWidget(makeSettingsRow(card, QStringLiteral("monitor"),
-                                      QStringLiteral("分辨率"),
-                                      QStringLiteral("画质在对方接受连接时生效（本机作为被控端）"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "分辨率"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "画质在对方接受连接时生效（本机作为被控端）"),
                                       m_resolution));
 
         cl->addWidget(makeSeparator(card));
@@ -1632,8 +1722,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
         m_codec->setFixedWidth(164);
         cl->addWidget(makeSettingsRow(card, QStringLiteral("sliders"),
-                                      QStringLiteral("视频编码"),
-                                      QStringLiteral("优先使用硬件编码器，兼容性最佳推荐 H.264"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "视频编码"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "优先使用硬件编码器，兼容性最佳推荐 H.264"),
                                       m_codec));
 
         cl->addWidget(makeSeparator(card));
@@ -1642,8 +1732,8 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             m_fps->addItem(QStringLiteral("%1 fps").arg(fps), fps);
         m_fps->setFixedWidth(164);
         cl->addWidget(makeSettingsRow(card, QStringLiteral("zap"),
-                                      QStringLiteral("目标帧率"),
-                                      QStringLiteral("240 fps 建议配合 720p/540p 与硬件解码使用"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "目标帧率"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "240 fps 建议配合 720p/540p 与硬件解码使用"),
                                       m_fps));
 
         cl->addWidget(makeSeparator(card));
@@ -1652,21 +1742,24 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
             m_bitrate->addItem(QStringLiteral("%1 Mbps").arg(mbps), mbps * 1000);
         m_bitrate->setFixedWidth(164);
         cl->addWidget(makeSettingsRow(card, QStringLiteral("sparkles"),
-                                      QStringLiteral("目标码率"),
-                                      QStringLiteral("弱网环境下会自动触发动态码率平滑降档"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "目标码率"),
+                                      QT_TRANSLATE_NOOP("NyaDesk", "弱网环境下会自动触发动态码率平滑降档"),
                                       m_bitrate));
 
         cl->addWidget(makeSeparator(card));
         auto *footer = new QWidget(card);
         auto *fl = new QHBoxLayout(footer);
         fl->setContentsMargins(20, 14, 20, 14);
-        m_qualityStatus = makeHint(QStringLiteral("修改后点击保存立即写入守护进程配置"), footer);
+        m_qualityStatus = makeHint(QString(), footer);
+        I18n::update(m_qualityStatus, [this] {
+            m_qualityStatus->setText(I18n::tr("修改后点击保存立即写入守护进程配置"));
+        });
         fl->addWidget(m_qualityStatus, 1);
-        auto *saveQualBtn = new QPushButton(QStringLiteral("保存"), footer);
+        auto *saveQualBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "保存"), footer);
         saveQualBtn->setObjectName(QStringLiteral("primary"));
         saveQualBtn->setFixedSize(84, 32);
         saveQualBtn->setCursor(Qt::PointingHandCursor);
-        connect(saveQualBtn, &QPushButton::clicked, this, &SettingsPage::save);
+        connect(saveQualBtn, &QPushButton::clicked, this, &SettingsPage::saveQuality);
         fl->addWidget(saveQualBtn);
         cl->addWidget(footer);
 
@@ -1681,64 +1774,59 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
     m_tabs->addWidget(makeTabScroll(m_tabs, &netLayout));
 
     {
-        auto *svcCard = makeSettingsCard(m_tabs);
-        auto *svcRow = new QHBoxLayout(svcCard);
-        svcRow->setContentsMargins(20, 15, 20, 15);
-        svcRow->setSpacing(14);
-        auto *iconLbl = new QLabel(svcCard);
-        iconLbl->setFixedSize(22, 22);
-        iconLbl->setAlignment(Qt::AlignCenter);
-        iconLbl->setStyleSheet(QStringLiteral("background:transparent;"));
-        iconLbl->setPixmap(Icons::pixmap(QStringLiteral("globe"), QColor(0x1f, 0x23, 0x29), 20));
-        svcRow->addWidget(iconLbl);
-        auto *col = new QVBoxLayout();
-        col->setSpacing(3);
-        auto *title = new QLabel(QStringLiteral("本机守护服务"), svcCard);
-        title->setObjectName(QStringLiteral("settingsRowTitle"));
-        col->addWidget(title);
-        m_service = new QLabel(QStringLiteral("本机服务：未知"), svcCard);
-        m_service->setObjectName(QStringLiteral("settingsRowSub"));
-        col->addWidget(m_service);
-        svcRow->addLayout(col, 1);
-        netLayout->addWidget(svcCard);
-    }
-
-    {
         auto *connCard = makeSettingsCard(m_tabs);
+        m_networkControls = connCard;
+        m_networkControls->setEnabled(false);
+        m_networkSaveTimer = new QTimer(this);
+        m_networkSaveTimer->setSingleShot(true);
+        m_networkSaveTimer->setInterval(650);
+        connect(m_networkSaveTimer, &QTimer::timeout, this, &SettingsPage::saveNetworkText);
         auto *connLayout = new QVBoxLayout(connCard);
         connLayout->setContentsMargins(20, 18, 20, 18);
         connLayout->setSpacing(10);
-        connLayout->addWidget(makeCardTitle(QStringLiteral("连接与打洞设置"), connCard));
-        connLayout->addWidget(makeHint(QStringLiteral("信令服务器"), connCard));
+        connLayout->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "连接与打洞设置"), connCard));
+        connLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "信令服务器"), connCard));
         m_server = new QLineEdit(connCard);
+        m_server->setObjectName(QStringLiteral("serverUrlEdit"));
+        I18n::bind(m_server, &QWidget::setAccessibleName, QT_TRANSLATE_NOOP("NyaDesk", "信令服务器"));
         m_server->setPlaceholderText(QStringLiteral("https://signaling.example.com"));
+        connect(m_server, &QLineEdit::textEdited, this, [this] {
+            m_serverEdited = true;
+            m_queuedNetworkSettings.remove(QStringLiteral("server_url"));
+            m_networkSaveTimer->start();
+        });
+        connect(m_server, &QLineEdit::editingFinished, this, &SettingsPage::saveNetworkText);
         connLayout->addWidget(m_server);
-        connLayout->addWidget(makeHint(QStringLiteral("STUN 服务器（每行一个）"), connCard));
+        connLayout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "STUN 服务器"), connCard));
         m_stun = new QPlainTextEdit(connCard);
         m_stun->setFixedHeight(86);
+        m_stun->setObjectName(QStringLiteral("stunServersEdit"));
+        I18n::bind(m_stun, &QWidget::setAccessibleName, QT_TRANSLATE_NOOP("NyaDesk", "STUN 服务器"));
         m_stun->setPlaceholderText(QStringLiteral("stun.cloudflare.com:3478"));
+        m_stun->installEventFilter(this);
+        connect(m_stun, &QPlainTextEdit::textChanged, this, [this] {
+            m_stunEdited = true;
+            m_queuedNetworkSettings.remove(QStringLiteral("stun"));
+            m_networkSaveTimer->start();
+        });
         connLayout->addWidget(m_stun);
 
 #ifdef Q_OS_WIN
         auto *physicalUdpControl = makeSwitchControl(connCard, &m_preferPhysicalUdp, false);
-        m_preferPhysicalUdp->setAccessibleName(QStringLiteral("P2P 优先使用实体网卡"));
-        connLayout->addWidget(makeSettingsRow(
-            connCard, {}, QStringLiteral("P2P 优先使用实体网卡"),
-            QStringLiteral("仅用于 STUN 和 P2P UDP，可能绕过 TUN 并向对端暴露实际出口 IP。信令和中继不受影响。保存后从托盘退出并重启 NyaDesk 生效。"),
-            physicalUdpControl, false));
+        m_preferPhysicalUdp->setObjectName(QStringLiteral("preferPhysicalUdpSwitch"));
+        I18n::bind(m_preferPhysicalUdp, &QWidget::setToolTip,
+                   QT_TRANSLATE_NOOP("NyaDesk", "开启后，新建 P2P 连接可能绕过 TUN，并向对端公开实际出口 IP。"));
+        I18n::bind(m_preferPhysicalUdp, &QWidget::setAccessibleName, QT_TRANSLATE_NOOP("NyaDesk", "P2P 优先使用实体网卡"));
+        auto *physicalRow = makeSettingsRow(connCard, {}, QT_TRANSLATE_NOOP("NyaDesk", "P2P 优先使用实体网卡"),
+                                            {}, physicalUdpControl);
+        physicalRow->layout()->setContentsMargins(0, 6, 0, 0);
+        physicalRow->setMinimumHeight(34);
+        connLayout->addWidget(physicalRow);
+        connect(m_preferPhysicalUdp, &QAbstractButton::toggled, this, [this](bool checked) {
+            queueNetworkSettings(QJsonObject{{QStringLiteral("prefer_physical_udp"), checked}});
+        });
 #endif
 
-        auto *saveRow = new QHBoxLayout();
-        m_status = makeHint(QStringLiteral("http 仅允许回环地址；修改服务器后会自动重连"), connCard);
-        saveRow->addWidget(m_status, 1);
-        auto *saveButton = new QPushButton(QStringLiteral("保存"), connCard);
-        saveButton->setObjectName(QStringLiteral("primary"));
-        saveButton->setFixedSize(84, 32);
-        saveButton->setCursor(Qt::PointingHandCursor);
-        connect(saveButton, &QPushButton::clicked, this, &SettingsPage::save);
-        saveRow->addWidget(saveButton);
-        connLayout->addSpacing(4);
-        connLayout->addLayout(saveRow);
         netLayout->addWidget(connCard);
     }
 
@@ -1747,22 +1835,29 @@ SettingsPage::SettingsPage(QWidget *parent) : QWidget(parent) {
         auto *logLayout = new QVBoxLayout(logCard);
         logLayout->setContentsMargins(20, 16, 20, 16);
         logLayout->setSpacing(8);
-        logLayout->addWidget(makeCardTitle(QStringLiteral("诊断日志"), logCard));
+        logLayout->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "诊断日志"), logCard));
         m_log = new QPlainTextEdit(logCard);
         m_log->setReadOnly(true);
         m_log->setMinimumHeight(140);
-        m_log->setPlaceholderText(QStringLiteral("事件日志"));
+        I18n::bind(m_log, &QPlainTextEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "事件日志"));
         logLayout->addWidget(m_log);
         netLayout->addWidget(logCard);
     }
     netLayout->addStretch();
 
+    I18n::update(this, [this] {
+        setPairingPolicy(m_refresh, m_mode, m_customCodeValue);
+        const bool hasPassword = !QSettings().value(QStringLiteral("security/lock_hash")).toString().isEmpty();
+        m_lockPwdBtn->setText(hasPassword ? I18n::tr("修改") : I18n::tr("设置"));
+    });
     selectTab(0);
 }
 
 void SettingsPage::selectTab(int index) {
     if (!m_tabs || index < 0 || index >= m_tabs->count())
         return;
+    if (m_tabs->currentIndex() == 3 && index != 3)
+        saveNetworkText();
     m_tabs->setCurrentIndex(index);
     for (int i = 0; i < m_tabButtons.size(); ++i) {
         const bool active = (i == index);
@@ -1775,11 +1870,30 @@ void SettingsPage::setSettings(const QString &serverUrl, const QStringList &stun
                                int bitrateKbps, const QString &resolution,
                                const QString &codec, bool allowInsecureHttp,
                                bool preferPhysicalUdp) {
-    setSwitchCheckedSilent(m_allowInsecureHttp, allowInsecureHttp);
-    if (m_preferPhysicalUdp)
-        setSwitchCheckedSilent(m_preferPhysicalUdp, preferPhysicalUdp);
-    m_server->setText(serverUrl);
-    m_stun->setPlainText(stun.join(QLatin1Char('\n')));
+    const auto stunValues = QJsonArray::fromStringList(stun);
+    m_savedNetworkSettings = QJsonObject{{QStringLiteral("server_url"), serverUrl},
+                                          {QStringLiteral("stun"), stunValues},
+                                          {QStringLiteral("allow_insecure_http"), allowInsecureHttp},
+                                          {QStringLiteral("prefer_physical_udp"), preferPhysicalUdp}};
+    const auto networkValue = [this](const QString &key) {
+        return m_queuedNetworkSettings.contains(key) ? m_queuedNetworkSettings.value(key)
+                                                     : m_savedNetworkSettings.value(key);
+    };
+    setSwitchCheckedSilent(m_allowInsecureHttp, networkValue(QStringLiteral("allow_insecure_http")).toBool());
+    setSwitchCheckedSilent(m_preferPhysicalUdp, networkValue(QStringLiteral("prefer_physical_udp")).toBool());
+    if (!m_serverEdited)
+        m_server->setText(networkValue(QStringLiteral("server_url")).toString());
+    if (!m_stunEdited) {
+        const QSignalBlocker blocker(m_stun);
+        QStringList entries;
+        for (const auto &entry : networkValue(QStringLiteral("stun")).toArray())
+            entries.append(entry.toString());
+        m_stun->setPlainText(entries.join(QLatin1Char('\n')));
+    }
+    m_networkReady = true;
+    m_allowInsecureHttp->setEnabled(true);
+    m_networkControls->setEnabled(true);
+    saveNetworkText();
     const int fpsIndex = m_fps->findData(fps);
     m_fps->setCurrentIndex(fpsIndex >= 0 ? fpsIndex : 0);
     const int bitrateIndex = m_bitrate->findData(bitrateKbps);
@@ -1806,26 +1920,26 @@ void SettingsPage::setPairingPolicy(const QString &refresh, const QString &mode,
     }
     if (m_customCodeState) {
         m_customCodeState->setText(m_customCodeValue.isEmpty()
-                                       ? QStringLiteral("未设置")
-                                       : QStringLiteral("已设置（6 位数字）"));
+                                       ? I18n::tr("未设置")
+                                       : I18n::tr("已设置（6 位数字）"));
     }
 }
 
 void SettingsPage::openCustomCodeDialog() {
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("favDialog"));
-    dialog.setWindowTitle(QStringLiteral("修改自定义验证码"));
+    dialog.setWindowTitle(I18n::tr("修改自定义验证码"));
     dialog.setModal(true);
     dialog.setFixedWidth(360);
 
     auto *layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(24, 20, 24, 20);
     layout->setSpacing(10);
-    layout->addWidget(makeCardTitle(QStringLiteral("修改自定义验证码"), &dialog));
-    layout->addWidget(makeHint(QStringLiteral("请输入 6 位数字自定义验证码（留空则清除）"), &dialog));
+    layout->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "修改自定义验证码"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "请输入 6 位数字自定义验证码（留空则清除）"), &dialog));
 
     auto *edit = new QLineEdit(&dialog);
-    edit->setPlaceholderText(QStringLiteral("6 位数字验证码"));
+    I18n::bind(edit, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "6 位数字验证码"));
     edit->setMaxLength(6);
     edit->setFixedHeight(34);
     edit->setValidator(new QRegularExpressionValidator(
@@ -1834,33 +1948,33 @@ void SettingsPage::openCustomCodeDialog() {
     layout->addWidget(edit);
 
     auto *errLbl = new QLabel(&dialog);
-    errLbl->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errLbl->setObjectName(QStringLiteral("errorLabel"));
     errLbl->hide();
     layout->addWidget(errLbl);
 
     layout->addSpacing(6);
     auto *btnRow = new QHBoxLayout();
     btnRow->addStretch();
-    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    auto *cancelBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "取消"), &dialog);
     cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
     cancelBtn->setFixedSize(76, 32);
     connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
     btnRow->addWidget(cancelBtn);
-    auto *okBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    auto *okBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "保存"), &dialog);
     okBtn->setObjectName(QStringLiteral("primary"));
     okBtn->setFixedSize(76, 32);
     okBtn->setDefault(true);
     connect(okBtn, &QPushButton::clicked, &dialog, [&] {
         const QString v = edit->text().trimmed();
         if (!v.isEmpty() && v.size() != 6) {
-            errLbl->setText(QStringLiteral("自定义验证码需为 6 位数字"));
+            errLbl->setText(I18n::tr("自定义验证码需为 6 位数字"));
             errLbl->show();
             return;
         }
         m_customCodeValue = v;
         if (m_customCodeState) {
-            m_customCodeState->setText(v.isEmpty() ? QStringLiteral("未设置")
-                                                   : QStringLiteral("已设置（6 位数字）"));
+            m_customCodeState->setText(v.isEmpty() ? I18n::tr("未设置")
+                                                   : I18n::tr("已设置（6 位数字）"));
         }
         dialog.accept();
     });
@@ -1874,42 +1988,42 @@ void SettingsPage::openCustomCodeDialog() {
 void SettingsPage::openLockPasswordDialog() {
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("favDialog"));
-    dialog.setWindowTitle(QStringLiteral("设置安全密码"));
+    dialog.setWindowTitle(I18n::tr("设置安全密码"));
     dialog.setModal(true);
     dialog.setFixedWidth(360);
 
     auto *layout = new QVBoxLayout(&dialog);
     layout->setContentsMargins(24, 20, 24, 20);
     layout->setSpacing(10);
-    layout->addWidget(makeCardTitle(QStringLiteral("设置安全密码"), &dialog));
-    layout->addWidget(makeHint(QStringLiteral("用于锁定与解锁 NyaDesk 客户端设置"), &dialog));
+    layout->addWidget(makeCardTitle(QT_TRANSLATE_NOOP("NyaDesk", "设置安全密码"), &dialog));
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "用于锁定与解锁 NyaDesk 客户端设置"), &dialog));
 
     auto *pwd1 = new QLineEdit(&dialog);
-    pwd1->setPlaceholderText(QStringLiteral("输入新安全密码（至少 4 位）"));
+    I18n::bind(pwd1, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "输入新安全密码（至少 4 位）"));
     pwd1->setEchoMode(QLineEdit::Password);
     pwd1->setFixedHeight(34);
     layout->addWidget(pwd1);
 
     auto *pwd2 = new QLineEdit(&dialog);
-    pwd2->setPlaceholderText(QStringLiteral("再次确认安全密码"));
+    I18n::bind(pwd2, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "再次确认安全密码"));
     pwd2->setEchoMode(QLineEdit::Password);
     pwd2->setFixedHeight(34);
     layout->addWidget(pwd2);
 
     auto *errLbl = new QLabel(&dialog);
-    errLbl->setStyleSheet(QStringLiteral("color:#d64545;font-size:12px;"));
+    errLbl->setObjectName(QStringLiteral("errorLabel"));
     errLbl->hide();
     layout->addWidget(errLbl);
 
     layout->addSpacing(6);
     auto *btnRow = new QHBoxLayout();
     btnRow->addStretch();
-    auto *cancelBtn = new QPushButton(QStringLiteral("取消"), &dialog);
+    auto *cancelBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "取消"), &dialog);
     cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
     cancelBtn->setFixedSize(76, 32);
     connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
     btnRow->addWidget(cancelBtn);
-    auto *okBtn = new QPushButton(QStringLiteral("保存"), &dialog);
+    auto *okBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "保存"), &dialog);
     okBtn->setObjectName(QStringLiteral("primary"));
     okBtn->setFixedSize(76, 32);
     okBtn->setDefault(true);
@@ -1917,12 +2031,12 @@ void SettingsPage::openLockPasswordDialog() {
         const QString a = pwd1->text();
         const QString b = pwd2->text();
         if (a.size() < 4) {
-            errLbl->setText(QStringLiteral("安全密码至少需要 4 位字符"));
+            errLbl->setText(I18n::tr("安全密码至少需要 4 位字符"));
             errLbl->show();
             return;
         }
         if (a != b) {
-            errLbl->setText(QStringLiteral("两次输入的密码不一致"));
+            errLbl->setText(I18n::tr("两次输入的密码不一致"));
             errLbl->show();
             return;
         }
@@ -1930,17 +2044,12 @@ void SettingsPage::openLockPasswordDialog() {
             QCryptographicHash::hash(a.toUtf8(), QCryptographicHash::Sha256).toHex();
         QSettings().setValue(QStringLiteral("security/lock_hash"), QString::fromLatin1(hash));
         if (m_lockPwdBtn)
-            m_lockPwdBtn->setText(QStringLiteral("修改"));
+            m_lockPwdBtn->setText(I18n::tr("修改"));
         dialog.accept();
     });
     btnRow->addWidget(okBtn);
     layout->addLayout(btnRow);
     dialog.exec();
-}
-
-void SettingsPage::setServiceStatus(const QString &text) {
-    if (m_service)
-        m_service->setText(QStringLiteral("本机服务：") + text);
 }
 
 void SettingsPage::appendLog(const QString &text) {
@@ -1949,30 +2058,119 @@ void SettingsPage::appendLog(const QString &text) {
 }
 
 void SettingsPage::setSaveResult(bool ok, const QString &message) {
-    const QString txt = ok ? QStringLiteral("已保存") : message;
-    const QString css = ok ? QStringLiteral("color:#1a9c5b;font-size:12px;")
-                           : QStringLiteral("color:#d64545;font-size:12px;");
-    if (m_status) {
-        m_status->setText(txt);
-        m_status->setStyleSheet(css);
-    }
+    const QString txt = ok ? I18n::tr("已保存") : message;
     if (m_qualityStatus) {
         m_qualityStatus->setText(txt);
-        m_qualityStatus->setStyleSheet(css);
+        AppStyle::setState(m_qualityStatus, "saved", ok);
     }
 }
 
-void SettingsPage::save() {
-    QStringList stun;
-    for (const QString &line : m_stun->toPlainText().split(QLatin1Char('\n'))) {
-        const QString entry = line.trimmed();
-        if (!entry.isEmpty())
-            stun.append(entry);
+void SettingsPage::saveQuality() {
+    emit qualitySaveRequested(QJsonObject{{QStringLiteral("fps"), m_fps->currentData().toInt()},
+                                          {QStringLiteral("bitrate_kbps"), m_bitrate->currentData().toInt()},
+                                          {QStringLiteral("resolution"), m_resolution->currentData().toString()},
+                                          {QStringLiteral("codec"), m_codec->currentData().toString()}});
+}
+
+bool SettingsPage::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_stun && event->type() == QEvent::FocusOut)
+        saveNetworkText();
+    return QWidget::eventFilter(watched, event);
+}
+
+void SettingsPage::saveNetworkText() {
+    m_networkSaveTimer->stop();
+    if (!m_networkReady)
+        return;
+
+    QJsonObject changes;
+    if (m_serverEdited) {
+        QString text = m_server->text().trimmed();
+        while (text.endsWith(QLatin1Char('/')))
+            text.chop(1);
+        const QUrl url(text, QUrl::StrictMode);
+        const QString host = url.host();
+        const bool allowHttp = m_allowInsecureHttp->isChecked() || host == QLatin1String("localhost") ||
+                               QHostAddress(host).isLoopback();
+        if (url.isValid() && !host.isEmpty() && !url.authority().contains(QLatin1Char('@')) &&
+            !url.hasQuery() && !url.hasFragment() &&
+            (url.scheme() == QLatin1String("https") ||
+             (allowHttp && url.scheme() == QLatin1String("http")))) {
+            changes.insert(QStringLiteral("server_url"), text);
+            m_serverEdited = false;
+        }
     }
-    emit saveRequested(m_server->text().trimmed(), stun,
-                       m_fps->currentData().toInt(), m_bitrate->currentData().toInt(),
-                       m_resolution->currentData().toString(),
-                       m_codec->currentData().toString(),
-                       m_allowInsecureHttp && m_allowInsecureHttp->isChecked(),
-                       m_preferPhysicalUdp && m_preferPhysicalUdp->isChecked());
+    if (m_stunEdited) {
+        static const QRegularExpression addressPattern(
+            QStringLiteral(R"(^(?:[^:\s\[\]/?#]+|\[[^\[\]\s]+\]):([0-9]{1,5})$)"));
+        QJsonArray entries;
+        bool valid = true;
+        for (const QString &line : m_stun->toPlainText().split(QLatin1Char('\n'))) {
+            const QString entry = line.trimmed();
+            if (entry.isEmpty())
+                continue;
+            const int port = addressPattern.match(entry).captured(1).toInt();
+            if (port <= 0 || port > 65535 || entries.size() >= 16) {
+                valid = false;
+                break;
+            }
+            entries.append(entry);
+        }
+        if (valid) {
+            changes.insert(QStringLiteral("stun"), entries);
+            m_stunEdited = false;
+        }
+    }
+    queueNetworkSettings(changes);
+}
+
+void SettingsPage::queueNetworkSettings(const QJsonObject &settings) {
+    for (auto it = settings.constBegin(); it != settings.constEnd(); ++it)
+        m_queuedNetworkSettings.insert(it.key(), it.value());
+    sendNetworkSettings();
+}
+
+void SettingsPage::sendNetworkSettings() {
+    if (!m_networkReady || !m_savingNetworkSettings.isEmpty())
+        return;
+    for (auto it = m_queuedNetworkSettings.constBegin(); it != m_queuedNetworkSettings.constEnd(); ++it) {
+        if (m_savedNetworkSettings.value(it.key()) != it.value())
+            m_savingNetworkSettings.insert(it.key(), it.value());
+    }
+    m_queuedNetworkSettings = {};
+    if (!m_savingNetworkSettings.isEmpty())
+        emit networkSaveRequested(m_savingNetworkSettings);
+}
+
+void SettingsPage::finishNetworkSave(bool ok) {
+    const QJsonObject completed = m_savingNetworkSettings;
+    m_savingNetworkSettings = {};
+    for (auto it = completed.constBegin(); it != completed.constEnd(); ++it) {
+        const QString key = it.key();
+        if (ok) {
+            m_savedNetworkSettings.insert(key, it.value());
+        } else if (!m_queuedNetworkSettings.contains(key)) {
+            const bool saved = m_savedNetworkSettings.value(key).toBool();
+            if (key == QLatin1String("prefer_physical_udp"))
+                setSwitchCheckedSilent(m_preferPhysicalUdp, saved);
+            if (key == QLatin1String("allow_insecure_http"))
+                setSwitchCheckedSilent(m_allowInsecureHttp, saved);
+        }
+    }
+    sendNetworkSettings();
+}
+
+void SettingsPage::setNetworkDisconnected() {
+    m_networkReady = false;
+    m_networkControls->setEnabled(false);
+    m_allowInsecureHttp->setEnabled(false);
+    for (auto it = m_savingNetworkSettings.constBegin(); it != m_savingNetworkSettings.constEnd(); ++it) {
+        const QString key = it.key();
+        if (!m_queuedNetworkSettings.contains(key) &&
+            !(key == QLatin1String("server_url") && m_serverEdited) &&
+            !(key == QLatin1String("stun") && m_stunEdited)) {
+            m_queuedNetworkSettings.insert(key, it.value());
+        }
+    }
+    m_savingNetworkSettings = {};
 }

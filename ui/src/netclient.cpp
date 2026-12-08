@@ -43,9 +43,47 @@ MediaReaderWorker::~MediaReaderWorker() {
     stopConnection();
 }
 
-void MediaReaderWorker::setVideoSink(VideoSink sink) {
+void MediaReaderWorker::setVideoSink(quint64 sessionId, VideoSink sink) {
+    if (sessionId == 0)
+        return;
     std::lock_guard<std::mutex> lock(m_sinkMutex);
-    m_sink = std::move(sink);
+    if (sink)
+        m_videoSinks.insert(sessionId, std::move(sink));
+    else
+        m_videoSinks.remove(sessionId);
+}
+
+void MediaReaderWorker::clearVideoSinks() {
+    std::lock_guard<std::mutex> lock(m_sinkMutex);
+    m_videoSinks.clear();
+}
+
+void MediaReaderWorker::dispatchVideo(const char *payload, qsizetype size) {
+    if (size <= kVideoHeaderSize)
+        return;
+    const quint64 sessionId = readLeU64(payload);
+    VideoSink sink;
+    {
+        std::lock_guard<std::mutex> lock(m_sinkMutex);
+        sink = m_videoSinks.value(sessionId);
+    }
+    if (!sink)
+        return;
+
+    // One allocation for a packet with a live subscriber. Unknown sessions are dropped.
+    VideoPacket pkt;
+    pkt.buffer = QByteArray(payload, size);
+    pkt.sessionId = sessionId;
+    pkt.seq = readLeU64(payload + 8);
+    pkt.flags = static_cast<quint8>(payload[16]);
+    pkt.screen = static_cast<quint8>(payload[17]);
+    pkt.width = readLeU16(payload + 18);
+    pkt.height = readLeU16(payload + 20);
+    pkt.ptsUs = readLeU64(payload + 22);
+    pkt.nalOffset = kVideoHeaderSize;
+    pkt.nalLength = int(size - kVideoHeaderSize);
+    pkt.rxSteadyUs = steadyNowUs();
+    sink(std::move(pkt));
 }
 
 void MediaReaderWorker::startConnection(const QString &serverName) {
@@ -169,33 +207,7 @@ void MediaReaderWorker::processMediaBuffer() {
             m_rxBytes += quint64(payloadLen);
             m_rxFramesWindow++;
             m_rxBytesWindow += quint64(payloadLen);
-        }
-
-        if (type != 2 || payloadLen <= kVideoHeaderSize)
-            continue;
-
-        VideoSink sinkCopy;
-        {
-            std::lock_guard<std::mutex> lock(m_sinkMutex);
-            sinkCopy = m_sink;
-        }
-        if (sinkCopy) {
-            // Single allocation for the whole video payload; nalOffset=30 avoids payload.mid(30).
-            VideoPacket pkt;
-            pkt.buffer = QByteArray(payloadPtr, payloadLen);
-            pkt.sessionId = readLeU64(pkt.buffer.constData() + 0);
-            pkt.seq = readLeU64(pkt.buffer.constData() + 8);
-            pkt.flags = static_cast<quint8>(pkt.buffer[16]);
-            pkt.screen = static_cast<quint8>(pkt.buffer[17]);
-            pkt.width = readLeU16(pkt.buffer.constData() + 18);
-            pkt.height = readLeU16(pkt.buffer.constData() + 20);
-            pkt.ptsUs = readLeU64(pkt.buffer.constData() + 22);
-            pkt.nalOffset = kVideoHeaderSize;
-            pkt.nalLength = int(payloadLen - kVideoHeaderSize);
-            pkt.rxSteadyUs = steadyNowUs();
-            sinkCopy(std::move(pkt));
-        } else {
-            emit fallbackVideoFrame(QByteArray(payloadPtr, payloadLen));
+            dispatchVideo(payloadPtr, payloadLen);
         }
     }
 
@@ -318,8 +330,6 @@ NetClient::NetClient(QObject *parent) : QObject(parent) {
     connect(&m_mediaThread, &QThread::finished, m_mediaWorker, &QObject::deleteLater);
     connect(m_mediaWorker, &MediaReaderWorker::mediaError, this, &NetClient::errorOccurred,
             Qt::QueuedConnection);
-    connect(m_mediaWorker, &MediaReaderWorker::fallbackVideoFrame, this, &NetClient::videoFrame,
-            Qt::QueuedConnection);
     m_mediaThread.setObjectName(QStringLiteral("NyaDeskMediaIO"));
     m_mediaThread.start(QThread::HighPriority);
 }
@@ -353,9 +363,9 @@ QString NetClient::mediaServerName(const QString &profile) {
 #endif
 }
 
-void NetClient::setVideoPacketSink(MediaReaderWorker::VideoSink sink) {
+void NetClient::setVideoPacketSink(quint64 sessionId, MediaReaderWorker::VideoSink sink) {
     if (m_mediaWorker)
-        m_mediaWorker->setVideoSink(std::move(sink));
+        m_mediaWorker->setVideoSink(sessionId, std::move(sink));
 }
 
 void NetClient::connectToDaemonAsync(const QString &profile) {
@@ -436,7 +446,7 @@ void NetClient::shutdown() {
     QObject::disconnect(&m_control, nullptr, this, nullptr);
     m_control.abort();
     if (m_mediaWorker) {
-        m_mediaWorker->setVideoSink(nullptr);
+        m_mediaWorker->clearVideoSinks();
         if (m_mediaThread.isRunning()) {
             QMetaObject::invokeMethod(m_mediaWorker, &MediaReaderWorker::stopConnection,
                                       Qt::BlockingQueuedConnection);
@@ -590,7 +600,8 @@ void NetClient::processBuffer(QLocalSocket *socket, QByteArray &buffer) {
         offset += frameSize;
 
         if (type == 2) {
-            emit videoFrame(payload);
+            // Older daemons may send media over the control pipe. Apply the same routing.
+            m_mediaWorker->dispatchVideo(payload.constData(), payload.size());
         } else if (type == 1) {
             const auto doc = QJsonDocument::fromJson(payload);
             if (!doc.isObject())
