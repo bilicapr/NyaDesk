@@ -74,6 +74,15 @@ private:
     int m_backoffMs = 200;
     bool m_active = false;
 
+    // Aggregated traffic counters: one log line per second instead of one per
+    // frame, so a long session stays readable.
+    quint64 m_rxFrames = 0;
+    quint64 m_rxBytes = 0;
+    quint64 m_rxFramesWindow = 0;
+    quint64 m_rxBytesWindow = 0;
+    qint64 m_lastStatsUs = 0;
+    qint64 m_connectStartedUs = 0;
+
     std::mutex m_sinkMutex;
     VideoSink m_sink;
 };
@@ -156,6 +165,13 @@ private:
     bool m_connecting = false;
     bool m_asyncConnecting = false;
     quint64 m_nextId = 1;
+
+    // Same idea as the media counters: coalesce the high-frequency input
+    // stream into one line per second.
+    quint64 m_inputEvents = 0;
+    quint64 m_inputEventsWindow = 0;
+    qint64 m_lastInputStatsUs = 0;
+    qint64 m_connectStartedUs = 0;
 
     QThread m_mediaThread;
     MediaReaderWorker *m_mediaWorker = nullptr;

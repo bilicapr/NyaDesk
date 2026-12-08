@@ -62,7 +62,10 @@ bool ProcessManager::start(const QString &profile) {
     m_net->setProcessChannelMode(QProcess::MergedChannels);
     m_net->setProcessEnvironment(environment);
     m_net->setProgram(net);
-    m_net->setArguments({QStringLiteral("--profile"), profile});
+    // Full diagnostic logging: the daemon's detailed transport trace is what
+    // makes a failed hole punch explainable after the fact.
+    m_net->setArguments({QStringLiteral("--profile"), profile, QStringLiteral("--log-level"),
+                         QStringLiteral("debug")});
     m_net->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
     connect(m_net, &QProcess::readyReadStandardOutput, this, [this] {
         if (m_net)
@@ -86,7 +89,8 @@ bool ProcessManager::start(const QString &profile) {
         m_host->setProgram(host);
         // No --auto-accept / --mode here: the host follows the UI policy
         // forwarded by the daemon (allow remote assistance / keyboard).
-        m_host->setArguments({QStringLiteral("--profile"), profile});
+        m_host->setArguments({QStringLiteral("--profile"), profile,
+                              QStringLiteral("--log-level"), QStringLiteral("debug")});
         m_host->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
         connect(m_host, &QProcess::readyReadStandardOutput, this, [this] {
             if (m_host)

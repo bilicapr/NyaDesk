@@ -552,6 +552,8 @@ DebugDialog::DebugDialog(QWidget *parent) : QDialog(parent) {
         {"ALL", "全部"},
         {"PERF", "性能诊断"},
         {"WARN", "警告 / 错误"},
+        {"IPC", "IPC/媒体"},
+        {"WIN", "窗口"},
         {"UI", "UI"},
         {"NET", "NET"},
         {"HOST", "本机 HOST"},
@@ -650,6 +652,15 @@ bool DebugDialog::matchesFilter(const DebugEntry &entry) const {
             return false;
     } else if (m_activeFilter == QStringLiteral("WARN")) {
         if (entry.level != QStringLiteral("WARN") && entry.level != QStringLiteral("ERR"))
+            return false;
+    } else if (m_activeFilter == QStringLiteral("IPC")) {
+        // The IPC trace shares the UI source, so filter it by its own prefix.
+        if (!entry.message.contains(QStringLiteral("[net-ipc]")) &&
+            !entry.message.contains(QStringLiteral("[net-media]")))
+            return false;
+    } else if (m_activeFilter == QStringLiteral("WIN")) {
+        if (!entry.message.contains(QStringLiteral("[win]")) &&
+            !entry.message.contains(QStringLiteral("[dwm]")))
             return false;
     } else if (m_activeFilter != QStringLiteral("ALL")) {
         if (entry.source != m_activeFilter)

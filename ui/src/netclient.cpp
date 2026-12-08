@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstring>
 
+#include <QDebug>
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonValue>
@@ -51,6 +52,9 @@ void MediaReaderWorker::startConnection(const QString &serverName) {
     m_serverName = serverName;
     m_active = true;
     m_backoffMs = 200;
+    m_connectStartedUs = steadyNowUs();
+    m_lastStatsUs = m_connectStartedUs;
+    qInfo().noquote() << QStringLiteral("[net-media] connect server=%1").arg(serverName);
 
     if (!m_socket) {
         m_socket = new QLocalSocket(this);
@@ -75,6 +79,12 @@ void MediaReaderWorker::startConnection(const QString &serverName) {
 
 void MediaReaderWorker::stopConnection() {
     m_active = false;
+    if (m_socket && m_socket->state() == QLocalSocket::ConnectedState) {
+        qInfo().noquote() << QStringLiteral("[net-media] stop server=%1 rx_frames=%2 rx_bytes=%3")
+                                 .arg(m_serverName)
+                                 .arg(m_rxFrames)
+                                 .arg(m_rxBytes);
+    }
     if (m_reconnectTimer)
         m_reconnectTimer->stop();
     if (m_socket) {
@@ -91,6 +101,10 @@ void MediaReaderWorker::onConnected() {
     m_backoffMs = 200;
     if (m_reconnectTimer)
         m_reconnectTimer->stop();
+    const qint64 elapsedMs = (steadyNowUs() - m_connectStartedUs) / 1000;
+    qInfo().noquote() << QStringLiteral("[net-media] connected server=%1 connect_ms=%2")
+                             .arg(m_serverName)
+                             .arg(elapsedMs);
     sendMediaHello();
 }
 
@@ -150,6 +164,13 @@ void MediaReaderWorker::processMediaBuffer() {
         const char *payloadPtr = m_buffer.constData() + offset + 5;
         offset += frameSize;
 
+        if (type == 2) {
+            m_rxFrames++;
+            m_rxBytes += quint64(payloadLen);
+            m_rxFramesWindow++;
+            m_rxBytesWindow += quint64(payloadLen);
+        }
+
         if (type != 2 || payloadLen <= kVideoHeaderSize)
             continue;
 
@@ -192,12 +213,36 @@ void MediaReaderWorker::processMediaBuffer() {
             m_buffer.resize(remaining);
         }
     }
+
+    // One line per second keeps a long session readable while still showing
+    // whether media is flowing at all.
+    const qint64 nowUs = steadyNowUs();
+    if (m_lastStatsUs == 0)
+        m_lastStatsUs = nowUs;
+    const qint64 windowUs = nowUs - m_lastStatsUs;
+    if (windowUs >= 1'000'000) {
+        const double secs = double(windowUs) / 1'000'000.0;
+        qInfo().noquote() << QStringLiteral(
+                                 "[net-media] rx fps=%1 kbps=%2 total_frames=%3 total_bytes=%4 "
+                                 "pending=%5")
+                                 .arg(double(m_rxFramesWindow) / secs, 0, 'f', 1)
+                                 .arg(double(m_rxBytesWindow) * 8.0 / secs / 1000.0, 0, 'f', 1)
+                                 .arg(m_rxFrames)
+                                 .arg(m_rxBytes)
+                                 .arg(m_buffer.size());
+        m_rxFramesWindow = 0;
+        m_rxBytesWindow = 0;
+        m_lastStatsUs = nowUs;
+    }
 }
 
 void MediaReaderWorker::onDisconnected() {
     m_buffer.resize(0);
     if (!m_active)
         return;
+    qWarning().noquote() << QStringLiteral("[net-media] disconnected server=%1 backoff_ms=%2")
+                                .arg(m_serverName)
+                                .arg(m_backoffMs);
     emit mediaError(QStringLiteral("media pipe disconnected; scheduling reconnect"));
     if (m_reconnectTimer && !m_reconnectTimer->isActive()) {
         m_reconnectTimer->start(m_backoffMs);
@@ -208,6 +253,11 @@ void MediaReaderWorker::onDisconnected() {
 void MediaReaderWorker::onErrorOccurred(QLocalSocket::LocalSocketError error) {
     if (!m_active)
         return;
+    qWarning().noquote() << QStringLiteral("[net-media] socket error=%1 code=%2 detail=%3")
+                                .arg(m_serverName)
+                                .arg(int(error))
+                                .arg(m_socket ? m_socket->errorString()
+                                              : QStringLiteral("no socket"));
     if (error != QLocalSocket::ServerNotFoundError && error != QLocalSocket::PeerClosedError) {
         emit mediaError(QStringLiteral("media: ") +
                         (m_socket ? m_socket->errorString() : QStringLiteral("socket error")));
@@ -225,6 +275,10 @@ void MediaReaderWorker::attemptReconnect() {
         m_socket->state() == QLocalSocket::ConnectingState) {
         return;
     }
+    qInfo().noquote() << QStringLiteral("[net-media] reconnect server=%1 backoff_ms=%2")
+                             .arg(m_serverName)
+                             .arg(m_backoffMs);
+    m_connectStartedUs = steadyNowUs();
     m_socket->abort();
     m_socket->connectToServer(m_serverName);
 }
@@ -253,6 +307,9 @@ NetClient::NetClient(QObject *parent) : QObject(parent) {
                     emit connectFailed(m_control.errorString());
                     return;
                 }
+                qWarning().noquote() << QStringLiteral("[net-ipc] control socket error=%1 detail=%2")
+                                            .arg(int(error))
+                                            .arg(m_control.errorString());
                 emit errorOccurred(m_control.errorString());
             });
 
@@ -305,6 +362,9 @@ void NetClient::connectToDaemonAsync(const QString &profile) {
     m_profile = profile;
     m_connecting = true;
     m_asyncConnecting = true;
+    m_connectStartedUs = steadyNowUs();
+    qInfo().noquote() << QStringLiteral("[net-ipc] connect control=%1 profile=%2 async=1")
+                             .arg(controlServerName(profile), profile);
     m_control.abort();
     m_controlBuffer.clear();
     if (m_mediaWorker) {
@@ -318,6 +378,10 @@ bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
     m_profile = profile;
     m_connecting = true;
     m_asyncConnecting = false;
+    m_connectStartedUs = steadyNowUs();
+    qInfo().noquote() << QStringLiteral("[net-ipc] connect control=%1 profile=%2 timeout_ms=%3")
+                             .arg(controlServerName(profile), profile)
+                             .arg(timeoutMs);
     m_control.abort();
     m_controlBuffer.clear();
     if (m_mediaWorker) {
@@ -327,6 +391,9 @@ bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
     m_control.connectToServer(controlServerName(profile));
     if (!m_control.waitForConnected(timeoutMs)) {
         m_connecting = false;
+        qWarning().noquote() << QStringLiteral("[net-ipc] control connect failed after %1ms: %2")
+                                    .arg((steadyNowUs() - m_connectStartedUs) / 1000)
+                                    .arg(m_control.errorString());
         return false;
     }
     // Control connected; onControlConnected() performs handshake + async media start.
@@ -336,6 +403,11 @@ bool NetClient::connectToDaemon(const QString &profile, int timeoutMs) {
 }
 
 void NetClient::onControlConnected() {
+    if (m_connectStartedUs != 0) {
+        qInfo().noquote() << QStringLiteral("[net-ipc] control connected profile=%1 connect_ms=%2")
+                                 .arg(m_profile)
+                                 .arg((steadyNowUs() - m_connectStartedUs) / 1000);
+    }
     if (m_connecting || m_asyncConnecting)
         finishControlHandshake();
 }
@@ -346,6 +418,7 @@ void NetClient::finishControlHandshake() {
 
     if (m_mediaWorker) {
         const QString mediaName = mediaServerName(m_profile);
+        qInfo().noquote() << QStringLiteral("[net-ipc] start media pipe=%1").arg(mediaName);
         QMetaObject::invokeMethod(
             m_mediaWorker,
             [w = m_mediaWorker, mediaName] { w->startConnection(mediaName); },
@@ -429,6 +502,22 @@ void NetClient::sendInput(const QString &sessionId, const QJsonObject &event) {
                         {QStringLiteral("event"), event}};
     // Never force synchronous pipe flush() on high-frequency input packets.
     sendFrame(&m_control, 3, QJsonDocument(payload).toJson(QJsonDocument::Compact), false);
+
+    m_inputEvents++;
+    m_inputEventsWindow++;
+    const qint64 nowUs = steadyNowUs();
+    if (m_lastInputStatsUs == 0)
+        m_lastInputStatsUs = nowUs;
+    const qint64 windowUs = nowUs - m_lastInputStatsUs;
+    if (windowUs >= 1'000'000) {
+        qInfo().noquote() << QStringLiteral("[net-ipc] input rate=%1/s total=%2 session=%3")
+                                 .arg(double(m_inputEventsWindow) * 1'000'000.0 / double(windowUs),
+                                      0, 'f', 1)
+                                 .arg(m_inputEvents)
+                                 .arg(sessionId);
+        m_inputEventsWindow = 0;
+        m_lastInputStatsUs = nowUs;
+    }
 }
 
 void NetClient::sendSessionControl(const QString &sessionId, const QJsonObject &params) {
@@ -446,7 +535,13 @@ QString NetClient::sendRpc(const QString &method, const QJsonObject &params) {
     QJsonObject obj{{QStringLiteral("id"), id},
                     {QStringLiteral("method"), method},
                     {QStringLiteral("params"), params}};
-    sendFrame(&m_control, 1, QJsonDocument(obj).toJson(QJsonDocument::Compact), false);
+    const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+    // Only the parameter names are logged: session.connect carries a password.
+    qInfo().noquote() << QStringLiteral("[net-ipc] -> rpc method=%1 id=%2 bytes=%3 params=[%4]")
+                             .arg(method, id)
+                             .arg(payload.size())
+                             .arg(params.keys().join(QLatin1Char(',')));
+    sendFrame(&m_control, 1, payload, false);
     return id;
 }
 
@@ -477,6 +572,9 @@ void NetClient::processBuffer(QLocalSocket *socket, QByteArray &buffer) {
         const quint32 length = qFromLittleEndian<quint32>(
             reinterpret_cast<const uchar *>(buffer.constData() + offset));
         if (length == 0 || length > kMaxFrame) {
+            qWarning().noquote() << QStringLiteral("[net-ipc] invalid frame length=%1 buffered=%2")
+                                        .arg(length)
+                                        .arg(buffer.size());
             emit errorOccurred(QStringLiteral("invalid IPC frame length"));
             buffer.clear();
             socket->disconnectFromServer();
@@ -499,13 +597,24 @@ void NetClient::processBuffer(QLocalSocket *socket, QByteArray &buffer) {
                 continue;
             const auto obj = doc.object();
             if (obj.contains(QStringLiteral("event"))) {
-                emit eventReceived(obj.value(QStringLiteral("event")).toString(),
+                const QString name = obj.value(QStringLiteral("event")).toString();
+                qInfo().noquote() << QStringLiteral("[net-ipc] <- event name=%1 bytes=%2")
+                                         .arg(name)
+                                         .arg(payload.size());
+                emit eventReceived(name,
                                    obj.value(QStringLiteral("data")).toObject());
             } else if (obj.contains(QStringLiteral("id"))) {
-                emit response(obj.value(QStringLiteral("id")).toString(),
-                              obj.value(QStringLiteral("ok")).toBool(),
-                              obj.value(QStringLiteral("result")).toObject(),
-                              obj.value(QStringLiteral("error")).toObject());
+                const QString id = obj.value(QStringLiteral("id")).toString();
+                const bool ok = obj.value(QStringLiteral("ok")).toBool();
+                const QJsonObject error = obj.value(QStringLiteral("error")).toObject();
+                qInfo().noquote() << QStringLiteral("[net-ipc] <- response id=%1 ok=%2 bytes=%3 "
+                                                    "error_code=%4 error_message=%5")
+                                         .arg(id)
+                                         .arg(ok)
+                                         .arg(payload.size())
+                                         .arg(error.value(QStringLiteral("code")).toString())
+                                         .arg(error.value(QStringLiteral("message")).toString());
+                emit response(id, ok, obj.value(QStringLiteral("result")).toObject(), error);
             }
         }
     }
@@ -527,6 +636,11 @@ void NetClient::onControlReadyRead() {
 }
 
 void NetClient::onControlDisconnected() {
+    qWarning().noquote() << QStringLiteral("[net-ipc] control disconnected profile=%1 "
+                                           "input_total=%2 rpc_total=%3")
+                                .arg(m_profile)
+                                .arg(m_inputEvents)
+                                .arg(m_nextId > 0 ? m_nextId - 1 : 0);
     if (m_mediaWorker) {
         QMetaObject::invokeMethod(m_mediaWorker, &MediaReaderWorker::stopConnection,
                                   Qt::QueuedConnection);
