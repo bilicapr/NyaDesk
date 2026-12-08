@@ -200,4 +200,11 @@
     <string name="theme_hint">Follow the system or choose a theme for this device.</string>
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>
+    <string name="settings_auto">Changes apply automatically</string>
+    <string name="endpoint_error">Enter an HTTP(S) address with a host and no credentials, query or fragment.</string>
+    <string name="key_group_common">Common keys</string>
+    <string name="key_group_shortcuts">Shortcuts</string>
+    <string name="key_group_function">Function keys</string>
+    <string name="key_group_navigation">Navigation</string>
+    <string name="panel_done">Done</string>
 </resources>

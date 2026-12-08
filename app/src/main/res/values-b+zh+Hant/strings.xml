@@ -199,4 +199,11 @@
     <string name="theme_hint">跟隨系統，或為本機選擇固定主題。</string>
     <string name="theme_light">淺色</string>
     <string name="theme_dark">深色</string>
+    <string name="settings_auto">變更自動生效</string>
+    <string name="endpoint_error">請輸入含主機名稱的 HTTP(S) 位址，不含帳密、查詢或片段。</string>
+    <string name="key_group_common">常用鍵</string>
+    <string name="key_group_shortcuts">組合鍵</string>
+    <string name="key_group_function">功能鍵</string>
+    <string name="key_group_navigation">導覽鍵</string>
+    <string name="panel_done">完成</string>
 </resources>

@@ -64,6 +64,13 @@ class NyaDeskViewModel(
     private val _effects = MutableSharedFlow<UiEffect>(extraBufferCapacity = 16)
     val effects: SharedFlow<UiEffect> = _effects.asSharedFlow()
 
+    private val settings = LiveSettingsEditor(
+        scope = viewModelScope,
+        write = netTransport::updateSettings,
+        render = { form -> _uiState.update { it.copy(settingsForm = form) } },
+        reportFailure = { error -> emitSnackbar(text(R.string.settings_failed, error.message ?: text(R.string.unknown_error)), isError = true) },
+    )
+
     init {
         observeEngineLifecycle()
         observeSessionManagers()
@@ -162,6 +169,7 @@ class NyaDeskViewModel(
 
     fun refreshDeviceInfo(silent: Boolean = false) {
         viewModelScope.launch {
+            val revision = settings.revision
             netTransport.deviceInfo()
                 .onSuccess { info ->
                     val remaining = if (info.pairingExpiresAt > 0L) {
@@ -169,19 +177,14 @@ class NyaDeskViewModel(
                     } else {
                         0L
                     }
+                    settings.sync(revision, SettingsFormState.fromDeviceInfo(info))
                     _uiState.update { state ->
-                        val nextForm = if (state.settingsForm.isDirty) {
-                            state.settingsForm
-                        } else {
-                            SettingsFormState.fromDeviceInfo(info)
-                        }
                         state.copy(
                             deviceInfo = info,
                             serverOnline = info.serverConnected || state.serverOnline,
                             pairingCode = info.pairingCode.ifBlank { state.pairingCode },
                             pairingExpiresAtMs = if (info.pairingExpiresAt > 0L) info.pairingExpiresAt else state.pairingExpiresAtMs,
                             pairingRemainingSec = if (info.pairingExpiresAt > 0L) remaining else state.pairingRemainingSec,
-                            settingsForm = nextForm,
                         )
                     }
                 }
@@ -479,84 +482,14 @@ class NyaDeskViewModel(
                 codec?.let { add(if (it.equals("hevc", true)) "H.265" else "H.264") }
                 fps?.let { add("${it}fps") }
                 bitrateKbps?.let { add("${it / 1000}Mbps") }
-            }.joinToString(" · ")
+            }.joinToString(" 路 ")
             emitSnackbar(if (summary.isNotEmpty()) text(R.string.quality_updated_detail, summary) else text(R.string.quality_updated))
         }
     }
 
     // --- Settings Actions ---
 
-    fun updateSettingsForm(transform: (SettingsFormState) -> SettingsFormState) {
-        _uiState.update { state ->
-            state.copy(settingsForm = transform(state.settingsForm).copy(isDirty = true))
-        }
-    }
-
-    fun resetSettingsForm() {
-        _uiState.update { state ->
-            state.copy(settingsForm = SettingsFormState.fromDeviceInfo(state.deviceInfo))
-        }
-    }
-
-    fun saveSettings() {
-        val form = _uiState.value.settingsForm
-        val serverUrl = form.serverUrl.trim()
-        val relayUrl = form.relayUrl.trim()
-        val stunList = form.stunServersText
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toList()
-
-        if (serverUrl.isNotEmpty() &&
-            !serverUrl.startsWith("https://", ignoreCase = true) &&
-            !serverUrl.startsWith("http://", ignoreCase = true)
-        ) {
-            emitSnackbar(text(R.string.url_error), isError = true)
-            return
-        }
-
-        val clampedFps = form.fps.coerceIn(1, 240)
-        val clampedBitrate = form.bitrateKbps.coerceIn(500, 500_000)
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(settingsForm = it.settingsForm.copy(isSaving = true)) }
-
-            val update = SettingsUpdate(
-                serverUrl = serverUrl.ifEmpty { null },
-                stun = stunList,
-                autoAccept = form.autoAccept,
-                allowControl = form.allowControl,
-                fps = clampedFps,
-                bitrateKbps = clampedBitrate,
-                resolution = form.resolution,
-                codec = form.codec,
-                allowInsecureHttp = form.allowInsecureHttp,
-                enableRelay = form.enableRelay,
-                relayUrl = relayUrl,
-            )
-
-            netTransport.updateSettings(update)
-                .onSuccess {
-                    _uiState.update { state ->
-                        state.copy(
-                            settingsForm = state.settingsForm.copy(
-                                isSaving = false,
-                                isDirty = false,
-                            )
-                        )
-                    }
-                    emitSnackbar(text(R.string.settings_saved))
-                    refreshDeviceInfo(silent = true)
-                }
-                .onFailure { err ->
-                    _uiState.update { state ->
-                        state.copy(settingsForm = state.settingsForm.copy(isSaving = false))
-                    }
-                    emitSnackbar(text(R.string.settings_failed, err.message ?: text(R.string.unknown_error)), isError = true)
-                }
-        }
-    }
+    fun updateSettingsForm(transform: (SettingsFormState) -> SettingsFormState) = settings.edit(transform)
 
     fun notifyCopied(label: String) {
         emitSnackbar(text(R.string.copied, label))

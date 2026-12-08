@@ -77,12 +77,14 @@ fun RemoteSessionScreen(
     val context = LocalContext.current
     val extended = NyaDeskTheme.extendedColors
 
-    var hudExpanded by rememberSaveable { mutableStateOf(true) }
-    var showQuickKeys by rememberSaveable { mutableStateOf(true) }
+    var hudExpanded by rememberSaveable { mutableStateOf(false) }
+    var showQuickKeys by rememberSaveable { mutableStateOf(false) }
     var keyboardVisible by rememberSaveable { mutableStateOf(false) }
     var localViewOnly by rememberSaveable { mutableStateOf(false) }
-    var showActionMenu by remember { mutableStateOf(false) }
-    var showQualityDialog by remember { mutableStateOf(false) }
+    var requestedRes by rememberSaveable(state.sessionId) { mutableStateOf<String?>(null) }
+    var requestedCodec by rememberSaveable(state.sessionId) { mutableStateOf<String?>(null) }
+    var requestedFps by rememberSaveable(state.sessionId) { mutableStateOf<Int?>(null) }
+    var showControlPanel by remember { mutableStateOf(false) }
     var showExitConfirm by remember { mutableStateOf(false) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
 
@@ -112,6 +114,8 @@ fun RemoteSessionScreen(
     LaunchedEffect(state.isConnected, state.permission.control, localViewOnly) {
         if (!state.isConnected || !state.permission.control || localViewOnly) {
             releaseLatchedModifiers()
+            if (keyboardVisible) { surfaceViewRef?.hideSoftKeyboard(); keyboardVisible = false }
+            if (!state.isConnected) showControlPanel = false
         }
     }
 
@@ -136,8 +140,8 @@ fun RemoteSessionScreen(
 
     BackHandler {
         when {
-            showActionMenu -> showActionMenu = false
-            showQualityDialog -> showQualityDialog = false
+            showQuickKeys && hudExpanded -> { releaseLatchedModifiers(); showQuickKeys = false }
+            showControlPanel -> showControlPanel = false
             keyboardVisible -> {
                 surfaceViewRef?.hideSoftKeyboard()
                 keyboardVisible = false
@@ -233,8 +237,7 @@ fun RemoteSessionScreen(
                     localViewOnly = localViewOnly,
                     keyboardVisible = keyboardVisible,
                     zoomScale = zoomScale,
-                    showActionMenu = showActionMenu,
-                    onToggleActionMenu = { showActionMenu = it },
+                    onOpenPanel = { showControlPanel = true },
                     onToggleTouchMode = {
                         val next = if (state.touchMode == TouchInputMode.DIRECT_TOUCH) {
                             TouchInputMode.TOUCHPAD
@@ -253,25 +256,7 @@ fun RemoteSessionScreen(
                         }
                     },
                     onResetZoom = { surfaceViewRef?.resetZoom() },
-                    onToggleQuickKeys = { showQuickKeys = !showQuickKeys },
-                    onForceIdr = {
-                        showActionMenu = false
-                        onRequestForceIdr()
-                    },
-                    onOpenQualityDialog = {
-                        showActionMenu = false
-                        showQualityDialog = true
-                    },
-                    onToggleLocalViewOnly = {
-                        showActionMenu = false
-                        localViewOnly = !localViewOnly
-                    },
-                    onDisconnect = {
-                        showActionMenu = false
-                        releaseLatchedModifiers()
-                        onDisconnectAndExit()
-                    },
-                    onCollapse = { hudExpanded = false },
+                    onCollapse = { releaseLatchedModifiers(); hudExpanded = false },
                 )
             }
         }
@@ -311,7 +296,7 @@ fun RemoteSessionScreen(
                     releaseLatchedModifiers()
                     onSendKeyCombo(combo)
                 },
-                onHideBar = { showQuickKeys = false },
+                onHideBar = { releaseLatchedModifiers(); showQuickKeys = false },
             )
         }
 
@@ -347,13 +332,30 @@ fun RemoteSessionScreen(
         }
     }
 
-    // Quality & Codec Switch Dialog
-    if (showQualityDialog) {
-        QualitySwitchDialog(
-            currentCodec = state.codecName,
-            onDismiss = { showQualityDialog = false },
+    // Adaptive control panel (session actions and immediate quality changes)
+    if (showControlPanel && state.isConnected) {
+        SessionControlPanel(
+            controlEnabled = effectiveControlEnabled,
+            mayControl = state.permission.control,
+            localViewOnly = localViewOnly,
+            showKeys = showQuickKeys,
+            onToggleKeys = {
+                showQuickKeys = !showQuickKeys
+                if (!showQuickKeys) releaseLatchedModifiers()
+                showControlPanel = false
+            },
+            onToggleViewOnly = { localViewOnly = !localViewOnly },
+            onKeyframe = onRequestForceIdr,
+            onResetZoom = { surfaceViewRef?.resetZoom() },
+            onDisconnect = { showControlPanel = false; showExitConfirm = true },
+            selectedRes = requestedRes,
+            selectedCodec = requestedCodec ?: state.codecName,
+            selectedFps = requestedFps,
+            onDismiss = { showControlPanel = false },
             onApply = { resolution, codec, fps ->
-                showQualityDialog = false
+                if (resolution != null) requestedRes = resolution
+                if (codec != null) requestedCodec = codec
+                if (fps != null) requestedFps = fps
                 onRequestQuality(resolution, codec, fps)
             },
         )

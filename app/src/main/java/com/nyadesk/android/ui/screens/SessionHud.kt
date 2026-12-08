@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CallEnd
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
@@ -20,13 +19,7 @@ import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardHide
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Mouse
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Visibility
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -34,11 +27,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -112,16 +106,10 @@ internal fun ExpandedHudToolbar(
     localViewOnly: Boolean,
     keyboardVisible: Boolean,
     zoomScale: Float,
-    showActionMenu: Boolean,
-    onToggleActionMenu: (Boolean) -> Unit,
+    onOpenPanel: () -> Unit,
     onToggleTouchMode: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onResetZoom: () -> Unit,
-    onToggleQuickKeys: () -> Unit,
-    onForceIdr: () -> Unit,
-    onOpenQualityDialog: () -> Unit,
-    onToggleLocalViewOnly: () -> Unit,
-    onDisconnect: () -> Unit,
     onCollapse: () -> Unit,
 ) {
     val extended = NyaDeskTheme.extendedColors
@@ -208,6 +196,7 @@ internal fun ExpandedHudToolbar(
             // Virtual Keyboard Toggle
             HudIconPillButton(
                 active = keyboardVisible,
+                enabled = state.isConnected && state.permission.control && !localViewOnly,
                 onClick = onToggleKeyboard,
                 contentDescription = if (keyboardVisible) stringResource(R.string.hide_keyboard) else stringResource(R.string.show_keyboard),
             ) {
@@ -233,76 +222,9 @@ internal fun ExpandedHudToolbar(
                 }
             }
 
-            // Overflow Action Menu
-            Box {
-                HudIconPillButton(
-                    active = showActionMenu,
-                    onClick = { onToggleActionMenu(!showActionMenu) },
-                    contentDescription = stringResource(R.string.session_actions),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MoreVert,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-
-                DropdownMenu(
-                    expanded = showActionMenu,
-                    onDismissRequest = { onToggleActionMenu(false) },
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.force_idr)) },
-                        leadingIcon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
-                        onClick = onForceIdr,
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.resolution_codec)) },
-                        leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                        onClick = onOpenQualityDialog,
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.reset_zoom)) },
-                        leadingIcon = { Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null) },
-                        onClick = {
-                            onToggleActionMenu(false)
-                            onResetZoom()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.toggle_keys)) },
-                        leadingIcon = { Icon(Icons.Rounded.Keyboard, contentDescription = null) },
-                        onClick = {
-                            onToggleActionMenu(false)
-                            onToggleQuickKeys()
-                        },
-                    )
-                    if (state.permission.control) {
-                        DropdownMenuItem(
-                            text = { Text(if (localViewOnly) stringResource(R.string.resume_control) else stringResource(R.string.pause_input)) },
-                            leadingIcon = { Icon(Icons.Rounded.Visibility, contentDescription = null) },
-                            onClick = onToggleLocalViewOnly,
-                        )
-                    }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                text = stringResource(R.string.disconnect),
-                                color = extended.danger,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.CallEnd,
-                                contentDescription = null,
-                                tint = extended.danger,
-                            )
-                        },
-                        onClick = onDisconnect,
-                    )
-                }
+            HudIconPillButton(active = false, onClick = onOpenPanel,
+                contentDescription = stringResource(R.string.session_actions)) {
+                Icon(Icons.Rounded.MoreVert, null, Modifier.size(18.dp))
             }
 
             // Collapse HUD button
@@ -326,15 +248,17 @@ private fun HudIconPillButton(
     active: Boolean,
     onClick: () -> Unit,
     contentDescription: String,
+    enabled: Boolean = true,
     content: @Composable () -> Unit,
 ) {
     val extended = NyaDeskTheme.extendedColors
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(10.dp),
         color = if (active) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.09f),
         contentColor = if (active) MaterialTheme.colorScheme.onPrimary else extended.hudOnSurface,
-        modifier = Modifier.size(34.dp),
+        modifier = Modifier.size(40.dp).semantics { this.contentDescription = contentDescription },
     ) {
         Box(contentAlignment = Alignment.Center) {
             content()

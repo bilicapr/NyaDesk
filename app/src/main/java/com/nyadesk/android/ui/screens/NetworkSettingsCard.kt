@@ -21,11 +21,14 @@ import androidx.compose.ui.unit.sp
 import com.nyadesk.android.R
 import com.nyadesk.android.ui.theme.MonoTelemetry
 import com.nyadesk.android.ui.theme.NyaDeskTheme
+import com.nyadesk.android.ui.viewmodel.validEndpoint
 import com.nyadesk.android.ui.viewmodel.SettingsFormState
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun NetworkSettingsCard(form: SettingsFormState, onUpdateForm: ((SettingsFormState) -> SettingsFormState) -> Unit) {
+    val invalidServer = !validEndpoint(form.serverUrl, optional = false)
+    val invalidRelay = !validEndpoint(form.relayUrl, optional = true)
     val extended = NyaDeskTheme.extendedColors
     SettingsCard(
         icon = Icons.Rounded.Cloud,
@@ -33,6 +36,8 @@ internal fun NetworkSettingsCard(form: SettingsFormState, onUpdateForm: ((Settin
         subtitle = stringResource(R.string.network_summary),
     ) {
         OutlinedTextField(
+            isError = invalidServer,
+            supportingText = if (invalidServer) { { Text(stringResource(R.string.endpoint_error)) } } else null,
             value = form.serverUrl,
             onValueChange = { url -> onUpdateForm { it.copy(serverUrl = url) } },
             modifier = Modifier.fillMaxWidth(),
@@ -66,6 +71,8 @@ internal fun NetworkSettingsCard(form: SettingsFormState, onUpdateForm: ((Settin
 
         AnimatedVisibility(visible = form.enableRelay) {
             OutlinedTextField(
+                isError = invalidRelay,
+                supportingText = if (invalidRelay) { { Text(stringResource(R.string.endpoint_error)) } } else null,
                 value = form.relayUrl,
                 onValueChange = { url -> onUpdateForm { it.copy(relayUrl = url) } },
                 modifier = Modifier

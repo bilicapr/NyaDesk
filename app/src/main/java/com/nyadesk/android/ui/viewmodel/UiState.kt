@@ -23,8 +23,6 @@ data class SettingsFormState(
     val bitrateKbps: Int = 8000,
     val resolution: String = "auto",
     val codec: String = "h264",
-    val isSaving: Boolean = false,
-    val isDirty: Boolean = false,
 ) {
     companion object {
         fun fromDeviceInfo(info: DeviceInfo): SettingsFormState = SettingsFormState(
@@ -39,8 +37,6 @@ data class SettingsFormState(
             bitrateKbps = info.bitrateKbps.coerceIn(500, 500_000),
             resolution = info.resolution.ifBlank { "auto" },
             codec = info.codec.ifBlank { "h264" },
-            isSaving = false,
-            isDirty = false,
         )
     }
 }

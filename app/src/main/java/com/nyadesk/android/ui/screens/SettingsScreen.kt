@@ -13,22 +13,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -61,8 +56,6 @@ fun SettingsScreen(
     onNavigateBack: () -> Unit,
     onReloadDeviceInfo: () -> Unit,
     onUpdateForm: ((SettingsFormState) -> SettingsFormState) -> Unit,
-    onResetForm: () -> Unit,
-    onSaveSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val form = uiState.settingsForm
@@ -90,47 +83,18 @@ fun SettingsScreen(
                             text = stringResource(R.string.settings),
                             style = MaterialTheme.typography.titleLarge,
                         )
-                        if (form.isDirty) {
-                            Text(
-                                text = stringResource(R.string.unsaved),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = extended.warning,
-                            )
-                        }
+                        Text(stringResource(R.string.settings_auto), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
                 actions = {
                     IconButton(
                         onClick = onReloadDeviceInfo,
-                        enabled = !form.isSaving,
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
                             contentDescription = stringResource(R.string.sync_engine),
                         )
-                    }
-                    Button(
-                        onClick = onSaveSettings,
-                        enabled = !form.isSaving,
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.padding(end = 8.dp),
-                        shape = MaterialTheme.shapes.small,
-                    ) {
-                        if (form.isSaving) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(stringResource(R.string.save))
-                        }
                     }
                 },
             )
@@ -212,16 +176,6 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        if (form.isDirty) {
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedButton(
-                                onClick = onResetForm,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.small,
-                            ) {
-                                Text(stringResource(R.string.discard_changes))
-                            }
-                        }
                     }
                 }
             }

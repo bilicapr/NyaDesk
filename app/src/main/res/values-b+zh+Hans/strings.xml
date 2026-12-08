@@ -199,4 +199,11 @@
     <string name="theme_hint">跟随系统，或为本机选择固定主题。</string>
     <string name="theme_light">浅色</string>
     <string name="theme_dark">深色</string>
+    <string name="settings_auto">更改自动生效</string>
+    <string name="endpoint_error">请输入包含主机名的 HTTP(S) 地址，不含账号、查询或片段。</string>
+    <string name="key_group_common">常用键</string>
+    <string name="key_group_shortcuts">组合键</string>
+    <string name="key_group_function">功能键</string>
+    <string name="key_group_navigation">导航键</string>
+    <string name="panel_done">完成</string>
 </resources>

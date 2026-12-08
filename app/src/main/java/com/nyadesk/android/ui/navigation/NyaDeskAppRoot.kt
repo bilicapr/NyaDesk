@@ -146,8 +146,6 @@ internal fun NyaDeskAppRoot(
                     onNavigateBack = { navController.popBackStack() },
                     onReloadDeviceInfo = { viewModel.refreshDeviceInfo(silent = false) },
                     onUpdateForm = viewModel::updateSettingsForm,
-                    onResetForm = viewModel::resetSettingsForm,
-                    onSaveSettings = viewModel::saveSettings,
                 )
             }
 

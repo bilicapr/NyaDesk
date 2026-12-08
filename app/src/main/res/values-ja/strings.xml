@@ -199,4 +199,11 @@
     <string name="theme_hint">システムに合わせるか、このデバイスのテーマを選択できます。</string>
     <string name="theme_light">ライト</string>
     <string name="theme_dark">ダーク</string>
+    <string name="settings_auto">変更は自動で適用されます</string>
+    <string name="endpoint_error">ホスト名を含む HTTP(S) アドレスを入力してください。認証情報、クエリ、フラグメントは使用できません。</string>
+    <string name="key_group_common">基本キー</string>
+    <string name="key_group_shortcuts">ショートカット</string>
+    <string name="key_group_function">ファンクションキー</string>
+    <string name="key_group_navigation">移動キー</string>
+    <string name="panel_done">完了</string>
 </resources>

@@ -1,6 +1,7 @@
 package com.nyadesk.android.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -18,7 +19,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.History
-import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Star
@@ -42,12 +42,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.nyadesk.android.R
-import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
 import com.nyadesk.android.domain.devices.RecentDevice
+import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -211,7 +212,7 @@ fun HomeScreen(
                         Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surface) {
                             Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                                Icon(Icons.Rounded.Person, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.primary)
+                                Image(painterResource(R.drawable.nyadesk_logo), stringResource(R.string.app_name), Modifier.size(48.dp))
                                 Column {
                                     Text(uiState.deviceInfo.name.ifBlank { stringResource(R.string.desk_local) }, style = MaterialTheme.typography.titleMedium)
                                     Text(stringResource(R.string.device_id_value, uiState.formattedDeviceId), style = MaterialTheme.typography.bodySmall)

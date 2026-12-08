@@ -109,6 +109,5 @@ class NyaDeskUiHelpersTest {
         assertTrue(form.allowInsecureHttp)
         assertFalse(form.enableRelay)
         assertEquals("wss://relay.example.com", form.relayUrl)
-        assertFalse(form.isDirty)
     }
 }

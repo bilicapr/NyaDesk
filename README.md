@@ -8,11 +8,17 @@ Supports **dual-role operation** in a single app:
 
 ## Language and favorite devices
 
-Open **Me → Settings → App language** to choose 简体中文, 繁體中文, English or 日本語, or keep the system default. The change takes effect immediately without saving the network settings. On Android 13 and later, the app and system per-app language selectors share the same preference. Device IDs, pairing codes and diagnostics from the networking engine are not translated.
+Open **Me → Settings → App language** to choose 简体中文, 繁體中文, English or 日本語, or keep the system default. The language changes immediately. On Android 13 and later, the app and system per-app language selectors share the same preference. Device IDs, pairing codes and diagnostics from the networking engine are not translated.
 
 Use **Assist** to connect, **Devices** to browse saved device IDs, or **Share** to manage local sharing and its permissions. Under **Assist → Favorites → Add**, save a device ID with an optional display name. Saved devices do not appear in recent connections until used. Session passwords are not stored in favorites.
 
 Tap the star beside a recent device ID to keep it at the top of the list. Clearing recent devices keeps favorites; removing a device explicitly removes its favorite as well. Temporary pairing codes cannot be favorited.
+
+## Remote controls and live settings
+
+In a connected session, tap the status pill, then the actions button to open the control panel. It docks on the right in landscape and at the bottom in portrait. Quality chips send only the selected parameter. The optional key tray includes common keys, combinations, F1–F12 and navigation keys; it is unavailable in view-only mode.
+
+Settings do not have a Save step. Switches and choices are applied immediately; network text and bitrate changes are briefly debounced. Rejected engine writes restore the affected setting and show an error. `LOGO.png` in the repository root is the source for the launcher icon and the logo on the Me page.
 
 ## Appearance and architecture
 
