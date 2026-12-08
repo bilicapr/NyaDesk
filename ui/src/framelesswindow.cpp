@@ -7,6 +7,7 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QSize>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 
@@ -54,6 +55,41 @@ public:
 private:
     HWND m_hwnd;
 };
+
+// Windows 11 draws a 1px DWM outline around a WS_THICKFRAME window. The
+// documented DWMWA_COLOR_NONE value is supposed to hide it, but builds that
+// also let WM_NCCALCSIZE swallow the whole non-client area ignore that value
+// and keep the grey ring around the light UI. Painting the outline in the
+// window background colour hides it just as well on those builds, and the
+// rounded corners and the drop shadow survive either way.
+void applyDwmFrameAttributes(HWND hwnd) {
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_NCRENDERING_POLICY
+#define DWMWA_NCRENDERING_POLICY 2
+#endif
+#ifndef DWMNCRP_DISABLED
+#define DWMNCRP_DISABLED 1
+#endif
+    const DWORD preference = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference, sizeof(preference));
+    const DWORD borderColor = RGB(0xff, 0xff, 0xff);
+    const HRESULT borderResult =
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+    if (FAILED(borderResult)) {
+        // Windows builds that predate the border colour attribute still draw
+        // the frame; turning off non-client rendering removes it (the drop
+        // shadow goes with it).
+        const DWORD ncPolicy = DWMNCRP_DISABLED;
+        DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+        qWarning() << "DWMWA_BORDER_COLOR failed," << Qt::hex << borderResult
+                   << "- disabled non-client rendering instead";
+    }
+}
 } // namespace
 #endif
 
@@ -147,6 +183,12 @@ void FramelessWindow::changeEvent(QEvent *event) {
             isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
             QColor(0x3c, 0x40, 0x48), 13));
     }
+#ifdef Q_OS_WIN
+    // Maximising and restoring rebuilds the DWM frame, which drops the
+    // attributes set in showEvent.
+    if (event->type() == QEvent::WindowStateChange && m_dwmRounded)
+        applyDwmFrameAttributes(reinterpret_cast<HWND>(winId()));
+#endif
     QMainWindow::changeEvent(event);
 }
 
@@ -166,40 +208,16 @@ void FramelessWindow::showEvent(QShowEvent *event) {
         SetWindowLongPtr(hwnd, GWL_STYLE, style);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-        // Ask DWM for the standard Windows 11 corner rounding.
-#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
-#define DWMWA_WINDOW_CORNER_PREFERENCE 33
-#endif
-        const DWORD preference = 2; // DWMWCP_ROUND
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference,
-                              sizeof(preference));
-        // A thick-framed window also gets the DWM border line drawn around it,
-        // which shows up as a grey 1px ring against the light UI. Suppress it;
-        // the rounded corners and the shadow stay.
-#ifndef DWMWA_BORDER_COLOR
-#define DWMWA_BORDER_COLOR 34
-#endif
-#ifndef DWMWA_COLOR_NONE
-#define DWMWA_COLOR_NONE 0xFFFFFFFE
-#endif
-#ifndef DWMWA_NCRENDERING_POLICY
-#define DWMWA_NCRENDERING_POLICY 2
-#endif
-#ifndef DWMNCRP_DISABLED
-#define DWMNCRP_DISABLED 1
-#endif
-        const DWORD borderColor = DWMWA_COLOR_NONE;
-        const HRESULT borderResult =
-            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
-        if (FAILED(borderResult)) {
-            // Windows builds that predate the border-colour attribute still draw
-            // the 1px frame; turning off non-client rendering removes it (the
-            // drop shadow goes with it).
-            const DWORD ncPolicy = DWMNCRP_DISABLED;
-            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
-            qWarning() << "DWMWA_BORDER_COLOR failed," << Qt::hex << borderResult
-                       << "- disabled non-client rendering instead";
-        }
+        // Ask DWM for the standard Windows 11 corner rounding and keep the
+        // frame outline invisible.
+        applyDwmFrameAttributes(hwnd);
+        // Qt re-applies its own geometry right after the first show, which
+        // rebuilds the DWM frame and drops the attributes just set. Re-apply
+        // once the event loop is running so the frame that is actually on
+        // screen carries them.
+        QTimer::singleShot(0, this, [this] {
+            applyDwmFrameAttributes(reinterpret_cast<HWND>(winId()));
+        });
         if (!m_nativeFilter) {
             m_nativeFilter = new FramelessNativeFilter(hwnd);
             qApp->installNativeEventFilter(m_nativeFilter);
