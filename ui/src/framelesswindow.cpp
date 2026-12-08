@@ -182,8 +182,24 @@ void FramelessWindow::showEvent(QShowEvent *event) {
 #ifndef DWMWA_COLOR_NONE
 #define DWMWA_COLOR_NONE 0xFFFFFFFE
 #endif
+#ifndef DWMWA_NCRENDERING_POLICY
+#define DWMWA_NCRENDERING_POLICY 2
+#endif
+#ifndef DWMNCRP_DISABLED
+#define DWMNCRP_DISABLED 1
+#endif
         const DWORD borderColor = DWMWA_COLOR_NONE;
-        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+        const HRESULT borderResult =
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
+        if (FAILED(borderResult)) {
+            // Windows builds that predate the border-colour attribute still draw
+            // the 1px frame; turning off non-client rendering removes it (the
+            // drop shadow goes with it).
+            const DWORD ncPolicy = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY, &ncPolicy, sizeof(ncPolicy));
+            qWarning() << "DWMWA_BORDER_COLOR failed," << Qt::hex << borderResult
+                       << "- disabled non-client rendering instead";
+        }
         if (!m_nativeFilter) {
             m_nativeFilter = new FramelessNativeFilter(hwnd);
             qApp->installNativeEventFilter(m_nativeFilter);
