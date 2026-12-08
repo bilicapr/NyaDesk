@@ -173,6 +173,17 @@ void FramelessWindow::showEvent(QShowEvent *event) {
         const DWORD preference = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &preference,
                               sizeof(preference));
+        // A thick-framed window also gets the DWM border line drawn around it,
+        // which shows up as a grey 1px ring against the light UI. Suppress it;
+        // the rounded corners and the shadow stay.
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_COLOR_NONE
+#define DWMWA_COLOR_NONE 0xFFFFFFFE
+#endif
+        const DWORD borderColor = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderColor, sizeof(borderColor));
         if (!m_nativeFilter) {
             m_nativeFilter = new FramelessNativeFilter(hwnd);
             qApp->installNativeEventFilter(m_nativeFilter);
