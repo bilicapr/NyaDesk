@@ -132,7 +132,7 @@ fun HomeScreen(
                     val rows = when (list) {
                         DeviceList.Favorites -> uiState.recentDevices.filter { it.favorite }
                         DeviceList.Recent -> uiState.recentDevices.filter { it.lastUsedMs > 0 }.sortedByDescending { it.lastUsedMs }
-                        null -> uiState.recentDevices.filter { it.target.length == 9 }
+                        null -> uiState.recentDevices.filter { it.isDeviceId }
                     }
                     if (rows.isEmpty()) item {
                         when (list) {
@@ -169,8 +169,7 @@ fun HomeScreen(
                                 val parts = buildList {
                                     val id = uiState.deviceInfo.deviceId.trim()
                                     if (id.isNotEmpty()) add(context.getString(R.string.device_id_value, id))
-                                    val code = uiState.pairingCode.trim()
-                                    if (code.isNotEmpty()) add(context.getString(R.string.pairing_code_value, code))
+                                    uiState.activePairingCode?.let { add(context.getString(R.string.pairing_code_value, it)) }
                                 }
                                 if (parts.isNotEmpty()) {
                                     clipboard.setText(AnnotatedString(parts.joinToString("\n")))
@@ -185,8 +184,7 @@ fun HomeScreen(
                             onToggleHostMode = onToggleHostMode,
                             onRefreshPairingCode = onRefreshPairingCode,
                             onCopyPairingCode = {
-                                val code = uiState.pairingCode.trim()
-                                if (code.isNotEmpty()) {
+                                uiState.activePairingCode?.let { code ->
                                     clipboard.setText(AnnotatedString(code))
                                     onCopiedFeedback(context.getString(R.string.pairing_code))
                                 }

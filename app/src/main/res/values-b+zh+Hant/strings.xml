@@ -19,14 +19,14 @@
     <string name="server_not_configured">尚未設定信令伺服器</string>
     <string name="refresh_status">重新整理狀態</string>
     <string name="control_remote">遠端控制其他裝置</string>
-    <string name="enter_target">輸入 9 碼裝置 ID 或 6 位數配對碼</string>
+    <string name="enter_target">輸入 9 碼裝置 ID 或 6 碼配對碼</string>
     <string name="target_label">裝置 ID 或配對碼</string>
-    <string name="target_example">例如 ABC DEF GHJ 或 123456</string>
+    <string name="target_example">例如 ABC DEF GHJ 或 aB1234</string>
     <string name="clear">清除</string>
-    <string name="target_hint">自動辨識 6 位數配對碼及 9 碼裝置 ID</string>
-    <string name="detected_code">已辨識為 6 位數配對碼</string>
+    <string name="target_hint">配對碼區分大小寫</string>
+    <string name="detected_code">已辨識為 6 碼配對碼</string>
     <string name="detected_id">已辨識為 9 碼裝置 ID</string>
-    <string name="invalid_target">請輸入 6 位數字或 9 個有效的 Base32 字元</string>
+    <string name="invalid_target">請輸入有效的 9 碼裝置 ID 或 6 碼配對碼（英文字母或數字）</string>
     <string name="hide_password_field">收合密碼欄</string>
     <string name="add_password">新增密碼（選填）</string>
     <string name="session_password">工作階段密碼（選填）</string>
@@ -40,7 +40,7 @@
     <string name="remove">移除</string>
     <string name="allow_remote">允許他人遠端協助</string>
     <string name="share_android">與遠端裝置分享此 Android 螢幕</string>
-    <string name="pairing_caption">配對碼（6 位數字）</string>
+    <string name="pairing_caption">臨時配對碼</string>
     <string name="expired">已過期</string>
     <string name="expires_in">剩餘 %1$s</string>
     <string name="active">有效</string>
@@ -206,4 +206,9 @@
     <string name="key_group_function">功能鍵</string>
     <string name="key_group_navigation">導覽鍵</string>
     <string name="panel_done">完成</string>
+    <string name="pairing_mode">配對碼類型</string>
+    <string name="pairing_temporary">臨時碼</string>
+    <string name="pairing_custom">自訂配對碼</string>
+    <string name="pairing_custom_hint">輸入 6 碼英文字母或數字，區分大小寫。</string>
+    <string name="pairing_pending">尚未註冊配對碼</string>
 </resources>

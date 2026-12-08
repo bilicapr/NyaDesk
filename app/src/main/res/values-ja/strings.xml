@@ -19,14 +19,14 @@
     <string name="server_not_configured">シグナリングサーバーが未設定です</string>
     <string name="refresh_status">状態を更新</string>
     <string name="control_remote">リモートデバイスを操作</string>
-    <string name="enter_target">9 文字のデバイス ID または 6 桁のペアリングコードを入力してください</string>
+    <string name="enter_target">9 文字のデバイス ID または 6 文字のペアリングコードを入力してください</string>
     <string name="target_label">デバイス ID またはペアリングコード</string>
-    <string name="target_example">例：ABC DEF GHJ または 123456</string>
+    <string name="target_example">例：ABC DEF GHJ または aB1234</string>
     <string name="clear">クリア</string>
-    <string name="target_hint">6 桁のコードと 9 文字の ID を自動判別します</string>
-    <string name="detected_code">6 桁のペアリングコードです</string>
+    <string name="target_hint">ペアリングコードは大文字と小文字を区別します</string>
+    <string name="detected_code">6 文字のペアリングコードを検出しました</string>
     <string name="detected_id">9 文字のデバイス ID です</string>
-    <string name="invalid_target">数字 6 桁または有効な Base32 文字 9 個を入力してください</string>
+    <string name="invalid_target">有効な 9 文字のデバイス ID または 6 文字のコード（半角英数字）を入力してください</string>
     <string name="hide_password_field">パスワード欄を閉じる</string>
     <string name="add_password">パスワードを追加（任意）</string>
     <string name="session_password">セッションパスワード（任意）</string>
@@ -40,7 +40,7 @@
     <string name="remove">削除</string>
     <string name="allow_remote">リモート操作を許可</string>
     <string name="share_android">この Android デバイスの画面を共有します</string>
-    <string name="pairing_caption">ペアリングコード（6 桁）</string>
+    <string name="pairing_caption">一時ペアリングコード</string>
     <string name="expired">期限切れ</string>
     <string name="expires_in">残り %1$s</string>
     <string name="active">有効</string>
@@ -206,4 +206,9 @@
     <string name="key_group_function">ファンクションキー</string>
     <string name="key_group_navigation">移動キー</string>
     <string name="panel_done">完了</string>
+    <string name="pairing_mode">ペアリングコードの種類</string>
+    <string name="pairing_temporary">一時コード</string>
+    <string name="pairing_custom">カスタムペアリングコード</string>
+    <string name="pairing_custom_hint">半角英数字 6 文字。大文字と小文字を区別します。</string>
+    <string name="pairing_pending">ペアリングコードは未登録です</string>
 </resources>

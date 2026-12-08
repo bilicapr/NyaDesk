@@ -88,7 +88,7 @@ internal fun RecentDeviceRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (device.target.length == 9) {
+            if (device.isDeviceId) {
                 IconToggleButton(checked = device.favorite, onCheckedChange = { onToggleFavorite() }) {
                     Icon(
                         imageVector = if (device.favorite) Icons.Rounded.Star else Icons.Rounded.StarBorder,
@@ -101,7 +101,7 @@ internal fun RecentDeviceRow(
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = if (device.target.length == 6) stringResource(R.string.pairing_code_value, formatPairingCode(device.target))
+                    text = if (!device.isDeviceId) stringResource(R.string.pairing_code_value, formatPairingCode(device.target))
                     else device.alias.ifBlank { device.label.ifBlank { formatDeviceId(device.target) } },
                     style = MonoTelemetry.copy(fontSize = 13.sp),
                     color = MaterialTheme.colorScheme.onSurface,

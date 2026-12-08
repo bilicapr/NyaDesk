@@ -4,11 +4,12 @@ import androidx.compose.runtime.Immutable
 import com.nyadesk.android.core.ControllerSessionState
 import com.nyadesk.android.core.DeviceInfo
 import com.nyadesk.android.core.HostSessionState
+import com.nyadesk.android.domain.devices.PairingMode
+import com.nyadesk.android.domain.devices.PairingSettings
 import com.nyadesk.android.domain.devices.RecentDevice
 import com.nyadesk.android.domain.devices.TargetInputKind
 import com.nyadesk.android.domain.devices.classifyTargetInput
 import com.nyadesk.android.domain.devices.formatDeviceId
-import com.nyadesk.android.domain.devices.normalizeTargetInput
 
 @Immutable
 data class SettingsFormState(
@@ -19,6 +20,7 @@ data class SettingsFormState(
     val allowInsecureHttp: Boolean = false,
     val autoAccept: Boolean = false,
     val allowControl: Boolean = true,
+    val pairing: PairingSettings = PairingSettings(),
     val fps: Int = 60,
     val bitrateKbps: Int = 8000,
     val resolution: String = "auto",
@@ -33,6 +35,7 @@ data class SettingsFormState(
             allowInsecureHttp = info.allowInsecureHttp,
             autoAccept = info.autoAccept,
             allowControl = info.allowControl,
+            pairing = PairingSettings(PairingMode.fromWire(info.pairingMode), info.pairingCustomCode),
             fps = info.fps.coerceIn(1, 240),
             bitrateKbps = info.bitrateKbps.coerceIn(500, 500_000),
             resolution = info.resolution.ifBlank { "auto" },
@@ -66,8 +69,9 @@ data class NyaDeskUiState(
     val targetInputKind: TargetInputKind
         get() = classifyTargetInput(connectTargetInput)
 
-    val normalizedTarget: String
-        get() = normalizeTargetInput(connectTargetInput)
+    val activePairingCode: String?
+        get() = pairingCode.takeIf { it.isNotEmpty() && serverOnline &&
+            (pairingExpiresAtMs <= 0L || pairingRemainingSec > 0L) }
 
     val formattedDeviceId: String
         get() = formatDeviceId(deviceInfo.deviceId)

@@ -73,6 +73,8 @@ class DefaultControllerSessionManagerTest {
         val sentInputs = mutableListOf<Pair<String, InputEvent>>()
         val sentControls = mutableListOf<Pair<String, ControlAction>>()
         val closedSessions = mutableListOf<String>()
+        val lookedUpCodes = mutableListOf<String>()
+        val connectRequests = mutableListOf<ConnectRequest>()
         var nextSessionId = "123456789"
         var pairingLookupDevice = "ABC234567"
 
@@ -83,10 +85,15 @@ class DefaultControllerSessionManagerTest {
         override fun notifyNetworkChanged() {}
         override suspend fun deviceInfo(): Result<DeviceInfo> = Result.success(DeviceInfo())
         override suspend fun createPairing(): Result<PairingInfo> = Result.success(PairingInfo("123456", 0L))
-        override suspend fun joinPairing(code: String, password: String?): Result<PairingLookupResult> =
-            Result.success(PairingLookupResult(deviceId = pairingLookupDevice, fingerprint = "fp"))
+        override suspend fun joinPairing(code: String, password: String?): Result<PairingLookupResult> {
+            lookedUpCodes += code
+            return Result.success(PairingLookupResult(deviceId = pairingLookupDevice, fingerprint = "fp"))
+        }
 
-        override suspend fun connect(request: ConnectRequest): Result<String> = Result.success(nextSessionId)
+        override suspend fun connect(request: ConnectRequest): Result<String> {
+            connectRequests += request
+            return Result.success(nextSessionId)
+        }
         override suspend fun acceptSession(sessionId: String, allow: SessionPermission): Result<Unit> = Result.success(Unit)
         override suspend fun rejectSession(sessionId: String, reason: String): Result<Unit> = Result.success(Unit)
         override suspend fun closeSession(sessionId: String): Result<Unit> {
@@ -134,6 +141,29 @@ class DefaultControllerSessionManagerTest {
 
         override fun release() {
             released = true
+        }
+    }
+
+    @Test
+    fun mixedCasePairingCodeReachesLookupAndSessionUnchanged() = runTest {
+        val transport = FakeNetTransport()
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = TestScope(StandardTestDispatcher(testScheduler)),
+            decoderFactory = ::FakeDecoderPort,
+        )
+        try {
+            assertTrue(manager.connectByPairingCode("Ａb1234").isFailure)
+            assertTrue(transport.lookedUpCodes.isEmpty())
+            assertTrue(manager.connectByPairingCode("aB1234", mode = ConnectRequest.MODE_VIEW).isSuccess)
+            assertEquals(listOf("aB1234"), transport.lookedUpCodes)
+            assertEquals(
+                ConnectRequest(deviceId = transport.pairingLookupDevice, pairingCode = "aB1234", mode = ConnectRequest.MODE_VIEW),
+                transport.connectRequests.single(),
+            )
+            assertEquals(transport.pairingLookupDevice, manager.state.value.peerDeviceId)
+        } finally {
+            manager.close()
         }
     }
 

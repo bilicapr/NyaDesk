@@ -1,33 +1,43 @@
 package com.nyadesk.android.domain.devices
 
-
 private const val DEVICE_ID_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
-fun normalizeTargetInput(raw: String): String =
-    raw.filterNot { it.isWhitespace() || it == '-' }.uppercase()
+internal data class ConnectionTarget(val kind: TargetInputKind, val value: String)
 
-fun classifyTargetInput(raw: String): TargetInputKind {
-    val clean = normalizeTargetInput(raw)
-    if (clean.isEmpty()) return TargetInputKind.EMPTY
-    if (clean.length == 6 && clean.all { it.isDigit() }) return TargetInputKind.PAIRING_CODE
-    if (clean.length == 9 && clean.all { it in DEVICE_ID_ALPHABET }) return TargetInputKind.DEVICE_ID
-    return TargetInputKind.INVALID
+private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'A'..'Z' || this in 'a'..'z' || this in '0'..'9'
+
+internal fun isPairingCode(value: String): Boolean = value.length == 6 && value.all { it.isAsciiLetterOrDigit() }
+
+private fun String.withoutGrouping(): String = filterNot { it.isWhitespace() || it == '-' }
+
+internal fun parseTargetInput(raw: String): ConnectionTarget? {
+    val trimmed = raw.trim()
+    // Custom codes are case-sensitive and must match the server's ASCII format exactly.
+    if (isPairingCode(trimmed)) return ConnectionTarget(TargetInputKind.PAIRING_CODE, trimmed)
+
+    val compact = trimmed.withoutGrouping()
+    // Keep accepting the grouped numeric codes displayed by older clients.
+    if (compact.length == 6 && compact.all { it in '0'..'9' }) {
+        return ConnectionTarget(TargetInputKind.PAIRING_CODE, compact)
+    }
+    if (compact.length == 9 && compact.all { it.isAsciiLetterOrDigit() }) {
+        val id = compact.uppercase()
+        if (id.all { it in DEVICE_ID_ALPHABET }) return ConnectionTarget(TargetInputKind.DEVICE_ID, id)
+    }
+    return null
 }
+
+fun classifyTargetInput(raw: String): TargetInputKind =
+    if (raw.isBlank()) TargetInputKind.EMPTY else parseTargetInput(raw)?.kind ?: TargetInputKind.INVALID
+
+/** Device IDs are case-insensitive; pairing secrets are not. */
+internal fun sameTarget(first: String, second: String): Boolean =
+    first == second || parseTargetInput(first)?.let { it == parseTargetInput(second) } == true
 
 fun formatDeviceId(deviceId: String): String {
-    val clean = normalizeTargetInput(deviceId)
-    return if (clean.length == 9) {
-        "${clean.substring(0, 3)} ${clean.substring(3, 6)} ${clean.substring(6, 9)}"
-    } else {
-        clean.ifBlank { "--- --- ---" }
-    }
+    val id = deviceId.withoutGrouping().uppercase()
+    return if (id.length == 9) id.chunked(3).joinToString(" ") else id.ifBlank { "--- --- ---" }
 }
 
-fun formatPairingCode(code: String): String {
-    val clean = code.filter { it.isDigit() }
-    return if (clean.length == 6) {
-        "${clean.substring(0, 3)} ${clean.substring(3, 6)}"
-    } else {
-        clean
-    }
-}
+fun formatPairingCode(code: String): String =
+    if (code.length == 6 && code.all { it in '0'..'9' }) code.chunked(3).joinToString(" ") else code

@@ -33,7 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +47,7 @@ import com.nyadesk.android.ui.theme.MonoTelemetry
 import com.nyadesk.android.ui.theme.NyaDeskTheme
 import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
 import com.nyadesk.android.ui.viewmodel.formatCountdown
+import com.nyadesk.android.domain.devices.PairingMode
 import com.nyadesk.android.domain.devices.formatPairingCode
 import java.util.Locale
 
@@ -61,7 +62,8 @@ internal fun AllowRemoteControlCard(
 ) {
     val extended = NyaDeskTheme.extendedColors
     val hostState = uiState.hostState
-    var revealPairingCode by rememberSaveable { mutableStateOf(true) }
+    // Reveal a reusable secret only when explicitly requested.
+    var revealPairingCode by remember(uiState.pairingCode) { mutableStateOf(false) }
 
     val hasCode = uiState.pairingCode.isNotBlank()
     val isExpired = hasCode && uiState.pairingExpiresAtMs > 0L && uiState.pairingRemainingSec <= 0L
@@ -135,12 +137,17 @@ internal fun AllowRemoteControlCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = stringResource(R.string.pairing_caption),
+                            text = stringResource(
+                                if (uiState.deviceInfo.pairingMode == PairingMode.CUSTOM.wireValue) R.string.pairing_custom
+                                else R.string.pairing_caption,
+                            ),
+                            modifier = Modifier.weight(1f).padding(end = 8.dp),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         if (hasCode) {
                             val (ttlLabel, ttlFg, ttlBg) = when {
+                                !uiState.serverOnline -> Triple(stringResource(R.string.offline), extended.warning, extended.warningContainer)
                                 isExpired -> Triple(stringResource(R.string.expired), extended.danger, extended.dangerContainer)
                                 isUrgent -> Triple(
                                     stringResource(R.string.expires_in, formatCountdown(uiState.pairingRemainingSec)),
@@ -168,6 +175,13 @@ internal fun AllowRemoteControlCard(
                         }
                     }
 
+                    if (!hasCode && uiState.serverOnline) {
+                        Text(
+                            stringResource(R.string.pairing_pending),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -198,18 +212,18 @@ internal fun AllowRemoteControlCard(
                             }
                             IconButton(
                                 onClick = onCopyPairingCode,
-                                enabled = hasCode && !isExpired,
+                                enabled = uiState.activePairingCode != null,
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
                                     contentDescription = stringResource(R.string.copy_code),
-                                    tint = if (hasCode && !isExpired) MaterialTheme.colorScheme.primary
+                                    tint = if (uiState.activePairingCode != null) MaterialTheme.colorScheme.primary
                                     else MaterialTheme.colorScheme.outline,
                                 )
                             }
                             IconButton(
                                 onClick = onRefreshPairingCode,
-                                enabled = !uiState.isRefreshingPairing,
+                                enabled = uiState.serverOnline && !uiState.isRefreshingPairing,
                             ) {
                                 if (uiState.isRefreshingPairing) {
                                     CircularProgressIndicator(

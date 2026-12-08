@@ -21,12 +21,12 @@
     <string name="control_remote">远控伙伴设备</string>
     <string name="enter_target">输入 9 位设备 ID 或 6 位配对码</string>
     <string name="target_label">设备 ID 或配对码</string>
-    <string name="target_example">例如 ABC DEF GHJ 或 123456</string>
+    <string name="target_example">例如 ABC DEF GHJ 或 aB1234</string>
     <string name="clear">清除</string>
-    <string name="target_hint">自动识别 6 位配对码和 9 位设备 ID</string>
+    <string name="target_hint">配对码区分大小写</string>
     <string name="detected_code">已识别为 6 位配对码</string>
     <string name="detected_id">已识别为 9 位设备 ID</string>
-    <string name="invalid_target">请输入 6 位数字或 9 个有效的 Base32 字符</string>
+    <string name="invalid_target">请输入有效的 9 位设备 ID 或 6 位配对码（英文字母或数字）</string>
     <string name="hide_password_field">收起密码栏</string>
     <string name="add_password">添加密码（可选）</string>
     <string name="session_password">会话密码（可选）</string>
@@ -40,7 +40,7 @@
     <string name="remove">移除</string>
     <string name="allow_remote">允许他人远程协助</string>
     <string name="share_android">将本机 Android 屏幕共享给远程设备</string>
-    <string name="pairing_caption">配对码（6 位数字）</string>
+    <string name="pairing_caption">临时配对码</string>
     <string name="expired">已过期</string>
     <string name="expires_in">剩余 %1$s</string>
     <string name="active">有效</string>
@@ -206,4 +206,9 @@
     <string name="key_group_function">功能键</string>
     <string name="key_group_navigation">导航键</string>
     <string name="panel_done">完成</string>
+    <string name="pairing_mode">配对码类型</string>
+    <string name="pairing_temporary">临时码</string>
+    <string name="pairing_custom">自定义配对码</string>
+    <string name="pairing_custom_hint">输入 6 位英文字母或数字，区分大小写。</string>
+    <string name="pairing_pending">尚未注册配对码</string>
 </resources>

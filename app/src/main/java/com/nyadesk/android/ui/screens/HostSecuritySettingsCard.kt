@@ -29,6 +29,10 @@ internal fun HostSecuritySettingsCard(form: SettingsFormState, onUpdateForm: ((S
 
         HorizontalDivider(color = extended.cardBorder)
 
+        HostPairingSettings(form.pairing) { pairing -> onUpdateForm { it.copy(pairing = pairing) } }
+
+        HorizontalDivider(color = extended.cardBorder)
+
         SettingsSwitchRow(
             title = stringResource(R.string.allow_input),
             subtitle = stringResource(R.string.allow_input_summary),

@@ -20,14 +20,14 @@
     <string name="server_not_configured">Signaling server not configured</string>
     <string name="refresh_status">Refresh status</string>
     <string name="control_remote">Control Remote Device</string>
-    <string name="enter_target">Enter a 9-char Device ID or 6-digit Pairing Code</string>
+    <string name="enter_target">Enter a 9-character device ID or a 6-character pairing code</string>
     <string name="target_label">Device ID or Pairing Code</string>
-    <string name="target_example">e.g. ABC DEF GHJ or 123456</string>
+    <string name="target_example">e.g. ABC DEF GHJ or aB1234</string>
     <string name="clear">Clear</string>
-    <string name="target_hint">Auto-detects 6-digit pairing codes and 9-character device IDs</string>
-    <string name="detected_code">Detected: 6-digit Pairing Code</string>
+    <string name="target_hint">Pairing codes are case-sensitive</string>
+    <string name="detected_code">Detected: 6-character pairing code</string>
     <string name="detected_id">Detected: 9-character Device ID</string>
-    <string name="invalid_target">Enter 6 digits or 9 valid Base32 characters</string>
+    <string name="invalid_target">Enter a valid 9-character device ID or a 6-character code (A–Z, a–z, 0–9)</string>
     <string name="hide_password_field">Hide Password</string>
     <string name="add_password">Add Optional Password</string>
     <string name="session_password">Session Password (Optional)</string>
@@ -41,7 +41,7 @@
     <string name="remove">Remove</string>
     <string name="allow_remote">Allow Remote Control</string>
     <string name="share_android">Share this Android screen as a host</string>
-    <string name="pairing_caption">PAIRING CODE (6 DIGITS)</string>
+    <string name="pairing_caption">Temporary pairing code</string>
     <string name="expired">Expired</string>
     <string name="expires_in">Expires in %1$s</string>
     <string name="active">Active</string>
@@ -207,4 +207,9 @@
     <string name="key_group_function">Function keys</string>
     <string name="key_group_navigation">Navigation</string>
     <string name="panel_done">Done</string>
+    <string name="pairing_mode">Pairing code type</string>
+    <string name="pairing_temporary">Temporary code</string>
+    <string name="pairing_custom">Custom pairing code</string>
+    <string name="pairing_custom_hint">Use exactly six ASCII letters or digits. Case matters.</string>
+    <string name="pairing_pending">No pairing code registered yet</string>
 </resources>

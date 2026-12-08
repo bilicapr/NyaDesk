@@ -118,11 +118,11 @@ internal fun ControlRemoteCard(
                     }
                 },
                 isError = inputKind == TargetInputKind.INVALID,
-                supportingText = if (inputKind == TargetInputKind.INVALID) {
-                    { Text(stringResource(R.string.invalid_target)) }
-                } else null,
+                supportingText = {
+                    Text(stringResource(if (inputKind == TargetInputKind.INVALID) R.string.invalid_target else R.string.target_hint))
+                },
                 keyboardOptions = KeyboardOptions(
-                    capitalization = KeyboardCapitalization.Characters,
+                    capitalization = KeyboardCapitalization.None,
                     autoCorrectEnabled = false,
                     imeAction = ImeAction.Go,
                 ),

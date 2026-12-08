@@ -1,6 +1,8 @@
 package com.nyadesk.android.ui.viewmodel
 
 import com.nyadesk.android.core.SettingsUpdate
+import com.nyadesk.android.domain.devices.PairingMode
+import com.nyadesk.android.domain.devices.PairingSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -28,6 +30,21 @@ class LiveSettingsEditorTest {
         assertFalse(validEndpoint("", false))
         assertTrue(validEndpoint("", true))
         assertFalse(validEndpoint("http://user:pass@example.com/", false))
+    }
+
+    @Test fun customModeAndCodeAreSentInOneDebouncedCaseSensitivePatch() = runTest {
+        val writes = mutableListOf<SettingsUpdate>()
+        val editor = LiveSettingsEditor(this, { writes += it; Result.success(Unit) }, {}, { throw it })
+        editor.edit { it.copy(pairing = PairingSettings(PairingMode.CUSTOM, "aB1")) }
+        advanceUntilIdle()
+        assertTrue(writes.isEmpty())
+        editor.edit { it.copy(pairing = PairingSettings(PairingMode.CUSTOM, "aB1234")) }
+        editor.edit { it.copy(pairing = PairingSettings(PairingMode.CUSTOM, "aB123.")) }
+        advanceUntilIdle()
+        assertTrue(writes.isEmpty())
+        editor.edit { it.copy(pairing = PairingSettings(PairingMode.CUSTOM, "aBc123")) }
+        advanceUntilIdle()
+        assertEquals(listOf(SettingsUpdate(pairingMode = "custom", pairingCustomCode = "aBc123")), writes)
     }
 
     @Test fun rejectedWriteRestoresOnlyItsOwnFieldAndIgnoresStaleReads() = runTest {

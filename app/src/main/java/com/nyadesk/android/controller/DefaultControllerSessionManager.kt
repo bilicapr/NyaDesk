@@ -14,6 +14,7 @@ import com.nyadesk.android.core.SessionPermission
 import com.nyadesk.android.core.SessionStateEvent
 import com.nyadesk.android.core.TouchInputMode
 import com.nyadesk.android.core.VideoFrame
+import com.nyadesk.android.domain.devices.isPairingCode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -152,8 +153,8 @@ class DefaultControllerSessionManager internal constructor(
         mode: String,
     ): Result<String> {
         val trimmedCode = code.trim()
-        if (trimmedCode.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Pairing code cannot be empty"))
+        if (!isPairingCode(trimmedCode)) {
+            return Result.failure(IllegalArgumentException("Expected six ASCII letters or digits in the pairing code"))
         }
 
         if (activeSessionId != null) {
@@ -162,7 +163,6 @@ class DefaultControllerSessionManager internal constructor(
 
         val preservedTouchMode = _state.value.touchMode
         _state.value = ControllerSessionState(
-            peerLabel = trimmedCode,
             connectionState = SessionStateEvent.STATE_CONNECTING,
             touchMode = preservedTouchMode,
         )

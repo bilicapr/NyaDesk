@@ -14,7 +14,6 @@ import com.nyadesk.android.core.HostSessionManager
 import com.nyadesk.android.core.InputEvent
 import com.nyadesk.android.core.NetEvent
 import com.nyadesk.android.core.NetTransport
-import com.nyadesk.android.core.SettingsUpdate
 import com.nyadesk.android.core.TouchInputMode
 import com.nyadesk.android.data.devices.DeviceHistoryStore
 import com.nyadesk.android.domain.devices.RecentDevice
@@ -22,8 +21,9 @@ import com.nyadesk.android.domain.devices.TargetInputKind
 import com.nyadesk.android.domain.devices.addFavoriteDevice
 import com.nyadesk.android.domain.devices.classifyTargetInput
 import com.nyadesk.android.domain.devices.formatDeviceId
-import com.nyadesk.android.domain.devices.normalizeTargetInput
 import com.nyadesk.android.domain.devices.orderRecentDevices
+import com.nyadesk.android.domain.devices.parseTargetInput
+import com.nyadesk.android.domain.devices.sameTarget
 import com.nyadesk.android.domain.devices.upsertRecentDevice
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -64,9 +64,14 @@ class NyaDeskViewModel(
     private val _effects = MutableSharedFlow<UiEffect>(extraBufferCapacity = 16)
     val effects: SharedFlow<UiEffect> = _effects.asSharedFlow()
 
+    // Pairing events can invalidate an in-flight device.info snapshot.
+    private var pairingRevision = 0L
+    private var deviceInfoRequest = 0L
+
     private val settings = LiveSettingsEditor(
         scope = viewModelScope,
         write = netTransport::updateSettings,
+        onApplied = { if (it.pairingMode != null) refreshDeviceInfo(silent = true) },
         render = { form -> _uiState.update { it.copy(settingsForm = form) } },
         reportFailure = { error -> emitSnackbar(text(R.string.settings_failed, error.message ?: text(R.string.unknown_error)), isError = true) },
     )
@@ -104,6 +109,7 @@ class NyaDeskViewModel(
         }
         viewModelScope.launch {
             netTransport.pairingUpdates.collect { pairing ->
+                pairingRevision++
                 applyPairingInfo(pairing.code, pairing.expiresAt)
             }
         }
@@ -169,27 +175,20 @@ class NyaDeskViewModel(
 
     fun refreshDeviceInfo(silent: Boolean = false) {
         viewModelScope.launch {
+            val request = ++deviceInfoRequest
             val revision = settings.revision
+            val pairingReadRevision = pairingRevision
             netTransport.deviceInfo()
                 .onSuccess { info ->
-                    val remaining = if (info.pairingExpiresAt > 0L) {
-                        ((info.pairingExpiresAt - System.currentTimeMillis()) / 1000L).coerceAtLeast(0L)
-                    } else {
-                        0L
-                    }
+                    if (request != deviceInfoRequest) return@onSuccess
                     settings.sync(revision, SettingsFormState.fromDeviceInfo(info))
-                    _uiState.update { state ->
-                        state.copy(
-                            deviceInfo = info,
-                            serverOnline = info.serverConnected || state.serverOnline,
-                            pairingCode = info.pairingCode.ifBlank { state.pairingCode },
-                            pairingExpiresAtMs = if (info.pairingExpiresAt > 0L) info.pairingExpiresAt else state.pairingExpiresAtMs,
-                            pairingRemainingSec = if (info.pairingExpiresAt > 0L) remaining else state.pairingRemainingSec,
-                        )
+                    if (pairingRevision == pairingReadRevision) {
+                        applyPairingInfo(info.pairingCode, info.pairingExpiresAt)
                     }
+                    _uiState.update { it.copy(deviceInfo = info) }
                 }
                 .onFailure { err ->
-                    if (!silent) {
+                    if (!silent && request == deviceInfoRequest) {
                         emitSnackbar(text(R.string.load_info_failed, err.message ?: text(R.string.unknown_error)), isError = true)
                     }
                 }
@@ -197,9 +196,8 @@ class NyaDeskViewModel(
     }
 
     fun onTargetInputChanged(value: String) {
-        // Keep formatting forgiving while preventing runaway input
-        val filtered = value.filter { it.isLetterOrDigit() || it.isWhitespace() || it == '-' }.take(15)
-        _uiState.update { it.copy(connectTargetInput = filtered) }
+        // Don't silently strip or change characters in a case-sensitive secret.
+        _uiState.update { it.copy(connectTargetInput = value.take(64)) }
     }
 
     fun onPasswordChanged(value: String) {
@@ -230,34 +228,26 @@ class NyaDeskViewModel(
         val password = (passwordOverride ?: snapshot.connectPassword).trim().ifBlank { null }
         val viewOnly = viewOnlyOverride ?: snapshot.connectViewOnly
         val mode = if (viewOnly) ConnectRequest.MODE_VIEW else ConnectRequest.MODE_CONTROL
-        val cleanTarget = normalizeTargetInput(rawTarget)
-
-        when (classifyTargetInput(cleanTarget)) {
-            TargetInputKind.EMPTY -> {
-                emitSnackbar(text(R.string.enter_target), isError = true)
-                return
-            }
-            TargetInputKind.INVALID -> {
-                emitSnackbar(text(R.string.invalid_target), isError = true)
-                return
-            }
-            TargetInputKind.PAIRING_CODE, TargetInputKind.DEVICE_ID -> Unit
+        val target = parseTargetInput(rawTarget)
+        if (target == null) {
+            emitSnackbar(text(if (rawTarget.isBlank()) R.string.enter_target else R.string.invalid_target), isError = true)
+            return
         }
 
         _uiState.update {
             it.copy(
                 isConnecting = true,
-                lastConnectTarget = cleanTarget,
+                lastConnectTarget = target.value,
                 lastConnectPassword = password.orEmpty(),
                 lastConnectViewOnly = viewOnly,
             )
         }
 
         viewModelScope.launch {
-            val result = when (classifyTargetInput(cleanTarget)) {
+            val result = when (target.kind) {
                 TargetInputKind.PAIRING_CODE -> {
                     controllerSessionManager.connectByPairingCode(
-                        code = cleanTarget,
+                        code = target.value,
                         password = password,
                         mode = mode,
                     )
@@ -265,24 +255,28 @@ class NyaDeskViewModel(
                 else -> {
                     controllerSessionManager.connect(
                         request = ConnectRequest(
-                            deviceId = cleanTarget,
+                            deviceId = target.value,
                             password = password,
                             mode = mode,
                         ),
-                        peerLabel = formatDeviceId(cleanTarget),
+                        peerLabel = formatDeviceId(target.value),
                     )
                 }
             }
 
             result.onSuccess {
-                saveRecentDevice(
-                    RecentDevice(
-                        target = cleanTarget,
-                        label = if (cleanTarget.length == 9) formatDeviceId(cleanTarget) else cleanTarget,
-                        lastUsedMs = System.currentTimeMillis(),
-                        lastMode = mode,
+                // A custom pairing code can be reused. Persist only the resolved device ID, never the secret.
+                val peer = parseTargetInput(controllerSessionManager.state.value.peerDeviceId)
+                if (peer?.kind == TargetInputKind.DEVICE_ID) {
+                    saveRecentDevice(
+                        RecentDevice(
+                            target = peer.value,
+                            label = formatDeviceId(peer.value),
+                            lastUsedMs = System.currentTimeMillis(),
+                            lastMode = mode,
+                        )
                     )
-                )
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(isConnecting = false) }
                 emitSnackbar(text(R.string.connect_failed, err.message ?: text(R.string.unknown_error)), isError = true)
@@ -312,7 +306,7 @@ class NyaDeskViewModel(
     }
 
     fun removeRecentDevice(target: String) {
-        val updated = _uiState.value.recentDevices.filterNot { it.target.equals(target, ignoreCase = true) }
+        val updated = _uiState.value.recentDevices.filterNot { sameTarget(it.target, target) }
         setRecentDevices(updated)
     }
 
@@ -326,7 +320,7 @@ class NyaDeskViewModel(
     fun setHostModeEnabled(enable: Boolean) {
         if (enable) {
             if (_uiState.value.hostState.mediaProjectionGranted) {
-                refreshPairingCode(silent = true)
+                if (_uiState.value.activePairingCode == null) refreshPairingCode(silent = true)
             } else {
                 _effects.tryEmit(UiEffect.RequestMediaProjection)
             }
@@ -342,7 +336,7 @@ class NyaDeskViewModel(
 
     fun onMediaProjectionResult(resultCode: Int, data: Intent) {
         hostSessionManager.onMediaProjectionResult(resultCode, data)
-        if (_uiState.value.pairingCode.isBlank() || _uiState.value.pairingRemainingSec <= 0L) {
+        if (_uiState.value.activePairingCode == null) {
             refreshPairingCode(silent = true)
         }
         emitSnackbar(text(R.string.capture_enabled))
@@ -358,10 +352,12 @@ class NyaDeskViewModel(
 
     fun refreshPairingCode(silent: Boolean = false) {
         viewModelScope.launch {
+            if (_uiState.value.isRefreshingPairing) return@launch
             _uiState.update { it.copy(isRefreshingPairing = true) }
             netTransport.createPairing()
-                .onSuccess { pairing ->
-                    applyPairingInfo(pairing.code, pairing.expiresAt)
+                .onSuccess {
+                    // Use pairing.updated (or a fresh snapshot), not a response that may predate a change of mode.
+                    refreshDeviceInfo(silent = true)
                     if (!silent) {
                         emitSnackbar(text(R.string.code_refreshed))
                     }
@@ -505,7 +501,7 @@ class NyaDeskViewModel(
     fun toggleFavorite(target: String) {
         if (classifyTargetInput(target) != TargetInputKind.DEVICE_ID) return
         setRecentDevices(orderRecentDevices(_uiState.value.recentDevices.map {
-            if (it.target == target) it.copy(favorite = !it.favorite) else it
+            if (sameTarget(it.target, target)) it.copy(favorite = !it.favorite) else it
         }.filter { it.favorite || it.lastUsedMs > 0 }))
     }
 

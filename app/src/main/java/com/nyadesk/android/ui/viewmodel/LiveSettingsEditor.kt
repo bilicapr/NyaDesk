@@ -1,6 +1,7 @@
 package com.nyadesk.android.ui.viewmodel
 
 import com.nyadesk.android.core.SettingsUpdate
+import com.nyadesk.android.domain.devices.isPairingCode
 import java.net.URI
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -30,6 +31,13 @@ private val fields = listOf(
     field(SettingsFormState::relayUrl, { copy(relayUrl = it) }, { SettingsUpdate(relayUrl = it.trim().trimEnd('/')) }, 500, { validEndpoint(it.relayUrl, true) }),
     field(SettingsFormState::stunServersText, { copy(stunServersText = it) }, { SettingsUpdate(stun = it.lineSequence().map(String::trim).filter(String::isNotEmpty).toList()) }, 500),
     field(SettingsFormState::bitrateKbps, { copy(bitrateKbps = it) }, { SettingsUpdate(bitrateKbps = it) }, 200),
+    field(
+        SettingsFormState::pairing,
+        { copy(pairing = it) },
+        { SettingsUpdate(pairingMode = it.mode.wireValue, pairingCustomCode = it.customCode.takeIf(::isPairingCode).orEmpty()) },
+        debounceMs = 400,
+        valid = { it.pairing.canApply },
+    ),
     field(SettingsFormState::autoAccept, { copy(autoAccept = it) }, { SettingsUpdate(autoAccept = it) }),
     field(SettingsFormState::allowControl, { copy(allowControl = it) }, { SettingsUpdate(allowControl = it) }),
     field(SettingsFormState::enableRelay, { copy(enableRelay = it) }, { SettingsUpdate(enableRelay = it) }),
@@ -45,6 +53,7 @@ internal class LiveSettingsEditor(
     private val write: suspend (SettingsUpdate) -> Result<Unit>,
     private val render: (Form) -> Unit,
     private val reportFailure: (Throwable) -> Unit,
+    private val onApplied: (SettingsUpdate) -> Unit = {},
 ) {
     private var confirmed = Form()
     private var draft = Form()
@@ -76,7 +85,8 @@ internal class LiveSettingsEditor(
                 delay(field.debounceMs)
                 writes.withLock {
                     if (pending[field] != token) return@withLock
-                    val result = write(field.patch(next))
+                    val patch = field.patch(next)
+                    val result = write(patch)
                     revision++ // invalidate engine reads that started before this write completed
                     if (result.isSuccess) confirmed = field.copyFrom(confirmed, next)
                     if (pending[field] == token) {
@@ -87,6 +97,7 @@ internal class LiveSettingsEditor(
                             reportFailure(result.exceptionOrNull()!!)
                         }
                     }
+                    if (result.isSuccess) onApplied(patch)
                 }
             }
         }
