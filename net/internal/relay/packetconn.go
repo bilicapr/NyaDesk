@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -20,6 +22,7 @@ import (
 const (
 	maxRelayPacket = 4096
 	readQueueCap   = 256
+	relayStatEvery = 2 * time.Second
 )
 
 type relayAddr string
@@ -37,6 +40,10 @@ func (timeoutError) Temporary() bool { return true }
 // suitable for quic.Transport. All QUIC packets remain end-to-end encrypted.
 type PacketConn struct {
 	conn       *websocket.Conn
+	log        *slog.Logger
+	sessionID  string
+	role       string
+	peerRole   string
 	local      net.Addr
 	remote     net.Addr
 	ctx        context.Context
@@ -49,16 +56,60 @@ type PacketConn struct {
 	readDL     time.Time
 	writeDL    time.Time
 	readWake   chan struct{}
+
+	// Aggregated write counters: one log line per relayStatEvery-ish window
+	// instead of one per QUIC datagram.
+	wrAttempts atomic.Uint64
+	wrBytes    atomic.Uint64
+	wrErrors   atomic.Uint64
+	wrUsSum    atomic.Uint64
+	wrUsMax    atomic.Uint64
+}
+
+func componentLogger() *slog.Logger { return slog.Default().With("component", "relay") }
+
+func (p *PacketConn) logger() *slog.Logger {
+	if p != nil && p.log != nil {
+		return p.log
+	}
+	return componentLogger()
+}
+
+func tokenPrefix(token string) string {
+	if len(token) <= 4 {
+		return ""
+	}
+	return token[:4]
+}
+
+// relayHost keeps only scheme+host so a configured relay base path or query is
+// never mistaken for a secret in diagnostics.
+func relayHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // Dial connects to <baseURL>/v1/relay?session_id=...&role=...&peer=... using
 // Bearer token authentication and returns a PacketConn plus the synthetic remote address.
-func Dial(ctx context.Context, httpClient *http.Client, baseURL, token, sessionID, role, peerID string) (*PacketConn, net.Addr, error) {
+func Dial(ctx context.Context, httpClient *http.Client, baseURL, token, sessionID, role, peerID string, logs ...*slog.Logger) (*PacketConn, net.Addr, error) {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "relay")
+	}
+	log = log.With("session_id", sessionID, "role", role, "peer", peerID)
+	start := time.Now()
 	if baseURL == "" || token == "" || sessionID == "" {
+		log.Warn("relay dial rejected", "reason", "missing relay parameters", "has_base_url", baseURL != "",
+			"has_token", token != "", "has_session", sessionID != "")
 		return nil, nil, errors.New("missing relay parameters")
 	}
 	u := strings.TrimRight(baseURL, "/") + "/v1/relay?session_id=" + url.QueryEscape(sessionID) +
 		"&role=" + url.QueryEscape(role) + "&peer=" + url.QueryEscape(peerID)
+	log.Info("relay websocket dialing", "endpoint", relayHost(baseURL),
+		"token_prefix", tokenPrefix(token), "token_len", len(token))
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(dialCtx, u, &websocket.DialOptions{
@@ -66,6 +117,9 @@ func Dial(ctx context.Context, httpClient *http.Client, baseURL, token, sessionI
 		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
 	})
 	if err != nil {
+		log.Warn("relay websocket dial failed", "endpoint", relayHost(baseURL),
+			"elapsed_ms", time.Since(start).Milliseconds(), "close_code", int(websocket.CloseStatus(err)),
+			"error", err)
 		return nil, nil, err
 	}
 	conn.SetReadLimit(maxRelayPacket)
@@ -75,29 +129,60 @@ func Dial(ctx context.Context, httpClient *http.Client, baseURL, token, sessionI
 		peerRole = "client"
 	}
 	pc := &PacketConn{
-		conn:     conn,
-		local:    relayAddr("relay://" + sessionID + "/" + role),
-		remote:   relayAddr("relay://" + sessionID + "/" + peerRole),
-		ctx:      pctx,
-		cancel:   pcancel,
-		incoming: make(chan []byte, readQueueCap),
-		closed:   make(chan struct{}),
-		readWake: make(chan struct{}, 1),
+		conn:      conn,
+		log:       log,
+		sessionID: sessionID,
+		role:      role,
+		peerRole:  peerRole,
+		local:     relayAddr("relay://" + sessionID + "/" + role),
+		remote:    relayAddr("relay://" + sessionID + "/" + peerRole),
+		ctx:       pctx,
+		cancel:    pcancel,
+		incoming:  make(chan []byte, readQueueCap),
+		closed:    make(chan struct{}),
+		readWake:  make(chan struct{}, 1),
 	}
+	log.Info("relay websocket connected", "endpoint", relayHost(baseURL),
+		"local", pc.local.String(), "remote", pc.remote.String(),
+		"elapsed_ms", time.Since(start).Milliseconds())
 	go pc.readLoop()
 	return pc, pc.remote, nil
 }
 
 func (p *PacketConn) readLoop() {
+	log := p.logger()
+	start := time.Now()
+	var packets, bytes, drops, ignored uint64
+	lastStat := time.Now()
 	defer p.Close()
+	stat := func() {
+		now := time.Now()
+		if now.Sub(lastStat) < relayStatEvery {
+			return
+		}
+		if packets > 0 || drops > 0 || ignored > 0 {
+			log.Info("relay rx summary", "packets", packets, "bytes", bytes, "drops", drops,
+				"ignored", ignored, "interval_ms", now.Sub(lastStat).Milliseconds())
+		}
+		packets, bytes, drops, ignored = 0, 0, 0, 0
+		lastStat = now
+	}
 	for {
 		typ, data, err := p.conn.Read(p.ctx)
 		if err != nil {
+			log.Warn("relay websocket read ended", "error", err,
+				"close_code", int(websocket.CloseStatus(err)),
+				"packets", packets, "bytes", bytes, "drops", drops,
+				"session_age_ms", time.Since(start).Milliseconds())
 			return
 		}
 		if typ != websocket.MessageBinary || len(data) == 0 {
+			ignored++
+			stat()
 			continue
 		}
+		packets++
+		bytes += uint64(len(data))
 		select {
 		case p.incoming <- data:
 		case <-p.closed:
@@ -105,7 +190,9 @@ func (p *PacketConn) readLoop() {
 		default:
 			// UDP-like semantics: drop oldest or incoming packet when receive queue overflows
 			// rather than deadlocking the WebSocket reader.
+			drops++
 		}
+		stat()
 	}
 }
 
@@ -174,9 +261,38 @@ func (p *PacketConn) WriteTo(buf []byte, _ net.Addr) (int, error) {
 	// relay session instead of just dropping a packet. Close() stays the only
 	// interrupt source; quic-go's own PTO and the session write timeout
 	// (session.go) are responsible for convergence.
+	t0 := time.Now()
 	p.writeMu.Lock()
 	err := p.conn.Write(p.ctx, websocket.MessageBinary, buf)
 	p.writeMu.Unlock()
+	us := uint64(time.Since(t0).Microseconds())
+	attempts := p.wrAttempts.Add(1)
+	if err == nil {
+		p.wrBytes.Add(uint64(len(buf)))
+		p.wrUsSum.Add(us)
+		for {
+			cur := p.wrUsMax.Load()
+			if us <= cur || p.wrUsMax.CompareAndSwap(cur, us) {
+				break
+			}
+		}
+	} else {
+		p.wrErrors.Add(1)
+	}
+	if attempts%200 == 0 {
+		total := attempts
+		errs := p.wrErrors.Load()
+		writes := total - errs
+		sum := p.wrUsSum.Load()
+		avgMs := 0.0
+		if writes > 0 {
+			avgMs = float64(sum) / float64(writes) / 1000.0
+		}
+		p.logger().Info("relay tx summary", "writes", writes, "attempts", total,
+			"errors", errs, "bytes", p.wrBytes.Load(),
+			"avg_ms", avgMs, "max_ms", float64(p.wrUsMax.Load())/1000.0,
+			"last_write_ms", float64(us)/1000.0, "last_bytes", len(buf))
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return 0, timeoutError{}
@@ -194,6 +310,14 @@ func (p *PacketConn) WriteTo(buf []byte, _ net.Addr) (int, error) {
 
 func (p *PacketConn) Close() error {
 	p.closeOnce.Do(func() {
+		select {
+		case <-p.closed:
+		default:
+			p.logger().Info("relay closed", "session_id", p.sessionID, "role", p.role,
+				"remote", p.remote.String(), "attempts", p.wrAttempts.Load(),
+				"bytes", p.wrBytes.Load(), "errors", p.wrErrors.Load(),
+				"max_write_ms", float64(p.wrUsMax.Load())/1000.0)
+		}
 		close(p.closed)
 		p.cancel()
 		_ = p.conn.CloseNow()

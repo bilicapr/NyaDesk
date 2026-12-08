@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net"
 	"strconv"
@@ -67,6 +68,8 @@ type controlMessage struct {
 type Session struct {
 	Conn          *quic.Conn
 	Permission    Permission
+	log           *slog.Logger
+	sessionID     string
 	client        bool
 	binInput      bool
 	deflateCtrl   bool
@@ -78,6 +81,13 @@ type Session struct {
 	controlMu     sync.Mutex
 	onClose       func()
 	closeOnce     sync.Once
+}
+
+func (s *Session) logger() *slog.Logger {
+	if s != nil && s.log != nil {
+		return s.log
+	}
+	return componentLogger()
 }
 
 // SetCleanup registers an optional callback invoked when the session is closed
@@ -118,45 +128,66 @@ func (e *expected) Accept(ctx context.Context) (handshake, error) {
 	}
 }
 
-func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, viewOnly bool) (*Session, error) {
-	stream, err := c.OpenStreamSync(ctx)
-	if err != nil {
+func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, viewOnly bool, logs ...*slog.Logger) (*Session, error) {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "quicx")
+	}
+	log = log.With("session_id", id, "role", "ui")
+	start := time.Now()
+	log.Info("quic authorization started", "remote", c.RemoteAddr().String(),
+		"has_password", password != "", "password_len", len(password), "view_only", viewOnly,
+		"quic_version", c.ConnectionState().Version.String(),
+		"tls_version", tlsVersionName(c.ConnectionState().TLS.Version))
+	fail := func(stage string, err error) (*Session, error) {
+		log.Warn("quic authorization failed", "stage", stage, "error", err,
+			"elapsed_ms", time.Since(start).Milliseconds())
 		return nil, err
 	}
+	stream, err := c.OpenStreamSync(ctx)
+	if err != nil {
+		return fail("open control stream", err)
+	}
 	if stream.StreamID() != 0 {
-		return nil, ErrAuth
+		return fail("control stream id", ErrAuth)
 	}
 	stream.SetDeadline(time.Now().Add(streamTimeout))
 	if err := writeJSON(stream, controlMessage{Type: "auth", SessionID: id, Password: password, Caps: supportedCaps}); err != nil {
-		return nil, err
+		return fail("write auth request", err)
 	}
+	log.Debug("quic auth request sent", "caps", supportedCaps)
 	r := lineReader(stream)
 	var reply controlMessage
 	if err := readJSON(r, &reply); err != nil {
-		return nil, err
+		return fail("read auth reply", err)
 	}
 	if reply.Type != "auth_ok" || reply.Permission == nil || !reply.Permission.View {
-		return nil, ErrAuth
+		return fail("auth reply rejected", ErrAuth)
 	}
 	stream.SetDeadline(time.Time{})
 	s := &Session{
 		Conn:        c,
 		Permission:  *reply.Permission,
+		log:         log,
+		sessionID:   id,
 		client:      true,
 		binInput:    hasCap(reply.Caps, capBinInput),
 		deflateCtrl: hasCap(reply.Caps, capDeflateCtrl),
 		control:     stream,
 		reader:      r,
 	}
+	log.Info("quic authorization accepted", "permission_view", reply.Permission.View,
+		"permission_control", reply.Permission.Control, "caps", reply.Caps,
+		"elapsed_ms", time.Since(start).Milliseconds())
 	video, err := c.OpenStreamSync(ctx)
 	if err != nil {
-		return nil, err
+		return fail("open video stream", err)
 	}
 	if video.StreamID() != 4 {
-		return nil, ErrAuth
+		return fail("video stream id", ErrAuth)
 	}
 	if err := video.Close(); err != nil {
-		return nil, err
+		return fail("close video stream send side", err)
 	}
 	s.video = video
 	if viewOnly {
@@ -165,19 +196,42 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 	if s.Permission.Control {
 		input, err := c.OpenStreamSync(ctx)
 		if err != nil {
-			return nil, err
+			return fail("open input stream", err)
 		}
 		if input.StreamID() != 8 {
-			return nil, ErrAuth
+			return fail("input stream id", ErrAuth)
 		}
 		s.input = input
 	}
+	log.Info("quic session ready", "permission_view", s.Permission.View,
+		"permission_control", s.Permission.Control, "caps", reply.Caps,
+		"elapsed_ms", time.Since(start).Milliseconds())
 	return s, nil
 }
 
-func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedPassword string) (*Session, error) {
+func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedPassword string, logs ...*slog.Logger) (*Session, error) {
+	log := componentLogger()
+	if len(logs) > 0 && logs[0] != nil {
+		log = logs[0].With("component", "quicx")
+	}
+	log = log.With("session_id", h.request.SessionID, "role", "host")
+	start := time.Now()
+	log.Info("quic authorization started", "remote", h.conn.RemoteAddr().String(),
+		"request_caps", h.request.Caps, "has_password", h.request.Password != "",
+		"password_len", len(h.request.Password), "password_required", expectedPassword != "",
+		"allow_view", allow.View, "allow_control", allow.Control)
+	fail := func(stage string, err error) (*Session, error) {
+		log.Warn("quic authorization failed", "stage", stage, "error", err,
+			"elapsed_ms", time.Since(start).Milliseconds())
+		return nil, err
+	}
 	h.stream.SetWriteDeadline(time.Now().Add(streamTimeout))
 	if !allow.View || (expectedPassword != "" && subtle.ConstantTimeCompare([]byte(h.request.Password), []byte(expectedPassword)) != 1) {
+		reason := "permission rejected"
+		if allow.View && expectedPassword != "" {
+			reason = "password mismatch"
+		}
+		log.Warn("quic authorization rejected", "reason", reason)
 		if err := writeJSON(h.stream, controlMessage{Type: "auth_fail", Reason: "permission or password rejected"}); err == nil {
 			// Give the reliable stream a chance to deliver the rejection before the application closes QUIC.
 			h.stream.Close()
@@ -188,40 +242,52 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 			case <-h.conn.Context().Done():
 			case <-timer.C:
 			}
+		} else {
+			log.Debug("quic auth rejection write failed", "error", err)
 		}
 		return nil, ErrAuth
 	}
 	negotiated := intersectCaps(h.request.Caps)
 	if err := writeJSON(h.stream, controlMessage{Type: "auth_ok", Permission: &allow, Caps: negotiated}); err != nil {
-		return nil, err
+		return fail("write auth reply", err)
 	}
 	h.stream.SetWriteDeadline(time.Time{})
+	log.Info("quic authorization accepted", "permission_view", allow.View,
+		"permission_control", allow.Control, "caps", negotiated)
 	video, err := h.conn.AcceptStream(ctx)
 	if err != nil {
-		return nil, err
+		return fail("accept video stream", err)
 	}
 	if video.StreamID() != 4 {
-		return nil, ErrAuth
+		return fail("video stream id", ErrAuth)
 	}
 	// Stream 4 opens with an empty client FIN. Its reverse direction carries video.
 	video.SetReadDeadline(time.Now().Add(streamTimeout))
 	var unexpected [1]byte
 	if n, err := video.Read(unexpected[:]); n != 0 || err != io.EOF {
-		return nil, ErrAuth
+		return fail("video stream FIN", ErrAuth)
 	}
-	return &Session{
+	s := &Session{
 		Conn:        h.conn,
 		Permission:  allow,
+		log:         log,
+		sessionID:   h.request.SessionID,
 		binInput:    hasCap(negotiated, capBinInput),
 		deflateCtrl: hasCap(negotiated, capDeflateCtrl),
 		control:     h.stream,
 		reader:      h.reader,
 		video:       video,
-	}, nil
+	}
+	log.Info("quic session ready", "permission_view", s.Permission.View,
+		"permission_control", s.Permission.Control, "caps", negotiated,
+		"elapsed_ms", time.Since(start).Milliseconds())
+	return s, nil
 }
 
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
+		s.logger().Info("quic session closing", "session_id", s.sessionID, "reason", "session closed",
+			"role", s.roleName(), "remote", s.Conn.RemoteAddr().String())
 		s.Conn.CloseWithError(0, "session closed")
 		if s.onClose != nil {
 			s.onClose()
@@ -231,11 +297,20 @@ func (s *Session) Close() {
 
 func (s *Session) CloseFailure(reason string) {
 	s.closeOnce.Do(func() {
+		s.logger().Info("quic session closing", "session_id", s.sessionID, "reason", reason,
+			"role", s.roleName(), "remote", s.Conn.RemoteAddr().String())
 		s.Conn.CloseWithError(1, reason)
 		if s.onClose != nil {
 			s.onClose()
 		}
 	})
+}
+
+func (s *Session) roleName() string {
+	if s.client {
+		return "ui"
+	}
+	return "host"
 }
 
 func (s *Session) WriteVideo(data []byte) error {

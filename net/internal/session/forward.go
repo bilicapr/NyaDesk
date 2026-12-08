@@ -2,10 +2,13 @@ package session
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -13,6 +16,18 @@ import (
 	"nyadesk/net/internal/ipc"
 	"nyadesk/net/internal/quicx"
 )
+
+// tlsVersionName renders a TLS version for connection diagnostics.
+func tlsVersionName(v uint16) string {
+	switch v {
+	case tls.VersionTLS13:
+		return "TLS1.3"
+	case tls.VersionTLS12:
+		return "TLS1.2"
+	default:
+		return fmt.Sprintf("0x%04x", v)
+	}
+}
 
 type inputFrame struct {
 	SessionID string          `json:"session_id"`
@@ -178,6 +193,7 @@ func (m *Manager) requestHostIDR(e *entry) {
 	}
 	e.lastIDRSent = now
 	e.idrMu.Unlock()
+	m.log.Debug("requesting keyframe from host", "session_id", e.id, "reason", "encoder recovery")
 	m.sink.Event(ipc.Host, "session.control", map[string]any{
 		"session_id": e.id,
 		"action":     "force_idr",
@@ -194,6 +210,10 @@ func (m *Manager) emitImmediateCongestion(e *entry) {
 	e.lastFBNotify = now
 	e.idrMu.Unlock()
 	rttMs := float64(e.lastRTTUs.Load()) / 1000.0
+	m.log.Debug("abr immediate congestion feedback", "session_id", e.id,
+		"cause", "video_queue_full", "video_queue_len", len(e.video),
+		"host_dropped", e.hostDropped.Load(), "rtt_ms", math.Round(rttMs*10)/10,
+		"congested", true, "write_ms", 0)
 	m.sink.Event(ipc.Host, "session.net_feedback", netFeedbackEvent{
 		SessionID:     e.id,
 		RTTMs:         math.Round(rttMs*10) / 10,
@@ -244,7 +264,7 @@ func (m *Manager) VideoDropped(role string, data []byte) {
 
 func (m *Manager) connected(e *entry, link *quicx.Session) {
 	m.mu.Lock()
-	if !m.move(e, Connected, nil) {
+	if !m.move(e, Connected, nil, "authorization succeeded") {
 		m.mu.Unlock()
 		return
 	}
@@ -274,6 +294,8 @@ func (m *Manager) connected(e *entry, link *quicx.Session) {
 func contextError(link *quicx.Session) error { return context.Cause(link.Conn.Context()) }
 
 func (m *Manager) linkEnded(e *entry, err error) {
+	m.log.Info("quic link ended", "session_id", e.id, "role", e.role,
+		"transport", e.transport, "addr", e.addr, "error", err)
 	var app *quic.ApplicationError
 	if err == nil || (errors.As(err, &app) && app.ErrorCode == 0) {
 		m.finish(e, nil)
@@ -298,12 +320,33 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 		vidBytes   atomic.Uint64
 		writeUsSum atomic.Uint64
 		writeUsMax atomic.Uint64
+		writeMaxAt atomic.Int64
 	)
 	m.workers.Go(func() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		idleLogged := false
+		ticks := 0
+		prevRemote := link.Conn.RemoteAddr().String()
 		var prevDropped uint64
+		linkStats := func(totalDropped uint64, qLen int, rttMs float64) {
+			if cur := link.Conn.RemoteAddr().String(); cur != prevRemote {
+				m.log.Info("quic connection migrated", "session_id", e.id, "role", e.role,
+					"transport", e.transport, "from", prevRemote, "to", cur)
+				prevRemote = cur
+			}
+			if ticks%10 != 0 {
+				return
+			}
+			st := link.Conn.ConnectionState()
+			m.log.Info("quic connection stats", "session_id", e.id, "role", e.role,
+				"transport", e.transport, "remote_addr", prevRemote,
+				"quic_version", st.Version.String(),
+				"tls_version", tlsVersionName(st.TLS.Version),
+				"used_0rtt", st.Used0RTT, "gso", st.GSO,
+				"rtt_ms", math.Round(rttMs*10)/10,
+				"video_queue_len", qLen, "host_dropped", totalDropped)
+		}
 		for {
 			select {
 			case <-e.ctx.Done():
@@ -311,10 +354,12 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 			case <-link.Conn.Context().Done():
 				return
 			case <-ticker.C:
+				ticks++
 				frames := vidFrames.Swap(0)
 				bytes := vidBytes.Swap(0)
 				wSum := writeUsSum.Swap(0)
 				wMax := writeUsMax.Swap(0)
+				maxAt := writeMaxAt.Swap(0)
 				totalDropped := e.hostDropped.Load()
 				droppedDelta := totalDropped - prevDropped
 				prevDropped = totalDropped
@@ -325,10 +370,29 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				}
 				maxMs := float64(wMax) / 1000.0
 				rttMs := float64(e.lastRTTUs.Load()) / 1000.0
+				congested := avgMs > 25.0 || maxMs > 80.0 || qLen >= 3 || droppedDelta > 0
+				causes := make([]string, 0, 4)
+				if avgMs > 25.0 {
+					causes = append(causes, "avg_write_ms")
+				}
+				if maxMs > 80.0 {
+					causes = append(causes, "max_write_ms")
+				}
+				if qLen >= 3 {
+					causes = append(causes, "video_queue_len")
+				}
+				if droppedDelta > 0 {
+					causes = append(causes, "dropped_frames")
+				}
+				congestionCause := "none"
+				if len(causes) > 0 {
+					congestionCause = strings.Join(causes, ",")
+				}
 
 				// Emit structured ABR / congestion feedback to Host per locked contract #13.
+				abrSent := false
 				if e.role == ipc.Host && (frames > 0 || droppedDelta > 0 || qLen > 0) {
-					congested := avgMs > 25.0 || maxMs > 80.0 || qLen >= 3 || droppedDelta > 0
+					abrSent = true
 					m.sink.Event(ipc.Host, "session.net_feedback", netFeedbackEvent{
 						SessionID:     e.id,
 						RTTMs:         math.Round(rttMs*10) / 10,
@@ -341,11 +405,16 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 
 				if frames == 0 {
 					if idleLogged {
+						linkStats(totalDropped, qLen, rttMs)
 						continue
 					}
 					idleLogged = true
 				} else {
 					idleLogged = false
+				}
+				maxWriteAt := ""
+				if maxAt > 0 {
+					maxWriteAt = time.UnixMilli(maxAt).Format(time.RFC3339Nano)
 				}
 				m.log.Info("[NET-PERF]",
 					"session_id", e.id,
@@ -359,7 +428,16 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 					"rtt_ms", math.Round(rttMs*10)/10,
 					"quic_wr_avg_ms", math.Round(avgMs*10)/10,
 					"quic_wr_max_ms", math.Round(maxMs*10)/10,
+					"quic_wr_max_at", maxWriteAt,
+					"abr_avg_ms", math.Round(avgMs*10)/10,
+					"abr_max_ms", math.Round(maxMs*10)/10,
+					"abr_q_len", qLen,
+					"abr_dropped_delta", droppedDelta,
+					"abr_congested", congested,
+					"abr_cause", congestionCause,
+					"abr_feedback_sent", abrSent,
 				)
+				linkStats(totalDropped, qLen, rttMs)
 			}
 		}
 	})
@@ -399,12 +477,17 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				err := link.WriteVideo(data)
 				if err == nil {
 					us := uint64(time.Since(t0).Microseconds())
+					nowMs := time.Now().UnixMilli()
 					vidFrames.Add(1)
 					vidBytes.Add(uint64(len(data)))
 					writeUsSum.Add(us)
 					for {
 						cur := writeUsMax.Load()
-						if us <= cur || writeUsMax.CompareAndSwap(cur, us) {
+						if us <= cur {
+							break
+						}
+						if writeUsMax.CompareAndSwap(cur, us) {
+							writeMaxAt.Store(nowMs)
 							break
 						}
 					}
