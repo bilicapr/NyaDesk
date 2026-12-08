@@ -36,7 +36,9 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install qtbase qtsvg qttools ninja
-          printf 'CMAKE_PREFIX_PATH=%s:%s:%s\n' "$(brew --prefix qtbase)" "$(brew --prefix qtsvg)" "$(brew --prefix qttools)" >> "$GITHUB_ENV"
+          # Qt restricts component lookup to the base kit and explicit Qt prefixes.
+          printf 'CMAKE_PREFIX_PATH=%s\nQT_ADDITIONAL_PACKAGES_PREFIX_PATH=%s:%s\n' \
+            "$(brew --prefix qtbase)" "$(brew --prefix qtsvg)" "$(brew --prefix qttools)" >> "$GITHUB_ENV"
       - name: Select native Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Test and build the Go daemon

@@ -3,7 +3,7 @@
 #include <chrono>
 
 #include <QString>
-#include <QtTypes>
+#include <QtGlobal>
 
 #include "nyadesk_core.h"
 

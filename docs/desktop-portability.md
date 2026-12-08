@@ -9,7 +9,14 @@
 需要 Go（见 [`net/go.mod`](../net/go.mod)）、稳定版 Rust、CMake 3.24+、C++20 编译器、Ninja，以及 Qt 6 的 Widgets、Network、OpenGL / OpenGLWidgets、Svg、LinguistTools。
 
 - Debian / Ubuntu：安装 `build-essential cmake ninja-build nasm libgl-dev libegl-dev qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev`。
-- macOS：准备 Xcode Command Line Tools。使用 Homebrew 时可安装 `qtbase qtsvg qttools ninja cmake`，并设置 `export CMAKE_PREFIX_PATH="$(brew --prefix qtbase):$(brew --prefix qtsvg):$(brew --prefix qttools)"`。本流程使用本机架构，不生成 universal `.app`。
+- macOS：准备 Xcode Command Line Tools。使用 Homebrew 时可安装 `qtbase qtsvg qttools ninja cmake`，并把 `qtbase` 加入 `CMAKE_PREFIX_PATH`，将分开安装的组件加入 Qt 的专用搜索路径：
+
+  ```sh
+  export CMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
+  export QT_ADDITIONAL_PACKAGES_PREFIX_PATH="$(brew --prefix qtsvg):$(brew --prefix qttools)"
+  ```
+
+  本流程使用本机架构，不生成 universal `.app`。
 
 在仓库根目录执行：
 
