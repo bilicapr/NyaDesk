@@ -1371,8 +1371,15 @@ void RemoteView::setStatistics(double rttMs, bool showOverlay) {
 }
 
 void RemoteView::setRemoteAddr(const QString &addr) {
-    if (!addr.isEmpty())
+    if (!addr.isEmpty() && addr != m_remoteAddr) {
+        // The transport can change mid-session (relay -> direct); keep a record
+        // of exactly when and to what.
+        qInfo().noquote() << QStringLiteral("[net-route] remote addr %1 -> %2")
+                                 .arg(m_remoteAddr.isEmpty() ? QStringLiteral("(none)")
+                                                             : m_remoteAddr,
+                                      addr);
         m_remoteAddr = addr;
+    }
 }
 
 void RemoteView::setScaleMode(ScaleMode mode) {
