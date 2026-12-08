@@ -870,9 +870,18 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
     }
 
     if (event == QLatin1String("error")) {
-        appendLog(QStringLiteral("守护进程错误：%1 %2")
-                      .arg(data.value(QStringLiteral("code")).toString(),
-                           data.value(QStringLiteral("message")).toString()));
+        const QString code = data.value(QStringLiteral("code")).toString();
+        const QString message = data.value(QStringLiteral("message")).toString();
+        appendLog(QStringLiteral("守护进程错误：%1 %2").arg(code, message));
+        // An offer aimed at an offline device is rejected before any
+        // session.state arrives, so the assist page would keep showing
+        // "connecting" until the answer timeout. Report it right away.
+        if (code == QLatin1String("DEVICE_OFFLINE")) {
+            m_connectingSessionId.clear();
+            m_assist->setBusy(false);
+            m_assist->setConnectingStatus(QStringLiteral("对方设备未上线"), true);
+        }
+        return;
     }
 }
 
