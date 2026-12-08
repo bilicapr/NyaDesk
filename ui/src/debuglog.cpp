@@ -27,7 +27,9 @@
 #include <QVBoxLayout>
 
 #ifdef Q_OS_WIN
+// dbghelp.h depends on the Windows base types, so windows.h goes first.
 #include <windows.h>
+#include <dbghelp.h>
 #endif
 
 namespace {
@@ -37,6 +39,7 @@ constexpr int kMaxDebugEntries = 4000;
 // folder never grows past ~50 MiB even after a crash loop.
 constexpr qint64 kMaxLogFileBytes = 5 * 1024 * 1024;
 constexpr int kMaxLogFiles = 10;
+constexpr int kMaxCrashDumps = 5;
 QtMessageHandler g_prevQtHandler = nullptr;
 
 void qtDebugMessageHandler(QtMsgType type, const QMessageLogContext &ctx,
@@ -95,11 +98,49 @@ LONG WINAPI nyadeskCrashHandler(EXCEPTION_POINTERS *info) {
         return EXCEPTION_EXECUTE_HANDLER;
     // Best effort: the process is already going down, but the log file is
     // open and flushed after every line, so this record survives.
+    const quintptr address =
+        reinterpret_cast<quintptr>(info->ExceptionRecord->ExceptionAddress);
+    // Name the faulting module and its offset so a report can be symbolised
+    // against the shipped PDB without a debugger attached.
+    QString module = QStringLiteral("unknown");
+    HMODULE moduleHandle = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &moduleHandle) &&
+        moduleHandle) {
+        wchar_t modulePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(moduleHandle, modulePath, MAX_PATH)) {
+            module = QString::fromWCharArray(modulePath);
+            module += QStringLiteral("+0x%1")
+                          .arg(address - reinterpret_cast<quintptr>(moduleHandle), 0, 16);
+        }
+    }
+    // Minidump: enough to identify the crashing stack after the fact.
+    const QString dir = DebugLog::logDirectory();
+    QDir().mkpath(dir);
+    const QString dumpPath =
+        QDir(dir).filePath(QStringLiteral("nyadesk-crash-%1.dmp")
+                               .arg(QDateTime::currentDateTime().toString(
+                                   QStringLiteral("yyyyMMdd-HHmmss"))));
+    HANDLE dumpFile = CreateFileW(reinterpret_cast<LPCWSTR>(dumpPath.utf16()),
+                                  GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dumpFile != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
+        exceptionInfo.ThreadId = GetCurrentThreadId();
+        exceptionInfo.ExceptionPointers = info;
+        exceptionInfo.ClientPointers = FALSE;
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), dumpFile,
+                          static_cast<MINIDUMP_TYPE>(MiniDumpNormal), &exceptionInfo,
+                          nullptr, nullptr);
+        CloseHandle(dumpFile);
+    }
     const QString message =
-        QStringLiteral("Unhandled exception 0x%1 at 0x%2 (crash, process terminating)")
+        QStringLiteral("Unhandled exception 0x%1 at 0x%2 (%3), dump: %4 (crash, process terminating)")
             .arg(static_cast<qulonglong>(info->ExceptionRecord->ExceptionCode),
                  8, 16, QLatin1Char('0'))
-            .arg(reinterpret_cast<qulonglong>(info->ExceptionRecord->ExceptionAddress), 0, 16);
+            .arg(address, 0, 16)
+            .arg(module, dumpPath);
     DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("ERR"), message);
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -156,16 +197,21 @@ bool DebugLog::openLogFileLocked() {
 
 void DebugLog::pruneLogFilesLocked() {
     QDir dir(logDirectory());
-    QFileInfoList files =
-        dir.entryInfoList({QStringLiteral("nyadesk-*.log")}, QDir::Files, QDir::NoSort);
-    std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) {
-        return a.lastModified() > b.lastModified();
-    });
-    for (int i = kMaxLogFiles; i < files.size(); ++i) {
-        const QString stale = files.at(i).absoluteFilePath();
-        if (stale != m_logFilePath)
-            QFile::remove(stale);
-    }
+    const auto prune = [&dir](const QString &pattern, int keep, const QString &activePath) {
+        QFileInfoList files =
+            dir.entryInfoList({pattern}, QDir::Files, QDir::NoSort);
+        std::sort(files.begin(), files.end(), [](const QFileInfo &a, const QFileInfo &b) {
+            return a.lastModified() > b.lastModified();
+        });
+        for (int i = keep; i < files.size(); ++i) {
+            const QString stale = files.at(i).absoluteFilePath();
+            if (stale != activePath)
+                QFile::remove(stale);
+        }
+    };
+    prune(QStringLiteral("nyadesk-*.log"), kMaxLogFiles, m_logFilePath);
+    // Crash dumps are far larger than log lines; keep only a handful.
+    prune(QStringLiteral("nyadesk-crash-*.dmp"), kMaxCrashDumps, QString());
 }
 
 void DebugLog::showDialog(QWidget *parent) {
