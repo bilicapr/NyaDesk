@@ -1,80 +1,92 @@
+<img src="./LOGO.png" width="112" alt="NyaDesk 标志" align="right">
+
 # NyaDesk Android
 
-Official Android client and host for **NyaDesk** — low-latency P2P remote desktop built on QUIC TLS 1.3 (SPKI-pinned), IPv6-first UDP hole punching, Cloudflare Worker signaling, and end-to-end encrypted WebSocket Relay fallback.
+NyaDesk 的 Android 客户端，既能用手机或平板远程协助其他设备，也能将本机屏幕共享给对方。连接优先尝试 P2P 直连；无法直连时可回退到加密中继。
 
-Supports **dual-role operation** in a single app:
-- **Controller (Viewer)**: Hardware H.264/HEVC decoding via `MediaCodec` -> `SurfaceView`, Direct Touch & Trackpad modes, pinch-to-zoom/pan, external mouse & keyboard (USB HID Usage Page `0x07`), soft-keyboard UTF-8 `key_text`, shortcut bar, and live RTT/FPS HUD.
-- **Host (Being Controlled)**: Zero-copy `MediaProjection` -> `MediaCodec` H.264/HEVC screen capture inside an Android 14+ compliant `HostForegroundService`, adaptive bitrate control driven by `session.net_feedback`, and remote touch/scroll/key injection via `NyaDeskAccessibilityService`.
+[下载安装包][releases] · [桌面端][desktop] · [信令服务][server]
 
-## Language and favorite devices
+## 下载安装
 
-Open **Me → Settings → App language** to choose 简体中文, 繁體中文, English or 日本語, or keep the system default. The language changes immediately. On Android 13 and later, the app and system per-app language selectors share the same preference. Device IDs, pairing codes and diagnostics from the networking engine are not translated.
+打开 [GitHub Releases][releases]，在对应版本的 **Assets** 中下载 `NyaDesk-Android-<版本>-debug.apk`，不要下载 `Source code` 压缩包。
 
-Use **Assist** to connect, **Devices** to browse saved device IDs, or **Share** to manage local sharing and its permissions. Under **Assist → Favorites → Add**, save a device ID with an optional display name. Saved devices do not appear in recent connections until used. Session passwords are not stored in favorites.
+- **系统要求：** Android 8.0（API 26）及以上，支持 `arm64-v8a`、`armeabi-v7a` 和 `x86_64`。
+- **版本说明：** 使用调试签名的 APK 会标为预发布版（Pre-release）。同一发布页的 `.sha256` 文件可用于校验下载内容。
 
-Tap the star beside a recent device ID to keep it at the top of the list. Clearing recent devices keeps favorites; removing a device explicitly removes its favorite as well. Temporary pairing codes cannot be favorited.
+## 快速开始
 
-## Remote controls and live settings
+1. **配置信令。** 两端使用同一个可访问的 NyaDesk 信令服务。Android 端在 **我的 → 设置 → 信令与网络 → 信令服务器 URL** 填写服务地址，例如 `https://signal.example.com`。对外使用建议配置 HTTPS；`127.0.0.1` 指当前设备，不能用来连接另一台电脑上的信令服务。部署方式见 [NyaDesk_SERVER][server]。
+2. **在被控端开启共享。** 如果被控端是 Android，进入 **共享**，打开 **允许他人远程协助**，按系统提示授权屏幕采集，然后把设备 ID 或临时配对码发给对方。仅共享画面不需要无障碍权限；如需让对方操作触控或键盘，再按需启用 NyaDesk 的无障碍服务。
+3. **在控制端发起连接。** 如果控制端是 Android，进入 **协助**，输入对方的 **9 位设备 ID** 或 **6 位配对码**。如需仅查看画面，可在 **连接选项** 中选 **仅观看**。若被控端弹出连接请求，核实对方身份后再授权；临时配对码不要公开分享。
 
-In a connected session, tap the status pill, then the actions button to open the control panel. It docks on the right in landscape and at the bottom in portrait. Quality chips send only the selected parameter. The optional key tray includes common keys, combinations, F1–F12 and navigation keys; it is unavailable in view-only mode.
+## 主要功能
 
-Settings do not have a Save step. Switches and choices are applied immediately; network text and bitrate changes are briefly debounced. Rejected engine writes restore the affected setting and show an error. `LOGO.png` in the repository root is the source for the launcher icon and the logo on the Me page.
+| 功能 | 说明 |
+| --- | --- |
+| 远程操作 | 支持直接触控、触控板、双指缩放、外接键鼠和软键盘输入。连接后点顶部状态栏展开工具栏，再点「更多」调整画质或打开快捷键栏。 |
+| 屏幕共享 | 支持 H.264 / H.265（HEVC）和自适应码率，实际可用的编解码能力取决于设备。 |
+| 最近连接与收藏 | 可在 **协助 → 收藏设备 → 添加** 保存设备 ID 和备注，也可在设备 ID 旁点星标。清空最近连接不会删除收藏；临时配对码不能收藏，会话密码不会存入收藏。 |
+| 语言与外观 | 在 **我的 → 设置** 选择简体中文、繁體中文、English、日本語，可跟随系统。外观默认跟随系统，也可固定为浅色或深色。 |
+| 设置自动生效 | 无需手动保存。开关和选项即时应用，网络地址等文本输入在短暂停顿后校验并提交；引擎拒绝修改时会提示并保留原设置。 |
 
-## Appearance and architecture
+## 从源码构建
 
-**Me → Settings → Appearance** defaults to the system setting. Light and Dark overrides apply immediately and survive restart. Screen sharing permissions are requested when sharing starts rather than on first launch.
+### 环境准备
 
-- `ui/screens` renders state and emits user actions; `ui/navigation` binds actions to the ViewModel and owns session navigation and global effects.
-- `domain/devices` holds ID validation and favorite/history policies; `data/devices` persists them using the existing storage format. `domain/appearance` resolves theme preferences independently of Android.
-- `core` defines transport and session contracts. `net`, `host` and `controller` implement them; the Compose UI does not implement the signaling backend.
+- JDK 17 或 21，设置 `JAVA_HOME`。
+- Android SDK Platform 35、Build Tools 35.0.0、Android NDK `28.2.13676358` 和 CMake `3.22.1`。可通过 Android Studio 的 SDK 管理器安装，并使用 `ANDROID_HOME` 或本地 `local.properties` 指定 SDK 路径。
+- Go 工具链版本以桌面端的 [`net/go.mod`](https://github.com/bilicapr/NyaDesk/blob/main/net/go.mod) 为准。
 
-## Protocol Compatibility
+将桌面端和 Android 端放在同一级目录。Android 端通过 JNI 复用桌面仓库 `net/mobile/capi` 提供的 Go 网络库，不需要先编译桌面界面。
 
-Implements **NyaDesk Protocol v0.2** (`NyaDesk/proto/protocol.md`), reusing the Go `nyadesk-net` networking stack (`NyaDesk/net/mobile`) compiled as a shared native library (`libnyadesk_net.so`) bridged through JNI.
-
-## Project Structure
-
-```text
-NyaDesk_Android/
-├── app/src/main/
-│   ├── AndroidManifest.xml
-│   ├── cpp/                        # Thin JNI wrapper for libnyadesk_net.so
-│   ├── jniLibs/                    # Cross-compiled Go native libraries (generated)
-│   ├── res/                        # Strings, themes, icons, accessibility config
-│   └── java/com/nyadesk/android/
-│       ├── NyaDeskApplication.kt   # Application entry & AppContainer bootstrap
-│       ├── core/                   # Shared protocol models, 30B VideoFrame, InputEvent, HidKeyMap, NetTransport, AppContainer
-│       ├── net/                    # Go JNI NetTransport implementation & AndroidNetworkMonitor
-│       ├── controller/             # MediaCodec VideoDecoder, RemoteSurfaceView, Touch/Keyboard input, ControllerSessionManager
-│       ├── host/                   # HostForegroundService, ScreenCaptureEncoder, ABR, AccessibilityService, HostSessionManager
-│       └── ui/                     # Jetpack Compose Material 3 screens, theme, ViewModel, MainActivity
-└── scripts/                        # Native Go cross-compilation scripts
+```bash
+git clone https://github.com/bilicapr/NyaDesk.git
+git clone https://github.com/bilicapr/NyaDesk_Android.git
+cd NyaDesk_Android
 ```
 
-## Build Prerequisites
+### Windows（PowerShell）
 
-- **JDK 17 or JDK 21** (recommended: JDK 21; AGP 8.7.x is not yet compatible with JDK 25)
-- **Android SDK** (`compileSdk 35`, `build-tools 35.0.0`)
-- **Android NDK** (`28.2.13676358`) & **CMake** (`3.22.1`)
-- **Go 1.24+** (for building `libnyadesk_net.so` from `../NyaDesk/net/mobile`)
+```powershell
+.\scripts\build-go-net.ps1
+.\scripts\package-debug.ps1
+```
 
-## Building & Testing
+第一个脚本生成各架构的 `libnyadesk_net.so`；第二个脚本运行单元测试、构建调试 APK，并将带版本号的安装包和 SHA-256 校验文件放在 `dist/`。仅运行单元测试可执行 `.\gradlew.bat :app:testDebugUnitTest`。
 
-1. Build the Go native library (optional for pure-JVM unit tests, required for APK packaging):
-   ```powershell
-   .\scripts\build-go-net.ps1
-   ```
-2. Run JVM unit tests:
-   ```powershell
-   .\gradlew.bat testDebugUnitTest
-   ```
-3. Assemble Debug APK:
-   ```powershell
-   .\gradlew.bat assembleDebug
-   ```
+### Linux / macOS（Bash）
 
-## APK versioning
+设置 `ANDROID_HOME` 指向 Android SDK；如果安装了多个 NDK 版本，可用 `ANDROID_NDK_HOME` 明确指定构建所用的版本。
 
-Download versioned APKs and their SHA-256 checksums from [GitHub Releases](https://github.com/bilicapr/NyaDesk_Android/releases). Debug-signed builds are marked as pre-releases.
+```bash
+bash ./scripts/build-go-net.sh
+bash ./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
 
-For each completed product change, increment both `versionName` and `versionCode` in `app/build.gradle.kts`. Run `.\scripts\package-debug.ps1` to run tests, rebuild, and produce a versioned APK and SHA-256 file under `dist/`. Verify the package manifest, commit and push the source, then tag the exact source commit as `v<versionName>` and publish the APK and checksum on GitHub Releases (see `AGENTS.md`). Build outputs are intentionally not committed to Git history.
+Gradle 生成的调试 APK 位于 `app/build/outputs/apk/debug/`。构建可用的 APK 前需先编译 Go 网络库；只跑 JVM 单元测试时可跳过这一步。
+
+## 项目结构
+
+| 路径 | 职责 |
+| --- | --- |
+| `app/src/main/java/com/nyadesk/android/ui/` | Jetpack Compose 界面、导航和会话操作 |
+| `app/src/main/java/com/nyadesk/android/domain/`、`data/` | 设备校验、收藏规则、外观偏好与本地存储 |
+| `app/src/main/java/com/nyadesk/android/core/`、`net/` | 协议模型、会话接口及 Go 网络库桥接 |
+| `app/src/main/java/com/nyadesk/android/controller/`、`host/` | 控制端解码与输入、被控端屏幕采集与授权 |
+| `app/src/main/cpp/`、`app/src/main/res/` | JNI 封装，以及图标、主题和多语言资源 |
+| `scripts/` | 原生库构建与调试包打包脚本 |
+
+通信协议见 [NyaDesk 协议文档][protocol]（v0.2）。
+
+## 版本发布
+
+应用发版时同步递增 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`。测试、打包并核对 APK 版本后，提交并推送源码，为实际构建的提交打上 `v<版本>` 标签，再到 [GitHub Releases][releases] 发布更新说明、APK 和 `.sha256` 校验文件。详细要求见 [AGENTS.md](./AGENTS.md)。APK 不提交到 Git；仅修改文档或补打未变更的版本时，不另发新版。
+
+## 许可证
+
+本项目采用 [Apache License 2.0](./LICENSE)。
+
+[releases]: https://github.com/bilicapr/NyaDesk_Android/releases
+[desktop]: https://github.com/bilicapr/NyaDesk
+[server]: https://github.com/bilicapr/NyaDesk_SERVER
+[protocol]: https://github.com/bilicapr/NyaDesk/blob/main/proto/protocol.md
