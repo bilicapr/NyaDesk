@@ -76,7 +76,8 @@ func selftest() error {
 			return err
 		}
 		cmd := exec.CommandContext(ctx, binaryPath, "--profile", profile, "--data-dir", dataDir)
-		cmd.Env = append(os.Environ(), "NYADESK_SESSION_PASSWORD=local-selftest")
+		cmd.Env = append(os.Environ(), "NYADESK_SESSION_PASSWORD=local-selftest",
+			"NYADESK_ALLOW_LOOPBACK_CANDIDATES=1")
 		logPath := filepath.Join(root, profile+".log")
 		log, err := os.Create(logPath)
 		if err != nil {

@@ -27,6 +27,9 @@ func TestMouseMoveBurstCoalescedNeverKillsSession(t *testing.T) {
 	defer cancel()
 
 	newPeer := func() (*quicx.Transport, *device.Identity, netip.AddrPort) {
+		// This test dials over loopback, which is no longer advertised to real
+		// peers by default.
+		t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 		id, err := device.Load(t.TempDir())
 		if err != nil {
 			t.Fatal(err)
