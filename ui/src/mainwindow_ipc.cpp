@@ -262,10 +262,13 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
 
     if (event == QLatin1String("pairing.updated")) {
         const QString code = data.value(QStringLiteral("code")).toString();
-        m_pairCode = code;
-        m_assist->setPairingCode(code);
-        if (!code.isEmpty())
-            appendLog(I18n::tr("配对码已自动更新。"));
+        // The daemon also sends this event when it renews the same code.
+        if (code != m_pairCode) {
+            m_pairCode = code;
+            m_assist->setPairingCode(code);
+            if (!code.isEmpty())
+                appendLog(I18n::tr("配对码已自动更新。"));
+        }
         return;
     }
 

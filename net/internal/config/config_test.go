@@ -51,3 +51,26 @@ func TestPairingCustomCode(t *testing.T) {
 		}
 	}
 }
+
+func TestFiveMinutePairingRefreshPersists(t *testing.T) {
+	dir := t.TempDir()
+	settings, err := Load(dir)
+	if err != nil || settings.PairingRefresh != "after_session" {
+		t.Fatalf("default refresh = %q, %v; want after_session", settings.PairingRefresh, err)
+	}
+	settings.PairingRefresh = "5m"
+	if err := settings.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := Load(dir)
+	if err != nil || saved.PairingRefresh != "5m" {
+		t.Fatalf("saved refresh = %q, %v; want 5m", saved.PairingRefresh, err)
+	}
+	settings.PairingRefresh = "6m"
+	if err := settings.Validate(); err == nil {
+		t.Fatal("unsupported refresh interval accepted")
+	}
+}

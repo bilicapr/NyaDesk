@@ -247,7 +247,7 @@ func TestSettingsRPCRejectsPartialAndUnauthorizedWrites(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("rejected or empty patch touched settings.json: %v", err)
 	}
-	if !reflect.DeepEqual(a.cfg, before) || len(a.rotatePairing) != 0 || len(a.reload) != 0 {
+	if !reflect.DeepEqual(a.cfg, before) || a.pairingRevision != 0 || len(a.reload) != 0 {
 		t.Fatal("rejected or empty patch changed daemon state")
 	}
 

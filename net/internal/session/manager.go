@@ -51,6 +51,12 @@ type Sink interface {
 	Broadcast(role string, kind byte, data []byte)
 }
 
+// IncomingSessionEndSink is notified only after an established incoming session
+// ends, not when a request is rejected or negotiation fails. It must not block.
+type IncomingSessionEndSink interface {
+	IncomingSessionEnded()
+}
+
 // CoalescedSink is an optional interface implemented by Sink (e.g. *ipc.Server)
 // to deliver latest-wins coalesced input events (mouse_move) without filling queues.
 type CoalescedSink interface {
@@ -260,6 +266,11 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault, reasons ...string
 	// host UI. Connecting and Authorizing stay internal to the host process.
 	if e.role == ipc.Host && (to == Connected || to == Closed || to == Failed) {
 		m.sink.Event(ipc.UI, "session.state", ev)
+		if from == Connected && (to == Closed || to == Failed) {
+			if sink, ok := m.sink.(IncomingSessionEndSink); ok {
+				sink.IncomingSessionEnded()
+			}
+		}
 	}
 	return true
 }

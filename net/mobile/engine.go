@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/pairing"
 	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/session"
@@ -35,7 +35,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.53"
+	Version = "0.2.54"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -171,9 +171,9 @@ type Engine struct {
 	uiActive   atomic.Bool
 	hostActive atomic.Bool
 
-	signalDone    chan struct{}
-	reload        chan struct{}
-	rotatePairing chan struct{}
+	signalDone         chan struct{}
+	reload             chan struct{}
+	pairingMaintenance *pairing.Maintenance
 
 	eventOut    chan eventItem
 	videoOut    chan []byte
@@ -274,25 +274,25 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		ctx:              ctx,
-		cancel:           cancel,
-		dir:              cfg.DataDir,
-		name:             name,
-		platform:         platform,
-		friendlyPlatform: friendly,
-		id:               id,
-		log:              log,
-		enableSignal:     !cfg.DisableSignal,
-		cb:               cb,
-		signalDone:       make(chan struct{}),
-		reload:           make(chan struct{}, 1),
-		rotatePairing:    make(chan struct{}, 1),
-		eventOut:         make(chan eventItem, eventQueueCap),
-		videoOut:         make(chan []byte, videoQueueCap),
-		inputOut:         make(chan []byte, inputQueueCap),
-		mouseNotify:      make(chan struct{}, 1),
-		cfg:              settings,
-		pins:             pins,
+		ctx:                ctx,
+		cancel:             cancel,
+		dir:                cfg.DataDir,
+		name:               name,
+		platform:           platform,
+		friendlyPlatform:   friendly,
+		id:                 id,
+		log:                log,
+		enableSignal:       !cfg.DisableSignal,
+		cb:                 cb,
+		signalDone:         make(chan struct{}),
+		reload:             make(chan struct{}, 1),
+		pairingMaintenance: pairing.NewMaintenance(),
+		eventOut:           make(chan eventItem, eventQueueCap),
+		videoOut:           make(chan []byte, videoQueueCap),
+		inputOut:           make(chan []byte, inputQueueCap),
+		mouseNotify:        make(chan struct{}, 1),
+		cfg:                settings,
+		pins:               pins,
 	}
 	e.uiActive.Store(true)
 	e.hostActive.Store(false)
@@ -409,11 +409,10 @@ func (e *Engine) SetRoleActive(role string, active bool) {
 	if active {
 		e.mu.Lock()
 		client := e.client
-		pairCode := e.pairingCode
 		cfg := e.cfg
 		e.mu.Unlock()
-		if pairCode == "" && client != nil && client.Connected() && (role == RoleUI || (role == RoleHost && cfg.AutoAccept)) {
-			e.triggerPairingRotate()
+		if client != nil && client.Connected() && (role == RoleUI || (role == RoleHost && cfg.AutoAccept)) {
+			e.pairingMaintenance.Notify(pairing.Check)
 		}
 	}
 }
@@ -523,8 +522,8 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 
 	switch method {
 	case "hello", "device.info":
-		if method == "hello" && (role == RoleUI || role == "" || (role == RoleHost && cfg.AutoAccept)) && pairCode == "" && client != nil && client.Connected() {
-			e.triggerPairingRotate()
+		if method == "hello" && (role == RoleUI || role == "" || (role == RoleHost && cfg.AutoAccept)) && client != nil && client.Connected() {
+			e.pairingMaintenance.Notify(pairing.Check)
 		}
 		result := map[string]any{
 			"device_id":        e.id.ID,
@@ -563,11 +562,7 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 		if client == nil || !client.Connected() {
 			return fail("DEVICE_OFFLINE", "signaling is disconnected")
 		}
-		refresh, mode, custom := pairingPolicy(cfg)
-		req := signal.PairingRequest{TTLMs: pairingTTL(refresh).Milliseconds()}
-		if mode == "custom" {
-			req.Code = custom
-		}
+		req := pairing.PolicyFor(cfg).NewRequest()
 		result, err := client.CreatePairingOpts(ctx, req)
 		if err != nil {
 			return f(signal.ErrorCode(err), err)
@@ -575,6 +570,7 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 		if !e.storePairing(client, revision, result) {
 			return fail("SIGNAL_REJECTED", "pairing settings changed during the request")
 		}
+		e.pairingMaintenance.Notify(pairing.Check)
 		return result, nil
 
 	case "pairing.join":
@@ -726,15 +722,10 @@ func (e *Engine) Event(role, name string, data any) {
 	default:
 		e.log.Warn("mobile event queue full; dropping event", "role", role, "event", name)
 	}
-	// Automatically rotate the pairing code once an incoming remote-control session ends.
-	if role == RoleHost && name == "session.state" {
-		var st struct {
-			State string `json:"state"`
-		}
-		if json.Unmarshal(b, &st) == nil && (st.State == "closed" || st.State == "failed") {
-			e.triggerPairingRotate()
-		}
-	}
+}
+
+func (e *Engine) IncomingSessionEnded() {
+	e.pairingMaintenance.Notify(pairing.SessionEnded)
 }
 
 // Broadcast implements session.Sink.
@@ -830,169 +821,21 @@ func (e *Engine) inputDispatchLoop() {
 	}
 }
 
-func (e *Engine) triggerPairingRotate() {
-	select {
-	case e.rotatePairing <- struct{}{}:
-	default:
-	}
-}
-
-func pairingTTL(refresh string) time.Duration {
-	switch refresh {
-	case "1h":
-		return time.Hour + 5*time.Minute
-	case "12h":
-		return 12*time.Hour + 5*time.Minute
-	case "24h", "off":
-		return 24*time.Hour + 5*time.Minute
-	default:
-		return 5 * time.Minute
-	}
-}
-
-func pairingPolicy(cfg config.Settings) (refresh, mode, custom string) {
-	refresh, mode = cfg.PairingRefresh, cfg.PairingMode
-	if refresh == "" {
-		refresh = "after_session"
-	}
-	if mode == "" {
-		mode = "temporary"
-	}
-	custom = strings.TrimSpace(cfg.PairingCustomCode)
-	if (mode == "custom" || mode == "both") && custom == "" {
-		mode = "temporary"
-	}
-	return refresh, mode, custom
-}
-
 func (e *Engine) pairingLoop() {
 	defer e.bgWG.Done()
-	var renewTimer *time.Timer
-	var renewC <-chan time.Time
-	resetRenew := func(wait time.Duration) {
-		if renewTimer != nil {
-			renewTimer.Stop()
-			renewTimer = nil
-			renewC = nil
-		}
-		if wait <= 0 {
-			return
-		}
-		renewTimer = time.NewTimer(wait)
-		renewC = renewTimer.C
-	}
-	scheduleBeforeExpiry := func(expiresAtMs int64) {
-		if expiresAtMs <= 0 {
-			resetRenew(0)
-			return
-		}
-		wait := time.Until(time.UnixMilli(expiresAtMs)) - 30*time.Second
-		if wait < 30*time.Second {
-			wait = 30 * time.Second
-		}
-		resetRenew(wait)
-	}
-	defer func() {
-		if renewTimer != nil {
-			renewTimer.Stop()
-		}
-	}()
+	e.pairingMaintenance.Run(e.ctx, e.log, e.maintenanceSnapshot, e.storeMaintainedPairing)
+}
 
-	failures := 0
-	for {
-		forced := false
-		select {
-		case <-e.ctx.Done():
-			return
-		case <-e.rotatePairing:
-			forced = true
-		case <-renewC:
-		}
-		e.mu.Lock()
-		client := e.client
-		curCode := e.pairingCode
-		curExp := e.pairingExpires
-		secondary, revision := e.customPairing, e.pairingRevision
-		cfg := e.cfg
-		e.mu.Unlock()
-		if client == nil || !client.Connected() {
-			continue
-		}
-		needCode := e.uiActive.Load() || (e.hostActive.Load() && cfg.AutoAccept)
-		if !forced && !needCode {
-			resetRenew(60 * time.Second)
-			continue
-		}
-		refresh, mode, custom := pairingPolicy(cfg)
-		refreshBy := time.Now().Add(45 * time.Second)
-		var customDeadline int64
-		if mode == "both" {
-			customDeadline = secondary.ExpiresAt
-			if secondary.CodeAt(refreshBy) != custom {
-				regCtx, cancelReg := context.WithTimeout(e.ctx, 8*time.Second)
-				registered, regErr := client.CreatePairingOpts(regCtx, signal.PairingRequest{
-					TTLMs: pairingTTL("24h").Milliseconds(), Code: custom,
-				})
-				cancelReg()
-				if regErr != nil {
-					e.log.Warn("custom pairing code registration failed", "error", regErr)
-					// Retry in a minute using the same 30-second expiry margin.
-					customDeadline = time.Now().Add(90 * time.Second).UnixMilli()
-				} else if !e.storeCustomPairing(client, revision, registered) {
-					continue
-				} else {
-					customDeadline = registered.ExpiresAt
-				}
-			}
-		}
-		schedulePairings := func(primaryDeadline int64) {
-			if customDeadline > 0 && (primaryDeadline == 0 || customDeadline < primaryDeadline) {
-				primaryDeadline = customDeadline
-			}
-			scheduleBeforeExpiry(primaryDeadline)
-		}
-		if !forced && curExp > refreshBy.UnixMilli() {
-			schedulePairings(curExp)
-			continue
-		}
-		ttl := pairingTTL(refresh)
-		req := signal.PairingRequest{TTLMs: ttl.Milliseconds()}
-		switch {
-		case mode == "custom":
-			req.Code = custom
-		case forced:
-			// Mint a fresh temporary code.
-		case curCode != "" && (refresh == "after_session" || refresh == "off"):
-			req.Code = curCode
-			req.Renew = true
-		}
-		reqCtx, cancel := context.WithTimeout(e.ctx, 8*time.Second)
-		res, err := client.CreatePairingOpts(reqCtx, req)
-		cancel()
-		if err != nil && req.Renew && signal.ErrorCode(err) == "PAIR_CODE_INVALID" {
-			reqCtx, cancel = context.WithTimeout(e.ctx, 8*time.Second)
-			res, err = client.CreatePairingOpts(reqCtx, signal.PairingRequest{TTLMs: req.TTLMs})
-			cancel()
-		}
-		if err != nil {
-			failures++
-			baseWait := 5 * time.Second
-			if signal.ErrorCode(err) == "RATE_LIMITED" || signal.ErrorCode(err) == "PAIR_CODE_TAKEN" {
-				baseWait = 30 * time.Second
-			}
-			wait := baseWait << min(failures-1, 4)
-			if wait > 120*time.Second {
-				wait = 120 * time.Second
-			}
-			jitter := time.Duration(rand.Int64N(int64(wait/4) + 1))
-			e.log.Warn("auto pairing refresh failed", "error", err, "retry_in", (wait + jitter).Round(time.Millisecond))
-			resetRenew(wait + jitter)
-			continue
-		}
-		failures = 0
-		if e.storePairing(client, revision, res) {
-			schedulePairings(res.ExpiresAt)
-		}
+func (e *Engine) maintenanceSnapshot() pairing.Snapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.client == nil || !e.client.Connected() {
+		return pairing.Snapshot{}
+	}
+	return pairing.Snapshot{
+		Client: e.client, Revision: e.pairingRevision, Policy: pairing.PolicyFor(e.cfg),
+		Primary: signal.Pairing{Code: e.pairingCode, ExpiresAt: e.pairingExpires}, Custom: e.customPairing,
+		Needed: e.uiActive.Load() || (e.hostActive.Load() && e.cfg.AutoAccept),
 	}
 }
 
@@ -1007,13 +850,21 @@ func (e *Engine) storePairing(client *signal.Client, revision uint64, res signal
 	return true
 }
 
-func (e *Engine) storeCustomPairing(client *signal.Client, revision uint64, res signal.Pairing) bool {
+func (e *Engine) storeMaintainedPairing(s pairing.Snapshot, res signal.Pairing, secondary bool) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.client != client || e.pairingRevision != revision {
+	if e.client != s.Client || e.pairingRevision != s.Revision {
 		return false
 	}
-	e.customPairing = res
+	if secondary {
+		e.customPairing = res
+	} else {
+		if e.pairingCode != s.Primary.Code || e.pairingExpires != s.Primary.ExpiresAt {
+			return false
+		}
+		e.pairingCode, e.pairingExpires = res.Code, res.ExpiresAt
+		e.Event(RoleUI, "pairing.updated", res)
+	}
 	return true
 }
 
@@ -1073,7 +924,7 @@ func (e *Engine) signaling() {
 				errText := ""
 				if online {
 					e.log.Info("signaling ready", "device_id", e.id.ID)
-					e.triggerPairingRotate()
+					e.pairingMaintenance.Notify(pairing.Check)
 				} else {
 					if err != nil {
 						errText = err.Error()
@@ -1249,9 +1100,11 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 	codesChanged := next.PairingMode != e.cfg.PairingMode || next.PairingCustomCode != e.cfg.PairingCustomCode
 	pairingChanged := codesChanged || next.PairingRefresh != e.cfg.PairingRefresh
 	e.cfg = next
+	if pairingChanged || changed {
+		e.pairingRevision++
+	}
 	if codesChanged || changed {
 		// Do not keep accepting an old secret while the replacement is registered.
-		e.pairingRevision++
 		e.pairingCode, e.pairingExpires = "", 0
 		e.customPairing = signal.Pairing{}
 		e.Event(RoleUI, "pairing.updated", signal.Pairing{})
@@ -1264,7 +1117,7 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 		}
 	}
 	if pairingChanged {
-		e.triggerPairingRotate()
+		e.pairingMaintenance.Notify(pairing.PolicyChanged)
 	}
 	return nil
 }

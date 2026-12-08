@@ -742,6 +742,10 @@ Start a remote session now?</translation>
             <translation>After each session</translation>
         </message>
         <message>
+            <source>每 5 分钟</source>
+            <translation>Every 5 minutes</translation>
+        </message>
+        <message>
             <source>每小时</source>
             <translation>Every hour</translation>
         </message>
@@ -812,6 +816,10 @@ Start a remote session now?</translation>
         <message>
             <source>自定义验证码长期有效</source>
             <translation>The custom code does not expire.</translation>
+        </message>
+        <message>
+            <source>每 5 分钟刷新</source>
+            <translation>Refreshes every 5 minutes</translation>
         </message>
         <message>
             <source>每小时刷新</source>

@@ -8,6 +8,7 @@ import (
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/pairing"
 	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/signal"
@@ -151,9 +152,11 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 	codesChanged := next.PairingMode != a.cfg.PairingMode || next.PairingCustomCode != a.cfg.PairingCustomCode
 	pairingChanged := codesChanged || next.PairingRefresh != a.cfg.PairingRefresh
 	a.cfg = next
+	if pairingChanged || serverChanged {
+		a.pairingRevision++
+	}
 	if codesChanged || serverChanged {
 		// Do not keep accepting an old secret while the replacement is registered.
-		a.pairingRevision++
 		a.pairingCode, a.pairingExpires = "", 0
 		a.customPairing = signal.Pairing{}
 		a.Event(ipc.UI, "pairing.updated", signal.Pairing{})
@@ -168,7 +171,7 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 		}
 	}
 	if pairingChanged {
-		a.triggerPairingRotate()
+		a.pairingMaintenance.Notify(pairing.PolicyChanged)
 	}
 	return nil
 }

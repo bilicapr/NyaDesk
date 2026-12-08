@@ -742,6 +742,10 @@
             <translation>每次遠控結束</translation>
         </message>
         <message>
+            <source>每 5 分钟</source>
+            <translation>每 5 分鐘</translation>
+        </message>
+        <message>
             <source>每小时</source>
             <translation>每小時</translation>
         </message>
@@ -812,6 +816,10 @@
         <message>
             <source>自定义验证码长期有效</source>
             <translation>自定義驗證碼長期有效</translation>
+        </message>
+        <message>
+            <source>每 5 分钟刷新</source>
+            <translation>每 5 分鐘重新整理</translation>
         </message>
         <message>
             <source>每小时刷新</source>

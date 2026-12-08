@@ -52,7 +52,7 @@ type Settings struct {
 	// Read at daemon startup; signaling and relay do not use these sockets.
 	PreferPhysicalUDP bool `json:"prefer_physical_udp,omitempty"`
 	// PairingRefresh decides when the temporary pairing code rotates:
-	// after_session (default), 1h, 12h, 24h or off.
+	// after_session (default), 5m, 1h, 12h, 24h or off.
 	PairingRefresh string `json:"pairing_refresh"`
 	// PairingMode picks which codes verify this device: temporary (default),
 	// custom or both.
@@ -164,9 +164,11 @@ func (s Settings) Validate() error {
 		return errors.New("codec must be h264 or hevc")
 	}
 	switch s.PairingRefresh {
-	case "", "after_session", "1h", "12h", "24h", "off":
+	case "", "after_session", "off":
 	default:
-		return errors.New("pairing_refresh must be after_session, 1h, 12h, 24h or off")
+		if PairingInterval(s.PairingRefresh) == 0 {
+			return errors.New("pairing_refresh must be after_session, 5m, 1h, 12h, 24h or off")
+		}
 	}
 	switch s.PairingMode {
 	case "", "temporary", "custom", "both":

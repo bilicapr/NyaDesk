@@ -11,6 +11,7 @@ import (
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/pairing"
 )
 
 type rpcRoles uint8
@@ -141,10 +142,10 @@ func (a *daemon) rpcHello(_ context.Context, role string, req ipc.Request) (any,
 	}
 	a.mu.Lock()
 	online := a.client != nil && a.client.Connected()
-	needCode := a.pairingCode == "" && (role == ipc.UI || (role == ipc.Host && a.cfg.AutoAccept))
+	needCode := role == ipc.UI || (role == ipc.Host && a.cfg.AutoAccept)
 	a.mu.Unlock()
 	if online && needCode {
-		a.triggerPairingRotate()
+		a.pairingMaintenance.Notify(pairing.Check)
 	}
 	return a.identityInfo(online), nil
 }

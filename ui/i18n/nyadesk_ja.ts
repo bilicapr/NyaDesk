@@ -742,6 +742,10 @@
             <translation>接続の終了ごと</translation>
         </message>
         <message>
+            <source>每 5 分钟</source>
+            <translation>5 分ごと</translation>
+        </message>
+        <message>
             <source>每小时</source>
             <translation>1 時間ごと</translation>
         </message>
@@ -812,6 +816,10 @@
         <message>
             <source>自定义验证码长期有效</source>
             <translation>カスタムコードに有効期限はありません。</translation>
+        </message>
+        <message>
+            <source>每 5 分钟刷新</source>
+            <translation>5 分ごとに更新</translation>
         </message>
         <message>
             <source>每小时刷新</source>

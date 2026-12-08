@@ -12,6 +12,7 @@ import (
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/pairing"
 	"nyadesk/net/internal/session"
 	"nyadesk/net/internal/signal"
 )
@@ -35,7 +36,7 @@ func (a *daemon) signaling() {
 				errText := ""
 				if online {
 					a.log.Info("signaling ready", "device_id", a.id.ID)
-					a.triggerPairingRotate()
+					a.pairingMaintenance.Notify(pairing.Check)
 				} else {
 					if err != nil {
 						errText = err.Error()

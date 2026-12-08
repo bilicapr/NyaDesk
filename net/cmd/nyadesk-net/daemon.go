@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,6 +14,7 @@ import (
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
+	"nyadesk/net/internal/pairing"
 	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/session"
@@ -22,17 +22,17 @@ import (
 )
 
 type daemon struct {
-	ctx           context.Context
-	dir, name     string
-	id            *device.Identity
-	log           *slog.Logger
-	sessions      atomic.Pointer[session.Manager]
-	endpoint      atomic.Pointer[ipc.Server]
-	signalDone    chan struct{}
-	reload        chan struct{}
-	rotatePairing chan struct{}
-	enableSignal  bool
-	p2pPort       int
+	ctx                context.Context
+	dir, name          string
+	id                 *device.Identity
+	log                *slog.Logger
+	sessions           atomic.Pointer[session.Manager]
+	endpoint           atomic.Pointer[ipc.Server]
+	signalDone         chan struct{}
+	reload             chan struct{}
+	pairingMaintenance *pairing.Maintenance
+	enableSignal       bool
+	p2pPort            int
 
 	// mu guards the current settings, signaling client, peer pins and pairing state.
 	mu              sync.Mutex
@@ -52,7 +52,7 @@ func newDaemon(ctx context.Context, dir, name string, cfg config.Settings, id *d
 	}
 	return &daemon{
 		ctx: ctx, dir: dir, name: name, cfg: cfg, id: id, log: log, enableSignal: enabled,
-		signalDone: make(chan struct{}), reload: make(chan struct{}, 1), rotatePairing: make(chan struct{}, 1),
+		signalDone: make(chan struct{}), reload: make(chan struct{}, 1), pairingMaintenance: pairing.NewMaintenance(),
 		pins: pins,
 	}, nil
 }
@@ -61,17 +61,10 @@ func (a *daemon) Event(role, name string, data any) {
 	if s := a.endpoint.Load(); s != nil {
 		s.Event(role, name, data)
 	}
-	// Automatically rotate the pairing code once an incoming remote-control session ends.
-	if role == ipc.Host && name == "session.state" {
-		if b, err := json.Marshal(data); err == nil {
-			var st struct {
-				State string `json:"state"`
-			}
-			if json.Unmarshal(b, &st) == nil && (st.State == "closed" || st.State == "failed") {
-				a.triggerPairingRotate()
-			}
-		}
-	}
+}
+
+func (a *daemon) IncomingSessionEnded() {
+	a.pairingMaintenance.Notify(pairing.SessionEnded)
 }
 
 func (a *daemon) Broadcast(role string, kind byte, data []byte) {

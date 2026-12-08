@@ -225,7 +225,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     });
     codeRow->addWidget(m_pairToggleButton, 0, Qt::AlignVCenter);
 
-    // 刷新策略齿轮：立即刷新是动作，下面五个是互斥的刷新间隔。
+    // 刷新策略齿轮：立即刷新是动作，其余为互斥的刷新策略。
     m_refreshMenu = new QMenu(this);
     QAction *refreshNow = m_refreshMenu->addAction(QString());
     I18n::bind(refreshNow, &QAction::setText, QT_TRANSLATE_NOOP("NyaDesk", "立即刷新"));
@@ -234,11 +234,12 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_refreshGroup = new QActionGroup(this);
     m_refreshGroup->setExclusive(true);
     const QStringList refreshKeys = {
-        QStringLiteral("after_session"), QStringLiteral("1h"), QStringLiteral("12h"),
-        QStringLiteral("24h"), QStringLiteral("off"),
+        QStringLiteral("after_session"), QStringLiteral("5m"), QStringLiteral("1h"),
+        QStringLiteral("12h"), QStringLiteral("24h"), QStringLiteral("off"),
     };
     static const char *const refreshLabels[] = {
-        QT_TRANSLATE_NOOP("NyaDesk", "每次远控结束"), QT_TRANSLATE_NOOP("NyaDesk", "每小时"),
+        QT_TRANSLATE_NOOP("NyaDesk", "每次远控结束"), QT_TRANSLATE_NOOP("NyaDesk", "每 5 分钟"),
+        QT_TRANSLATE_NOOP("NyaDesk", "每小时"),
         QT_TRANSLATE_NOOP("NyaDesk", "每 12 小时"), QT_TRANSLATE_NOOP("NyaDesk", "每 24 小时"),
         QT_TRANSLATE_NOOP("NyaDesk", "关闭"),
     };
@@ -482,7 +483,9 @@ void AssistPage::updatePairHint() {
         m_pairHint->setText(I18n::tr("自定义验证码长期有效"));
         return;
     }
-    if (m_refresh == QStringLiteral("1h")) {
+    if (m_refresh == QStringLiteral("5m")) {
+        m_pairHint->setText(I18n::tr("每 5 分钟刷新"));
+    } else if (m_refresh == QStringLiteral("1h")) {
         m_pairHint->setText(I18n::tr("每小时刷新"));
     } else if (m_refresh == QStringLiteral("12h")) {
         m_pairHint->setText(I18n::tr("每 12 小时刷新"));

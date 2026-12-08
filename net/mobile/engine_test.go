@@ -378,7 +378,7 @@ func TestEngineEndToEndQUICSession(t *testing.T) {
 		`{"pairing_mode":"both","pairing_custom_code":"aBc123"}`)); fault != nil {
 		t.Fatalf("save custom code: %+v", fault)
 	}
-	hostRec.waitEvent(t, 5*time.Second, func(ev testEvent) bool {
+	initialPairing := hostRec.waitEvent(t, 5*time.Second, func(ev testEvent) bool {
 		hostEng.mu.Lock()
 		registered := hostEng.customPairing.CodeAt(time.Now()) == customCode
 		hostEng.mu.Unlock()
@@ -495,6 +495,10 @@ func TestEngineEndToEndQUICSession(t *testing.T) {
 	}
 	hostRec.waitEvent(t, 5*time.Second, func(e testEvent) bool {
 		return e.role == RoleHost && e.event == "session.state" && e.data["session_id"] == sessionID && e.data["state"] == "closed"
+	})
+	hostRec.waitEvent(t, 5*time.Second, func(e testEvent) bool {
+		code, _ := e.data["code"].(string)
+		return e.event == "pairing.updated" && len(code) == 6 && code != initialPairing.data["code"] && code != customCode
 	})
 }
 
