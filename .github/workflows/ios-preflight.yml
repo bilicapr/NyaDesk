@@ -1,0 +1,64 @@
+name: iOS bridge preflight
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ios/**'
+      - 'scripts/build-ios-net.sh'
+      - 'app/src/main/cpp/include/nyadesk_net.h'
+      - '.github/workflows/ios-preflight.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-bridge:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out integration files
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned Go engine revision
+        id: engine
+        shell: bash
+        run: |
+          ref=$(cat ios/net-revision.txt)
+          [[ $ref =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - name: Check out Go engine source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: bilicapr/NyaDesk
+          ref: ${{ steps.engine.outputs.ref }}
+          path: engine-source
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: engine-source/net/go.mod
+          cache: false
+
+      - name: Build device and simulator archives; link Swift smoke probe
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+          GO_NET_DIR: ${{ github.workspace }}/engine-source/net
+        run: |
+          xcodebuild -version
+          go version
+          bash scripts/build-ios-net.sh
+
+      - name: Upload unsigned XCFramework for development
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: NyaDeskNet-iOS-arm64
+          path: dist/ios/NyaDeskNet.xcframework/
+          if-no-files-found: error
+          retention-days: 14

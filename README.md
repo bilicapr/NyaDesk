@@ -80,6 +80,10 @@ Gradle 生成的调试 APK 位于 `app/build/outputs/apk/debug/`。构建可用�
 
 通信协议见 [NyaDesk 协议文档][protocol]（v0.2）。
 
+## iOS 开发准备
+
+[查看 iOS 接入说明](./ios/README.md)：复用 Go 网络层的 XCFramework 构建、Swift 桥接验证和首版联调清单。本仓库暂不提供 iOS 应用安装包。
+
 ## 版本发布
 
 应用发版时同步递增 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`。测试、打包并核对 APK 版本后，提交并推送源码，为实际构建的提交打上 `v<版本>` 标签，再到 [GitHub Releases][releases] 发布更新说明、APK 和 `.sha256` 校验文件。详细要求见 [AGENTS.md](./AGENTS.md)。APK 不提交到 Git；仅修改文档或补打未变更的版本时，不另发新版。
