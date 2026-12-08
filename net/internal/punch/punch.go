@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -185,9 +186,45 @@ func (s *Socket) read(ctx context.Context) {
 
 type Sockets struct{ IPv4, IPv6 *Socket }
 
+// allowLoopbackCandidates keeps 127.0.0.1 / ::1 in the candidate list. Only the
+// in-process loopback selftest wants those: advertising them to a real peer can
+// never work and only crowds the probe rounds. Read per call so tests can set it
+// with t.Setenv.
+func allowLoopbackCandidates() bool {
+	return os.Getenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES") == "1"
+}
+
+// hasRoutableIPv6 reports whether any interface carries a non-loopback,
+// non-link-local IPv6 address. Without one a udp6 socket can only produce
+// candidates the peer cannot reach (fe80:: means nothing outside the local
+// link), which used to flood the offer with dead paths and stall hole punching.
+func hasRoutableIPv6() bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		prefix, err := netip.ParsePrefix(a.String())
+		if err != nil {
+			continue
+		}
+		ip := prefix.Addr().Unmap()
+		if ip.Is6() && ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() {
+			return true
+		}
+	}
+	return false
+}
+
 func Open(port int) (Sockets, error) {
 	// A configured port applies to both families. Ephemeral ports may differ.
-	v6, e6 := Listen("ipv6", port)
+	// Skip the IPv6 socket entirely when the host has no routable IPv6: binding
+	// one still succeeds (dual stack) but every candidate it yields is dead.
+	var v6 *Socket
+	var e6 error
+	if hasRoutableIPv6() {
+		v6, e6 = Listen("ipv6", port)
+	}
 	v4, e4 := Listen("ipv4", port)
 	if v4 == nil && v6 == nil {
 		return Sockets{}, errors.Join(e4, e6)
@@ -286,6 +323,11 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 			if !ip.IsGlobalUnicast() || (socket.Family == "ipv4") != ip.Is4() {
 				continue
 			}
+			// Link-local IPv6 (fe80::/10) is only valid on the local link and the
+			// zone index does not survive signalling, so peers can never dial it.
+			if ip.IsLinkLocalUnicast() {
+				continue
+			}
 			ap := netip.AddrPortFrom(ip, port)
 			if isVirtualOrDeprioritizedIP(ip) {
 				deprioritized = append(deprioritized, struct {
@@ -301,14 +343,17 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 	for _, d := range deprioritized {
 		add(d.addr, d.family, "host")
 	}
-	// Last pass: loopback (kept for local selftest/E2E, never crowding out real LAN/srflx).
-	for _, socket := range all {
-		port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
-		loop := netip.IPv6Loopback()
-		if socket.Family == "ipv4" {
-			loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	// Last pass: loopback (only the local selftest needs it, never advertise it
+	// to a real peer).
+	if allowLoopbackCandidates() {
+		for _, socket := range all {
+			port := uint16(socket.conn.LocalAddr().(*net.UDPAddr).Port)
+			loop := netip.IPv6Loopback()
+			if socket.Family == "ipv4" {
+				loop = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+			}
+			add(netip.AddrPortFrom(loop, port), socket.Family, "host")
 		}
-		add(netip.AddrPortFrom(loop, port), socket.Family, "host")
 	}
 }
 
