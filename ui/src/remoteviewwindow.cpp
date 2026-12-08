@@ -1,3 +1,5 @@
+#include "appstyle.h"
+#include "preferences.h"
 #include "remoteviewwindow.h"
 
 #include <QClipboard>
@@ -7,16 +9,20 @@
 #include <QDateTime>
 #include <QDir>
 #include <QEvent>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QLabel>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStandardPaths>
+#include <QTabBar>
 #include <QVBoxLayout>
 
 #include "debuglog.h"
@@ -25,6 +31,8 @@
 #include "remoteview.h"
 
 namespace {
+
+const auto kRemoteClipboardFormat = QStringLiteral("application/x-nyadesk-remote-clipboard");
 
 // Draggable floating control pill displayed in fullscreen mode.
 class FloatingPill : public QFrame {
@@ -76,13 +84,13 @@ private:
 
 RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                                    const QString &peerTitle, QWidget *parent)
-    : FramelessWindow(parent), m_net(net), m_sessionId(sessionId), m_peerTitle(peerTitle) {
+    : FramelessWindow(parent), m_net(net), m_sessionId(sessionId) {
     setWindowTitle(QStringLiteral("NyaDesk — %1").arg(peerTitle));
     setAttribute(Qt::WA_DeleteOnClose);
     resize(1280, 800);
 
     m_view = new RemoteView(this);
-    m_view->setSessionId(sessionId.toLongLong());
+    m_view->setSessionId(sessionId.toULongLong());
     setCentralWidget(m_view);
 
     // Wire zero-GUI-hop direct video packet delivery from NetClient's Media IO thread.
@@ -90,86 +98,77 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     m_videoGate->view = m_view;
     if (m_net) {
         auto gate = m_videoGate;
-        m_net->setVideoPacketSink([gate](VideoPacket &&pkt) {
+        m_net->setVideoPacketSink(sessionId.toULongLong(), [gate](VideoPacket &&pkt) {
             std::lock_guard<std::mutex> lock(gate->mu);
             if (gate->view)
                 gate->view->enqueueVideoPacket(std::move(pkt));
         });
     }
 
-    // --- UU-style left tab bar: active white screen tab + '+' button + signal bars + timer ---
     auto *leftBar = new QWidget(this);
     auto *leftRow = new QHBoxLayout(leftBar);
-    leftRow->setContentsMargins(0, 5, 0, 5);
-    leftRow->setSpacing(6);
+    leftRow->setContentsMargins(0, 4, 0, 4);
+    leftRow->setSpacing(8);
 
-    auto *activeTab = new QFrame(leftBar);
-    activeTab->setObjectName(QStringLiteral("remoteTab"));
-    activeTab->setFixedHeight(30);
-    auto *tabRow = new QHBoxLayout(activeTab);
-    tabRow->setContentsMargins(10, 0, 8, 0);
-    tabRow->setSpacing(8);
+    auto *deviceLabel = new QLabel(leftBar);
+    deviceLabel->setObjectName(QStringLiteral("remoteDeviceName"));
+    deviceLabel->setTextFormat(Qt::PlainText);
+    deviceLabel->setText(deviceLabel->fontMetrics().elidedText(peerTitle, Qt::ElideRight, 148));
+    deviceLabel->setAccessibleName(peerTitle);
+    deviceLabel->setToolTip(peerTitle.toHtmlEscaped());
+    leftRow->addWidget(deviceLabel);
 
-    auto *screenGlyph = new QLabel(activeTab);
-    screenGlyph->setFixedSize(16, 16);
-    screenGlyph->setAlignment(Qt::AlignCenter);
-    screenGlyph->setPixmap(Icons::pixmap(QStringLiteral("monitor"), QColor(0x1f, 0x23, 0x29), 14));
-    screenGlyph->setStyleSheet(QStringLiteral("background:transparent;"));
-    tabRow->addWidget(screenGlyph);
+    m_screenTabs = new QTabBar(leftBar);
+    m_screenTabs->setObjectName(QStringLiteral("remoteScreenTabs"));
+    I18n::bind(m_screenTabs, &QWidget::setAccessibleName, QT_TRANSLATE_NOOP("NyaDesk", "被控端显示器"));
+    m_screenTabs->setExpanding(false);
+    m_screenTabs->setDrawBase(false);
+    m_screenTabs->setUsesScrollButtons(true);
+    m_screenTabs->setElideMode(Qt::ElideRight);
+    m_screenTabs->setIconSize(QSize(14, 14));
+    m_screenTabs->setCursor(Qt::PointingHandCursor);
+    leftRow->addWidget(m_screenTabs, 1);
+    connect(m_screenTabs, &QTabBar::currentChanged, this, [this](int tab) {
+        if (tab >= 0)
+            selectScreen(m_screenTabs->tabData(tab).toInt());
+    });
+    connect(m_screenTabs, &QTabBar::tabBarClicked, this, [this](int tab) {
+        if (tab >= 0) {
+            // A mouse click returns input to the desktop; keyboard users can
+            // still focus the tab bar and use its arrows to select a screen.
+            QTimer::singleShot(0, m_view, [this] { m_view->setFocus(Qt::MouseFocusReason); });
+        }
+    });
+    rebuildScreenTabs();
 
-    m_tabTitle = new QLabel(QStringLiteral("主屏幕 1"), activeTab);
-    m_tabTitle->setStyleSheet(QStringLiteral("color:#1f2329;font-size:12px;font-weight:500;background:transparent;"));
-    m_tabTitle->setMinimumWidth(78);
-    tabRow->addWidget(m_tabTitle);
-
-    auto *closeTabBtn = new QPushButton(activeTab);
-    closeTabBtn->setObjectName(QStringLiteral("tabCloseBtn"));
-    closeTabBtn->setFixedSize(18, 18);
-    closeTabBtn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x6e, 0x77, 0x81), 11));
-    closeTabBtn->setIconSize(QSize(11, 11));
-    closeTabBtn->setCursor(Qt::PointingHandCursor);
-    closeTabBtn->setFocusPolicy(Qt::NoFocus);
-    closeTabBtn->setToolTip(QStringLiteral("断开连接"));
-    connect(closeTabBtn, &QPushButton::clicked, this, &RemoteViewWindow::requestDisconnect);
-    tabRow->addWidget(closeTabBtn);
-
-    leftRow->addWidget(activeTab);
-
-    auto *addTabBtn = new QPushButton(leftBar);
-    addTabBtn->setObjectName(QStringLiteral("titleIconBtn"));
-    addTabBtn->setFixedSize(26, 26);
-    addTabBtn->setIcon(Icons::icon(QStringLiteral("plus"), QColor(0x4e, 0x59, 0x69), 14));
-    addTabBtn->setIconSize(QSize(14, 14));
-    addTabBtn->setCursor(Qt::PointingHandCursor);
-    addTabBtn->setFocusPolicy(Qt::NoFocus);
-    addTabBtn->setToolTip(QStringLiteral("新建远控连接"));
-    connect(addTabBtn, &QPushButton::clicked, this, &RemoteViewWindow::newConnectionRequested);
-    leftRow->addWidget(addTabBtn);
+    m_screenSwitchTimer.setSingleShot(true);
+    m_screenSwitchTimer.setInterval(3000);
+    connect(&m_screenSwitchTimer, &QTimer::timeout, this, [this] {
+        m_requestedScreen = -1;
+        if (m_renderedScreen >= 0)
+            updateSelectedScreen(m_renderedScreen);
+        requestMonitorList();
+    });
 
     m_signalBars = new QLabel(leftBar);
     m_signalBars->setFixedSize(16, 16);
     m_signalBars->setAlignment(Qt::AlignCenter);
     m_signalBars->setStyleSheet(QStringLiteral("background:transparent;"));
-    m_signalBars->setToolTip(QStringLiteral("P2P 连接质量"));
     leftRow->addWidget(m_signalBars);
     updateSignalIndicator();
 
     m_perfPill = new QLabel(QStringLiteral("--ms · 0fps"), leftBar);
-    m_perfPill->setStyleSheet(QStringLiteral(
-        "background:#e4e8f0;color:#4e5969;border-radius:10px;padding:2px 8px;"
-        "font-size:11px;font-weight:500;"));
-    m_perfPill->setToolTip(QStringLiteral("实时延迟与解码帧率"));
+    m_perfPill->setObjectName(QStringLiteral("remotePerfPill"));
+    I18n::bind(m_perfPill, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "实时延迟与解码帧率"));
     leftRow->addWidget(m_perfPill);
 
     m_duration = new QLabel(QStringLiteral("00:00:00"), leftBar);
-    m_duration->setStyleSheet(QStringLiteral("color:#6e7781;font-size:12px;background:transparent;"));
+    m_duration->setObjectName(QStringLiteral("remoteDuration"));
     leftRow->addWidget(m_duration);
 
     installTitleBar(leftBar);
-    if (auto *tb = findChild<QWidget *>(QStringLiteral("titleBar"))) {
-        tb->setStyleSheet(QStringLiteral(
-            "QWidget#titleBar { background: #eef1f5; border-bottom: 1px solid #dfe3ea; }"));
-    }
+    if (auto *tb = findChild<QWidget *>(QStringLiteral("titleBar")))
+        tb->setProperty("remote", true);
 
     // --- Top bar right actions: quick mute icon + debug + "控制中心" pill ---
     m_muteButton = new QPushButton(this);
@@ -178,32 +177,32 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     m_muteButton->setIconSize(QSize(15, 15));
     m_muteButton->setCursor(Qt::PointingHandCursor);
     m_muteButton->setFocusPolicy(Qt::NoFocus);
-    m_muteButton->setToolTip(QStringLiteral("切换静音"));
+    I18n::bind(m_muteButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "切换静音"));
     updateMuteIcon();
     connect(m_muteButton, &QPushButton::clicked, this, [this] {
         m_state.muted = !m_state.muted;
         updateMuteIcon();
         m_menu->setState(m_state);
-        showToast(m_state.muted ? QStringLiteral("已静音") : QStringLiteral("已取消静音"));
+        showToast(m_state.muted ? I18n::tr("已静音") : I18n::tr("已取消静音"));
     });
     addTitleAction(m_muteButton);
 
-    m_debugButton = new QPushButton(QStringLiteral("调试"), this);
+    m_debugButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "调试"), this);
     m_debugButton->setObjectName(QStringLiteral("controlCenterBtn"));
-    m_debugButton->setIcon(Icons::icon(QStringLiteral("bug"), QColor(0x1f, 0x23, 0x29), 14));
+    AppStyle::bindColorIcon(m_debugButton, QStringLiteral("bug"), QColor(0x1f, 0x23, 0x29), 14);
     m_debugButton->setIconSize(QSize(14, 14));
     m_debugButton->setCursor(Qt::PointingHandCursor);
     m_debugButton->setFixedHeight(28);
     m_debugButton->setFocusPolicy(Qt::NoFocus);
-    m_debugButton->setToolTip(QStringLiteral("打开调试日志与性能诊断（查看丢帧与低帧率原因）"));
+    I18n::bind(m_debugButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "打开调试日志与性能诊断（查看丢帧与低帧率原因）"));
     connect(m_debugButton, &QPushButton::clicked, this, [this] {
-        DebugLog::showDialog(this);
+        DebugLog::showDialog(this, m_sessionId);
     });
     addTitleAction(m_debugButton);
 
-    m_controlCenterButton = new QPushButton(QStringLiteral("控制中心"), this);
+    m_controlCenterButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "控制中心"), this);
     m_controlCenterButton->setObjectName(QStringLiteral("controlCenterBtn"));
-    m_controlCenterButton->setIcon(Icons::icon(QStringLiteral("sliders"), QColor(0x1f, 0x23, 0x29), 14));
+    AppStyle::bindColorIcon(m_controlCenterButton, QStringLiteral("sliders"), QColor(0x1f, 0x23, 0x29), 14);
     m_controlCenterButton->setIconSize(QSize(14, 14));
     m_controlCenterButton->setCheckable(true);
     m_controlCenterButton->setCursor(Qt::PointingHandCursor);
@@ -220,23 +219,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         m_controlCenterButton->setChecked(false);
     });
 
-    connect(m_menu, &ControlCenterMenu::screenSelected, this, [this](int index) {
-        m_state.currentScreen = index;
-        updateTabTitle();
-        m_menu->setState(m_state);
-        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("screen")},
-                                {QStringLiteral("index"), index}});
-        showToast(QStringLiteral("已切换到显示器 %1").arg(index + 1));
-    });
-    connect(m_menu, &ControlCenterMenu::nextScreenRequested, this, [this] {
-        const int count = qMax(1, m_state.monitors.size());
-        m_state.currentScreen = (m_state.currentScreen + 1) % count;
-        updateTabTitle();
-        m_menu->setState(m_state);
-        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("screen")},
-                                {QStringLiteral("next"), true}});
-        showToast(QStringLiteral("正在切换下一个屏幕…"));
-    });
+    connect(m_menu, &ControlCenterMenu::screenSelected, this, &RemoteViewWindow::selectScreen);
+    connect(m_menu, &ControlCenterMenu::nextScreenRequested, this, &RemoteViewWindow::selectNextScreen);
     connect(m_menu, &ControlCenterMenu::qualityChanged, this,
             [this](const QString &preset, const QString &res, int fps, int kbps,
                    const QString &codec) {
@@ -253,7 +237,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                                         {QStringLiteral("fps"), fps},
                                         {QStringLiteral("bitrate_kbps"), kbps},
                                         {QStringLiteral("codec"), codec}});
-                showToast(QStringLiteral("画质已切换：%1 · %2 fps · %3 Mbps · %4")
+                showToast(I18n::tr("画质已切换：%1 · %2 fps · %3 Mbps · %4")
                               .arg(res.toUpper())
                               .arg(fps)
                               .arg(kbps / 1000)
@@ -265,15 +249,15 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                 m_state.scaleMode = mode;
                 m_view->setScaleMode(mode);
                 m_menu->setState(m_state);
-                showToast(mode == RemoteView::ScaleMode::Fit ? QStringLiteral("窗口：自适应")
-                                                             : QStringLiteral("窗口：实际大小 1:1"));
+                showToast(mode == RemoteView::ScaleMode::Fit ? I18n::tr("窗口：自适应")
+                                                             : I18n::tr("窗口：实际大小 1:1"));
             });
     connect(m_menu, &ControlCenterMenu::vsyncToggled, this, [this](bool enabled) {
         m_state.vsync = enabled;
         m_view->setVsyncEnabled(enabled);
         m_menu->setState(m_state);
-        showToast(enabled ? QStringLiteral("已开启垂直同步 (VSync)")
-                          : QStringLiteral("已关闭垂直同步 (低延迟高帧率)"));
+        showToast(enabled ? I18n::tr("已开启垂直同步 (VSync)")
+                          : I18n::tr("已关闭垂直同步 (低延迟高帧率)"));
     });
     connect(m_menu, &ControlCenterMenu::miniWindowToggled, this,
             &RemoteViewWindow::toggleMiniWindow);
@@ -289,18 +273,18 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         m_menu->setState(m_state);
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_on_disconnect")},
                                 {QStringLiteral("enabled"), enabled}});
-        showToast(enabled ? QStringLiteral("已开启：远程结束后被控端自动锁屏")
-                          : QStringLiteral("已关闭：远程结束后自动锁屏"));
+        showToast(enabled ? I18n::tr("已开启：远程结束后被控端自动锁屏")
+                          : I18n::tr("已关闭：远程结束后自动锁屏"));
     });
     connect(m_menu, &ControlCenterMenu::lockScreenNowRequested, this, [this] {
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_screen")}});
-        showToast(QStringLiteral("已向被控端发送锁屏指令"));
+        showToast(I18n::tr("已向被控端发送锁屏指令"));
     });
     connect(m_menu, &ControlCenterMenu::muteHostToggled, this, [this](bool enabled) {
         m_state.muteHost = enabled;
         m_menu->setState(m_state);
-        showToast(enabled ? QStringLiteral("已开启被控端静音运行")
-                          : QStringLiteral("已关闭被控端静音运行"));
+        showToast(enabled ? I18n::tr("已开启被控端静音运行")
+                          : I18n::tr("已关闭被控端静音运行"));
     });
     connect(m_menu, &ControlCenterMenu::privacyModeChanged, this, [this](const QString &mode) {
         m_state.privacyMode = mode;
@@ -308,21 +292,21 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         const bool off = (mode == QLatin1String("monitor_off"));
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("monitor_power")},
                                 {QStringLiteral("off"), off}});
-        showToast(off ? QStringLiteral("防窥模式：已发送关闭被控端显示屏")
-                      : QStringLiteral("防窥模式：已关闭"));
+        showToast(off ? I18n::tr("防窥模式：已发送关闭被控端显示屏")
+                      : I18n::tr("防窥模式：已关闭"));
     });
     connect(m_menu, &ControlCenterMenu::sendSystemKeysToggled, this, [this](bool enabled) {
         m_state.sendSystemKeys = enabled;
         m_view->setSendSystemKeys(enabled);
         m_menu->setState(m_state);
-        showToast(enabled ? QStringLiteral("已开启系统快捷键透传")
-                          : QStringLiteral("已关闭系统快捷键透传"));
+        showToast(enabled ? I18n::tr("已开启系统快捷键透传")
+                          : I18n::tr("已关闭系统快捷键透传"));
     });
     connect(m_menu, &ControlCenterMenu::clipboardSyncToggled, this, [this](bool enabled) {
         m_state.clipboardSync = enabled;
         m_menu->setState(m_state);
-        showToast(enabled ? QStringLiteral("已开启双向剪贴板同步")
-                          : QStringLiteral("已关闭双向剪贴板同步"));
+        showToast(enabled ? I18n::tr("已开启双向剪贴板同步")
+                          : I18n::tr("已关闭双向剪贴板同步"));
     });
     connect(m_menu, &ControlCenterMenu::mouseModeChanged, this,
             [this](RemoteView::MouseMode mode) {
@@ -330,16 +314,16 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                 m_view->setMouseMode(mode);
                 m_menu->setState(m_state);
                 const QString name = mode == RemoteView::MouseMode::Smart
-                                         ? QStringLiteral("智能鼠标")
+                                         ? I18n::tr("智能鼠标")
                                          : (mode == RemoteView::MouseMode::Remote
-                                                ? QStringLiteral("使用被控端鼠标")
-                                                : QStringLiteral("使用主控端鼠标"));
-                showToast(QStringLiteral("鼠标模式：%1").arg(name));
+                                                ? I18n::tr("使用被控端鼠标")
+                                                : I18n::tr("使用主控端鼠标"));
+                showToast(I18n::tr("鼠标模式：%1").arg(name));
             });
     connect(m_menu, &ControlCenterMenu::keyComboRequested, this,
             [this](const QString &label, const QList<quint16> &codes) {
                 m_view->sendKeyCombo(codes);
-                showToast(QStringLiteral("已发送组合键：%1").arg(label));
+                showToast(I18n::tr("已发送组合键：%1").arg(label));
             });
     connect(m_menu, &ControlCenterMenu::screenshotRequested, this, [this] {
         QString dir = QSettings().value(QStringLiteral("settings/save_dir")).toString().trimmed();
@@ -355,19 +339,19 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
     connect(m_view, &RemoteView::screenshotSaved, this,
             [this](const QString &file, bool ok) {
-                showToast(ok ? QStringLiteral("截屏已保存：%1").arg(file)
-                             : QStringLiteral("截屏失败"));
+                showToast(ok ? I18n::tr("截屏已保存：%1").arg(file)
+                             : I18n::tr("截屏失败"));
             });
     connect(m_menu, &ControlCenterMenu::viewOnlyToggled, this, [this](bool enabled) {
         m_state.viewOnly = enabled;
-        m_view->setControlEnabled(!enabled && m_controlAllowed);
+        m_view->setControlEnabled(!m_sessionEnded && m_viewAllowed && !enabled && m_controlAllowed);
         m_menu->setState(m_state);
-        showToast(enabled ? QStringLiteral("已进入观看模式（键鼠输入已暂停）")
-                          : QStringLiteral("已恢复远程控制"));
+        showToast(enabled ? I18n::tr("已进入观看模式（键鼠输入已暂停）")
+                          : I18n::tr("已恢复远程控制"));
     });
     connect(m_menu, &ControlCenterMenu::refreshFrameRequested, this, [this] {
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("force_idr")}});
-        showToast(QStringLiteral("已请求刷新关键帧"));
+        showToast(I18n::tr("已请求刷新关键帧"));
     });
     connect(m_menu, &ControlCenterMenu::showStatsToggled, this, [this](bool enabled) {
         m_state.showStats = enabled;
@@ -380,11 +364,13 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         updateFloatingBarVisibility();
     });
     connect(m_menu, &ControlCenterMenu::openDebugLogRequested, this, [this] {
-        DebugLog::showDialog(this);
+        DebugLog::showDialog(this, m_sessionId);
     });
-    connect(DebugLog::instance(), &DebugLog::forceIdrRequested, this, [this] {
+    connect(DebugLog::instance(), &DebugLog::forceIdrRequested, this, [this](QWidget *owner) {
+        if (owner != this || m_sessionEnded)
+            return;
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("force_idr")}});
-        showToast(QStringLiteral("已请求刷新关键帧"));
+        showToast(I18n::tr("已请求刷新关键帧"));
     });
     connect(m_menu, &ControlCenterMenu::toggleFullscreenRequested, this,
             &RemoteViewWindow::toggleFullscreen);
@@ -399,14 +385,14 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     auto *pillDot = new QLabel(m_floatingBar);
     pillDot->setFixedSize(10, 10);
     pillDot->setAlignment(Qt::AlignCenter);
-    pillDot->setPixmap(Icons::pixmap(QStringLiteral("dot"), QColor(0x22, 0xc5, 0x5e), 10));
+    AppStyle::bindPixmap(pillDot, QStringLiteral("dot"), QColor(0x22, 0xc5, 0x5e), 10);
     pillDot->setStyleSheet(QStringLiteral("background:transparent;"));
     pillRow->addWidget(pillDot);
     m_floatDuration = new QLabel(QStringLiteral("00:00:00"), m_floatingBar);
     m_floatDuration->setStyleSheet(QStringLiteral("color:#e6edf3;font-size:12px;background:transparent;"));
     pillRow->addWidget(m_floatDuration);
-    m_floatMenuBtn = new QPushButton(QStringLiteral("控制中心"), m_floatingBar);
-    m_floatMenuBtn->setIcon(Icons::icon(QStringLiteral("sliders"), QColor(0xff, 0xff, 0xff), 13));
+    m_floatMenuBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "控制中心"), m_floatingBar);
+    AppStyle::bindColorIcon(m_floatMenuBtn, QStringLiteral("sliders"), QColor(0xff, 0xff, 0xff), 13);
     m_floatMenuBtn->setIconSize(QSize(13, 13));
     m_floatMenuBtn->setCursor(Qt::PointingHandCursor);
     m_floatMenuBtn->setFocusPolicy(Qt::NoFocus);
@@ -417,8 +403,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         openControlCenter(m_floatMenuBtn);
     });
     pillRow->addWidget(m_floatMenuBtn);
-    auto *pillExitFs = new QPushButton(QStringLiteral("退出全屏"), m_floatingBar);
-    pillExitFs->setIcon(Icons::icon(QStringLiteral("exit-fullscreen"), QColor(0xc9, 0xd1, 0xd9), 13));
+    auto *pillExitFs = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "退出全屏"), m_floatingBar);
+    AppStyle::bindColorIcon(pillExitFs, QStringLiteral("exit-fullscreen"), QColor(0xc9, 0xd1, 0xd9), 13);
     pillExitFs->setIconSize(QSize(13, 13));
     pillExitFs->setCursor(Qt::PointingHandCursor);
     pillExitFs->setFocusPolicy(Qt::NoFocus);
@@ -449,33 +435,32 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     auto *discHead = new QHBoxLayout();
     discHead->setSpacing(8);
     auto *discIcon = new QLabel(m_disconnectBanner);
-    discIcon->setPixmap(Icons::pixmap(QStringLiteral("wifi-off"), QColor(0xf8, 0x71, 0x71), 20));
+    AppStyle::bindPixmap(discIcon, QStringLiteral("wifi-off"), QColor(0xf8, 0x71, 0x71), 20);
     discHead->addWidget(discIcon);
-    auto *discTitle = new QLabel(QStringLiteral("远程连接已断开"), m_disconnectBanner);
+    auto *discTitle = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "远程连接已断开"), m_disconnectBanner);
     discTitle->setStyleSheet(QStringLiteral("font-size:15px;font-weight:700;color:#ffffff;background:transparent;"));
     discHead->addWidget(discTitle);
     discHead->addStretch();
     discCol->addLayout(discHead);
-    m_disconnectReason = new QLabel(QStringLiteral("对方已结束远程协助或网络已中断"), m_disconnectBanner);
+    m_disconnectReason = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "对方已结束远程协助或网络已中断"), m_disconnectBanner);
     m_disconnectReason->setStyleSheet(QStringLiteral("font-size:12px;color:#b6c0ce;background:transparent;"));
     m_disconnectReason->setWordWrap(true);
+    m_disconnectReason->setTextFormat(Qt::PlainText);
     discCol->addWidget(m_disconnectReason);
     auto *discBtns = new QHBoxLayout();
     discBtns->setSpacing(10);
-    auto *reconnectBtn = new QPushButton(QStringLiteral("重新连接"), m_disconnectBanner);
+    auto *reconnectBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "重新连接"), m_disconnectBanner);
     reconnectBtn->setObjectName(QStringLiteral("reconnectBtn"));
-    reconnectBtn->setIcon(Icons::icon(QStringLiteral("refresh"), QColor(0xff, 0xff, 0xff), 14));
+    AppStyle::bindColorIcon(reconnectBtn, QStringLiteral("refresh"), QColor(0xff, 0xff, 0xff), 14);
     reconnectBtn->setIconSize(QSize(14, 14));
     reconnectBtn->setCursor(Qt::PointingHandCursor);
     connect(reconnectBtn, &QPushButton::clicked, this, [this] {
-        m_userDisconnected = true;
         emit reconnectRequested();
-        close();
     });
     discBtns->addWidget(reconnectBtn);
-    auto *closeDiscBtn = new QPushButton(QStringLiteral("关闭窗口"), m_disconnectBanner);
+    auto *closeDiscBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "关闭窗口"), m_disconnectBanner);
     closeDiscBtn->setObjectName(QStringLiteral("closeDiscBtn"));
-    closeDiscBtn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0xe6, 0xed, 0xf3), 13));
+    AppStyle::bindColorIcon(closeDiscBtn, QStringLiteral("close"), QColor(0xe6, 0xed, 0xf3), 13);
     closeDiscBtn->setIconSize(QSize(13, 13));
     closeDiscBtn->setCursor(Qt::PointingHandCursor);
     connect(closeDiscBtn, &QPushButton::clicked, this, [this] {
@@ -500,7 +485,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
 
     // --- RemoteView input & shortcut wiring ---
     connect(m_view, &RemoteView::inputEvent, this, [this](const QJsonObject &ev) {
-        if (m_controlAllowed && !m_state.viewOnly && m_net)
+        if (!m_sessionEnded && m_controlAllowed && m_net)
             m_net->sendInput(m_sessionId, ev);
     });
     connect(m_view, &RemoteView::fullscreenShortcut, this, &RemoteViewWindow::toggleFullscreen);
@@ -508,34 +493,29 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         if (m_state.fullscreen)
             toggleFullscreen();
     });
-    connect(m_view, &RemoteView::nextScreenShortcut, this, [this] {
-        const int count = qMax(1, m_state.monitors.size());
-        m_state.currentScreen = (m_state.currentScreen + 1) % count;
-        updateTabTitle();
-        m_menu->setState(m_state);
-        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("screen")},
-                                {QStringLiteral("next"), true}});
-        showToast(QStringLiteral("已切换下一个屏幕"));
-    });
+    connect(m_view, &RemoteView::nextScreenShortcut, this, &RemoteViewWindow::selectNextScreen);
     connect(m_view, &RemoteView::miniWindowShortcut, this, [this] {
         toggleMiniWindow(!m_state.miniWindow);
     });
     connect(m_view, &RemoteView::viewOnlyShortcut, this, [this] {
         m_state.viewOnly = !m_state.viewOnly;
-        m_view->setControlEnabled(!m_state.viewOnly && m_controlAllowed);
+        m_view->setControlEnabled(!m_sessionEnded && m_viewAllowed && !m_state.viewOnly && m_controlAllowed);
         m_menu->setState(m_state);
-        showToast(m_state.viewOnly ? QStringLiteral("已进入观看模式")
-                                   : QStringLiteral("已恢复远程控制"));
+        showToast(m_state.viewOnly ? I18n::tr("已进入观看模式")
+                                   : I18n::tr("已恢复远程控制"));
     });
     connect(m_view, &RemoteView::toggleFloatBallShortcut, this, [this] {
         m_state.hideFloatBallInFullscreen = !m_state.hideFloatBallInFullscreen;
         m_menu->setState(m_state);
         updateFloatingBarVisibility();
     });
-    connect(m_view, &RemoteView::screenChanged, this, [this](int idx) {
-        m_state.currentScreen = idx;
-        updateTabTitle();
-        m_menu->setState(m_state);
+    connect(m_view, &RemoteView::screenChanged, this, [this](int index) {
+        m_renderedScreen = index;
+        if (m_requestedScreen >= 0 && m_requestedScreen != index)
+            return;
+        m_requestedScreen = -1;
+        m_screenSwitchTimer.stop();
+        updateSelectedScreen(index);
     });
     connect(m_view, &RemoteView::idrRecoveryNeeded, this, [this] {
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("force_idr")}});
@@ -562,43 +542,53 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         connect(cb, &QClipboard::dataChanged, this, &RemoteViewWindow::onLocalClipboardChanged);
     }
 
-    setPermission(true, true);
+    setPermission(true, false);
     m_menu->setState(m_state);
     m_view->setFocus();
 
-    // Query remote monitor list right after connection establishes.
-    QTimer::singleShot(350, this, [this] {
-        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("list_monitors")}});
+    connect(Preferences::instance(), &Preferences::themeChanged, this, [this] {
+        rebuildScreenTabs();
+        updateMuteIcon();
     });
+    I18n::update(this, [this] {
+        rebuildScreenTabs();
+        updateSignalIndicator();
+        m_floatingBar->adjustSize();
+        if (m_disconnectBanner->isVisible()) {
+            m_disconnectBanner->adjustSize();
+            positionDisconnectBanner();
+        }
+    });
+    QTimer::singleShot(350, this, &RemoteViewWindow::requestMonitorList);
 }
 
-RemoteViewWindow::~RemoteViewWindow() {
+RemoteViewWindow::~RemoteViewWindow() { detachVideoSink(); }
+
+void RemoteViewWindow::detachVideoSink() {
+    if (!m_videoGate)
+        return;
     if (m_net)
-        m_net->setVideoPacketSink(nullptr);
-    if (m_videoGate) {
-        std::lock_guard<std::mutex> lock(m_videoGate->mu);
-        m_videoGate->view = nullptr;
-    }
+        m_net->setVideoPacketSink(m_sessionId.toULongLong(), nullptr);
+    auto gate = std::move(m_videoGate);
+    std::lock_guard<std::mutex> lock(gate->mu);
+    gate->view = nullptr;
 }
 
 void RemoteViewWindow::sendControl(const QJsonObject &params) {
-    if (m_net)
+    if (!m_sessionEnded && m_net)
         m_net->sendSessionControl(m_sessionId, params);
 }
 
-void RemoteViewWindow::handleVideoFrame(const QByteArray &payload) {
-    if (m_view)
-        m_view->handleVideoFrame(payload);
-}
-
 void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
+    if (m_sessionEnded)
+        return;
     const QString action = data.value(QStringLiteral("action")).toString();
     if (action == QLatin1String("host_stats")) {
-        DebugLog::instance()->updateHostPerf(data);
+        DebugLog::instance()->updateHostPerf(m_sessionId, data);
         return;
     }
     if (action == QLatin1String("clipboard")) {
-        if (!m_state.clipboardSync || !m_controlAllowed || m_state.viewOnly)
+        if (!isActiveWindow() || !m_state.clipboardSync || !m_controlAllowed || m_state.viewOnly)
             return;
         const QString text = data.value(QStringLiteral("text")).toString();
         const QByteArray utf8 = text.toUtf8();
@@ -608,8 +598,12 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
         if (hash == m_lastClipboardHash)
             return;
         m_lastClipboardHash = hash;
-        if (QClipboard *cb = QGuiApplication::clipboard())
-            cb->setText(text);
+        if (QClipboard *cb = QGuiApplication::clipboard()) {
+            auto *mime = new QMimeData;
+            mime->setText(text);
+            mime->setData(kRemoteClipboardFormat, QByteArrayLiteral("1"));
+            cb->setMimeData(mime);
+        }
         return;
     }
     if (action == QLatin1String("monitors")) {
@@ -618,15 +612,21 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
         for (const QJsonValue &val : arr) {
             const QJsonObject o = val.toObject();
             RemoteMonitorInfo info;
-            info.index = o.value(QStringLiteral("index")).toInt();
+            info.index = o.value(QStringLiteral("index")).toInt(-1);
+            if (info.index < 0 || info.index > 255)
+                continue;
             info.name = o.value(QStringLiteral("name")).toString();
             info.width = o.value(QStringLiteral("width")).toInt();
             info.height = o.value(QStringLiteral("height")).toInt();
             info.primary = o.value(QStringLiteral("primary")).toBool();
             m_state.monitors.append(info);
         }
-        m_state.currentScreen = data.value(QStringLiteral("current")).toInt(0);
-        updateTabTitle();
+        if (m_requestedScreen < 0) {
+            m_state.currentScreen = m_renderedScreen >= 0
+                                        ? m_renderedScreen
+                                        : data.value(QStringLiteral("current")).toInt(0);
+        }
+        rebuildScreenTabs();
         m_menu->setState(m_state);
     }
 }
@@ -634,13 +634,18 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
 void RemoteViewWindow::setPermission(bool view, bool control) {
     m_viewAllowed = view;
     m_controlAllowed = control;
-    m_view->setControlEnabled(control && !m_state.viewOnly);
+    m_view->setControlEnabled(!m_sessionEnded && view && control && !m_state.viewOnly);
+    m_screenTabs->setEnabled(!m_sessionEnded && view);
     if (!view)
         m_view->clear();
 }
 
-void RemoteViewWindow::setStatus(double rttMs, const QString &addr) {
+void RemoteViewWindow::setStatus(double rttMs, const QString &addr, const QString &transport) {
     m_rttMs = rttMs;
+    if (!transport.isEmpty()) {
+        m_transport = transport;
+        m_view->setTransport(transport);
+    }
     updateSignalIndicator();
     updatePerfPill();
     if (!addr.isEmpty())
@@ -650,13 +655,16 @@ void RemoteViewWindow::setStatus(double rttMs, const QString &addr) {
 
 void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     m_sessionEnded = true;
+    detachVideoSink();
+    m_screenTabs->setEnabled(false);
+    m_screenSwitchTimer.stop();
     m_clock.stop();
     m_view->setControlEnabled(false);
     if (m_userDisconnected)
         return;
     if (m_disconnectReason) {
         m_disconnectReason->setText(
-            reason.trimmed().isEmpty() ? QStringLiteral("对方已结束远程协助或网络已中断")
+            reason.trimmed().isEmpty() ? I18n::tr("对方已结束远程协助或网络已中断")
                                        : reason.trimmed());
     }
     if (m_disconnectBanner) {
@@ -667,16 +675,66 @@ void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     }
 }
 
-void RemoteViewWindow::updateTabTitle() {
-    QString label = QStringLiteral("显示器 %1").arg(m_state.currentScreen + 1);
-    for (const auto &m : m_state.monitors) {
-        if (m.index == m_state.currentScreen) {
-            label = m.primary ? QStringLiteral("主屏幕 %1").arg(m.index + 1)
-                              : QStringLiteral("显示器 %1").arg(m.index + 1);
-            break;
+void RemoteViewWindow::rebuildScreenTabs() {
+    const QSignalBlocker blocker(m_screenTabs);
+    while (m_screenTabs->count() > 0)
+        m_screenTabs->removeTab(m_screenTabs->count() - 1);
+
+    const auto icon = Icons::icon(QStringLiteral("monitor"), QColor(0x3c, 0x40, 0x48), 14);
+    for (const auto &monitor : m_state.monitors) {
+        const QString label = monitor.primary
+                                  ? I18n::tr("主屏幕 %1").arg(monitor.index + 1)
+                                  : I18n::tr("显示器 %1").arg(monitor.index + 1);
+        const QString name = monitor.name.trimmed();
+        const bool hasFriendlyName = !name.isEmpty() && !name.startsWith(QStringLiteral(R"(\\.\DISPLAY)"));
+        const QString caption = hasFriendlyName ? QStringLiteral("%1 (%2)").arg(label, name) : label;
+        const int tab = m_screenTabs->addTab(icon, caption);
+        m_screenTabs->setTabData(tab, monitor.index);
+        m_screenTabs->setTabToolTip(tab, QStringLiteral("%1 · %2 × %3")
+                                           .arg(caption.toHtmlEscaped()).arg(monitor.width).arg(monitor.height));
+        if (monitor.index == m_state.currentScreen)
+            m_screenTabs->setCurrentIndex(tab);
+    }
+    if (m_screenTabs->count() == 0) {
+        const int tab = m_screenTabs->addTab(icon, I18n::tr("显示器 %1").arg(m_state.currentScreen + 1));
+        m_screenTabs->setTabData(tab, m_state.currentScreen);
+    }
+}
+
+void RemoteViewWindow::updateSelectedScreen(int index) {
+    m_state.currentScreen = index;
+    const QSignalBlocker blocker(m_screenTabs);
+    for (int tab = 0; tab < m_screenTabs->count(); ++tab) {
+        if (m_screenTabs->tabData(tab).toInt() == index) {
+            m_screenTabs->setCurrentIndex(tab);
+            m_menu->setState(m_state);
+            return;
         }
     }
-    m_tabTitle->setText(label);
+    if (m_state.monitors.isEmpty())
+        rebuildScreenTabs();
+    m_menu->setState(m_state);
+}
+
+void RemoteViewWindow::selectScreen(int index) {
+    if (m_sessionEnded || !m_viewAllowed || index == m_state.currentScreen)
+        return;
+    m_requestedScreen = index;
+    updateSelectedScreen(index);
+    m_screenSwitchTimer.start();
+    sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("screen")},
+                            {QStringLiteral("index"), index}});
+}
+
+void RemoteViewWindow::selectNextScreen() {
+    if (m_screenTabs->count() > 1) {
+        const int next = (m_screenTabs->currentIndex() + 1) % m_screenTabs->count();
+        selectScreen(m_screenTabs->tabData(next).toInt());
+    }
+}
+
+void RemoteViewWindow::requestMonitorList() {
+    sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("list_monitors")}});
 }
 
 void RemoteViewWindow::updateSignalIndicator() {
@@ -684,6 +742,7 @@ void RemoteViewWindow::updateSignalIndicator() {
         return;
     int level = 0;
     QColor color(0x9a, 0xa0, 0xa8);
+    const bool relay = m_transport == QLatin1String("relay");
     if (m_rttMs >= 0.0) {
         if (m_rttMs < 30.0) {
             level = 4;
@@ -698,10 +757,10 @@ void RemoteViewWindow::updateSignalIndicator() {
             level = 1;
             color = QColor(0xef, 0x44, 0x44);
         }
-        m_signalBars->setToolTip(QStringLiteral("UDP P2P · 延迟 %1 ms").arg(qRound(m_rttMs)));
+        m_signalBars->setToolTip((relay ? I18n::tr("中继 · 延迟 %1 ms")
+                                        : I18n::tr("UDP P2P · 延迟 %1 ms")).arg(qRound(m_rttMs)));
     } else {
-        m_signalBars->setToolTip(QStringLiteral("P2P 连接质量"));
-    }
+        }
     m_signalBars->setPixmap(Icons::signalPixmap(level, color, 14));
 }
 
@@ -735,7 +794,10 @@ void RemoteViewWindow::onLocalClipboardChanged() {
     QClipboard *cb = QGuiApplication::clipboard();
     if (!cb)
         return;
-    const QString text = cb->text();
+    const QMimeData *mime = cb->mimeData();
+    if (!mime || mime->hasFormat(kRemoteClipboardFormat))
+        return;
+    const QString text = mime->text();
     const QByteArray utf8 = text.toUtf8();
     if (utf8.isEmpty() || utf8.size() > 65536)
         return;
@@ -764,6 +826,7 @@ void RemoteViewWindow::openControlCenter(QWidget *anchor) {
     m_controlCenterButton->setChecked(anchor == m_controlCenterButton);
     m_menu->setState(m_state);
     m_menu->popupBelow(anchor);
+    requestMonitorList();
 }
 
 void RemoteViewWindow::toggleFullscreen() {
@@ -793,14 +856,14 @@ void RemoteViewWindow::toggleMiniWindow(bool enabled) {
         show();
         resize(640, 400);
         setWindowOpacity(double(m_state.miniOpacity) / 100.0);
-        showToast(QStringLiteral("已开启小窗置顶模式 (Ctrl+Alt+U 退出)"));
+        showToast(I18n::tr("已开启小窗置顶模式 (Ctrl+Alt+U 退出)"));
     } else {
         setWindowFlag(Qt::WindowStaysOnTopHint, false);
         setWindowOpacity(1.0);
         show();
         if (m_normalGeometry.isValid())
             setGeometry(m_normalGeometry);
-        showToast(QStringLiteral("已退出小窗模式"));
+        showToast(I18n::tr("已退出小窗模式"));
     }
     m_menu->setState(m_state);
 }
@@ -810,7 +873,7 @@ void RemoteViewWindow::applyMiniOpacity(int percent) {
     if (m_state.miniWindow)
         setWindowOpacity(double(m_state.miniOpacity) / 100.0);
     m_menu->setState(m_state);
-    showToast(QStringLiteral("小窗不透明度：%1%").arg(m_state.miniOpacity));
+    showToast(I18n::tr("小窗不透明度：%1%").arg(m_state.miniOpacity));
 }
 
 void RemoteViewWindow::updateFloatingBarVisibility() {
@@ -851,14 +914,13 @@ void RemoteViewWindow::resizeEvent(QResizeEvent *event) {
 
 void RemoteViewWindow::requestDisconnect() {
     m_userDisconnected = true;
-    if (m_net && !m_sessionEnded)
-        m_net->closeSession(m_sessionId);
-    m_sessionEnded = true;
     close();
 }
 
 void RemoteViewWindow::closeEvent(QCloseEvent *event) {
-    DebugLog::instance()->resetSessionPerf();
+    m_view->setControlEnabled(false);
+    detachVideoSink();
+    m_view->clear();
     if (m_net && !m_sessionEnded) {
         m_sessionEnded = true;
         m_net->closeSession(m_sessionId);

@@ -14,6 +14,7 @@ import (
 )
 
 func TestTLSPinsAndViewOnlyStreams(t *testing.T) {
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
@@ -116,6 +117,7 @@ func TestTLSPinsAndViewOnlyStreams(t *testing.T) {
 }
 
 func TestVideoStreamReuseWriteBufAndBufferedRead(t *testing.T) {
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 

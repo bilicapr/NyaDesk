@@ -52,8 +52,21 @@ private:
     void tryAttachDaemon();
     void setSignalingBadge(bool online, bool connecting, const QString &error = {});
     void appendLog(const QString &text);
-    void connectToTarget(const QString &deviceId, const QString &pairingCode = {});
-    void openRemoteWindow(const QString &sessionId, const QString &title);
+    struct RemoteTarget {
+        QString deviceId;
+        QString pairingCode;
+    };
+    struct RemoteConnection {
+        RemoteTarget target;
+        QPointer<RemoteViewWindow> window;
+    };
+
+    bool connectToTarget(const QString &deviceId, const QString &pairingCode = {});
+    void finishConnectAttempt();
+    void openRemoteWindow(const QString &sessionId, const RemoteTarget &target);
+    void closeRemoteWindows();
+    void activateMainWindow();
+    void quitAfterSavingSettings();
     void handleIncoming(const QJsonObject &data);
     void closeApprovalPopup(const QString &sessionId);
     void closeAllApprovalPopups();
@@ -70,6 +83,9 @@ private:
     QWidget *m_signalRow = nullptr;
     QLabel *m_signalIcon = nullptr;
     QLabel *m_signalText = nullptr;
+    bool m_signalingOnline = false;
+    bool m_signalingConnecting = true;
+    QString m_signalingError;
     QSystemTrayIcon *m_tray = nullptr;
     QTimer *m_attachTimer = nullptr;
     int m_attachAttempts = 0;
@@ -80,7 +96,7 @@ private:
     FavoritesPage *m_favorites = nullptr;
     SettingsPage *m_settings = nullptr;
     QHash<QString, QString> m_pending;
-    RemoteViewWindow *m_remoteWindow = nullptr;
+    QHash<QString, RemoteConnection> m_remoteWindows;
     QHash<QString, QPointer<ApprovalPopup>> m_approvalPopups;
     QWidget *m_controlledBar = nullptr;
     QLabel *m_controlledText = nullptr;
@@ -89,12 +105,10 @@ private:
     QElapsedTimer m_controlledSince;
     QString m_controlledSessionId;
     QHash<QString, QString> m_incomingPeers;
-    QString m_pendingDeviceId;
-    QString m_pendingPairingCode;
+    RemoteTarget m_connectingTarget;
+    QString m_connectRequestId;
+    QString m_networkSaveId;
     QString m_connectingSessionId;
-    QString m_lastTargetDeviceId;
-    QString m_lastTargetPairingCode;
-    bool m_cancelPendingJoin = false;
     bool m_quitting = false;
     bool m_trayNotified = false;
     QString m_deviceId;

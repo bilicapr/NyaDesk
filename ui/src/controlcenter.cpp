@@ -1,3 +1,4 @@
+#include "preferences.h"
 #include "controlcenter.h"
 
 #include <QApplication>
@@ -15,53 +16,13 @@
 
 namespace {
 
-QString menuStyleSheet() {
-    return QStringLiteral(R"(
-QMenu {
-    background: #ffffff;
-    border: 1px solid #e4e7ed;
-    border-radius: 10px;
-    padding: 6px 4px;
-    color: #1f2329;
-    font-size: 13px;
-}
-QMenu::item {
-    padding: 8px 24px 8px 12px;
-    margin: 1px 4px;
-    border-radius: 8px;
-    min-width: 170px;
-    color: #1f2329;
-}
-QMenu::icon {
-    padding-left: 10px;
-}
-QMenu::item:selected {
-    background: #eef2f7;
-    color: #1f2329;
-}
-QMenu::item:disabled {
-    color: #9aa0a8;
-    background: transparent;
-}
-QMenu::separator {
-    height: 1px;
-    background: #eef0f4;
-    margin: 5px 12px;
-}
-QMenu::right-arrow {
-    width: 10px;
-    height: 10px;
-    right: 10px;
-}
-)");
-}
-
 // Custom clickable menu row supporting an SVG icon, title, subtitle, and shortcut.
 class RichMenuRow : public QWidget {
 public:
     RichMenuRow(const QString &iconName, const QString &title, const QString &subtitle,
                 const QString &shortcut, bool active, bool danger, QWidget *parent = nullptr)
         : QWidget(parent) {
+        setObjectName(QStringLiteral("controlMenuRow"));
         setAttribute(Qt::WA_Hover);
         setCursor(Qt::PointingHandCursor);
         auto *root = new QHBoxLayout(this);
@@ -89,16 +50,14 @@ public:
         titleRow->setContentsMargins(0, 0, 0, 0);
         titleRow->setSpacing(12);
         auto *lblTitle = new QLabel(title, this);
-        lblTitle->setStyleSheet(QStringLiteral("background:transparent;color:%1;font-size:13px;font-weight:%2;")
-                                    .arg(danger ? QStringLiteral("#e53935")
-                                                : QStringLiteral("#1f2329"),
-                                         active ? QStringLiteral("600")
-                                                : QStringLiteral("400")));
+        lblTitle->setObjectName(QStringLiteral("controlMenuTitle"));
+        lblTitle->setProperty("active", active);
+        lblTitle->setProperty("danger", danger);
         titleRow->addWidget(lblTitle);
         titleRow->addStretch();
         if (!shortcut.isEmpty()) {
             auto *lblSc = new QLabel(shortcut, this);
-            lblSc->setStyleSheet(QStringLiteral("background:transparent;color:#9aa0a8;font-size:11px;"));
+            lblSc->setObjectName(QStringLiteral("controlMenuHint"));
             titleRow->addWidget(lblSc);
         }
         textCol->addLayout(titleRow);
@@ -107,7 +66,7 @@ public:
             auto *lblSub = new QLabel(subtitle, this);
             lblSub->setWordWrap(true);
             lblSub->setMaximumWidth(215);
-            lblSub->setStyleSheet(QStringLiteral("background:transparent;color:#8a919c;font-size:11px;"));
+            lblSub->setObjectName(QStringLiteral("controlMenuHint"));
             textCol->addWidget(lblSub);
         }
         root->addLayout(textCol, 1);
@@ -115,13 +74,6 @@ public:
         setMinimumWidth(subtitle.isEmpty() ? 204 : 256);
     }
 
-protected:
-    void enterEvent(QEnterEvent *) override {
-        setStyleSheet(QStringLiteral("RichMenuRow { background:#eef2f7; border-radius:8px; }"));
-    }
-    void leaveEvent(QEvent *) override {
-        setStyleSheet(QStringLiteral("RichMenuRow { background:transparent; }"));
-    }
 };
 
 } // namespace
@@ -129,7 +81,17 @@ protected:
 ControlCenterMenu::ControlCenterMenu(QWidget *parent) : QMenu(parent) {
     setWindowFlags(windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
     setAttribute(Qt::WA_TranslucentBackground, false);
-    setStyleSheet(menuStyleSheet());
+    setObjectName(QStringLiteral("controlCenterMenu"));
+    I18n::update(this, [this] {
+        m_dirty = true;
+        if (isVisible())
+            rebuild();
+    });
+    connect(Preferences::instance(), &Preferences::themeChanged, this, [this] {
+        m_dirty = true;
+        if (isVisible())
+            rebuild();
+    });
     rebuild();
 }
 
@@ -161,7 +123,7 @@ void ControlCenterMenu::popupBelow(QWidget *anchor) {
 QMenu *ControlCenterMenu::createStyledSubmenu(const QString &iconName, const QString &title,
                                               QMenu *parentMenu) {
     auto *sub = new QMenu(title, parentMenu);
-    sub->setStyleSheet(menuStyleSheet());
+    sub->setObjectName(QStringLiteral("controlCenterMenu"));
     if (!iconName.isEmpty())
         sub->setIcon(Icons::icon(iconName, QColor(0x4e, 0x59, 0x69), 15));
     parentMenu->addMenu(sub);
@@ -182,7 +144,7 @@ void ControlCenterMenu::addSectionHeader(QMenu *menu, const QString &text) {
     auto *wa = new QWidgetAction(menu);
     auto *lbl = new QLabel(text, menu);
     lbl->setContentsMargins(14, 6, 12, 2);
-    lbl->setStyleSheet(QStringLiteral("background:transparent;color:#8a919c;font-size:12px;font-weight:600;"));
+    lbl->setObjectName(QStringLiteral("controlMenuHeading"));
     wa->setDefaultWidget(lbl);
     wa->setEnabled(false);
     menu->addAction(wa);
@@ -193,26 +155,26 @@ void ControlCenterMenu::rebuild() {
     clear();
 
     // 1. 当前屏幕 submenu
-    QString currentScreenLabel = QStringLiteral("显示器 %1").arg(m_state.currentScreen + 1);
+    QString currentScreenLabel = I18n::tr("显示器 %1").arg(m_state.currentScreen + 1);
     for (const auto &m : m_state.monitors) {
         if (m.index == m_state.currentScreen) {
             currentScreenLabel = m.primary
-                                     ? QStringLiteral("主屏幕 %1").arg(m.index + 1)
-                                     : QStringLiteral("显示器 %1").arg(m.index + 1);
+                                     ? I18n::tr("主屏幕 %1").arg(m.index + 1)
+                                     : I18n::tr("显示器 %1").arg(m.index + 1);
             break;
         }
     }
     QMenu *screenMenu = createStyledSubmenu(QStringLiteral("monitor"), currentScreenLabel, this);
     if (m_state.monitors.isEmpty()) {
-        auto *a = addRichItem(screenMenu, QStringLiteral("dot"), QStringLiteral("主屏幕 1"),
+        auto *a = addRichItem(screenMenu, QStringLiteral("dot"), I18n::tr("主屏幕 1"),
                               QString(), QString(), true);
         connect(a, &QAction::triggered, this, [this] { emit screenSelected(0); });
     } else {
         for (const auto &m : m_state.monitors) {
             const bool sel = (m.index == m_state.currentScreen);
             const QString label = m.primary
-                                      ? QStringLiteral("主屏幕 %1 (%2x%3)").arg(m.index + 1).arg(m.width).arg(m.height)
-                                      : QStringLiteral("显示器 %1 (%2x%3)").arg(m.index + 1).arg(m.width).arg(m.height);
+                                      ? I18n::tr("主屏幕 %1 (%2x%3)").arg(m.index + 1).arg(m.width).arg(m.height)
+                                      : I18n::tr("显示器 %1 (%2x%3)").arg(m.index + 1).arg(m.width).arg(m.height);
             auto *a = addRichItem(screenMenu, sel ? QStringLiteral("dot") : QString(), label,
                                   QString(), QString(), sel);
             const int idx = m.index;
@@ -221,12 +183,12 @@ void ControlCenterMenu::rebuild() {
     }
 
     // 2. 切换下一个屏幕
-    auto *nextScr = addRichItem(this, QStringLiteral("refresh"), QStringLiteral("切换下一个屏幕"),
+    auto *nextScr = addRichItem(this, QStringLiteral("refresh"), I18n::tr("切换下一个屏幕"),
                                 QString(), QStringLiteral("Ctrl+Alt+Right"));
     connect(nextScr, &QAction::triggered, this, &ControlCenterMenu::nextScreenRequested);
 
     // 3. 画质 submenu
-    QMenu *qualityMenu = createStyledSubmenu(QStringLiteral("sparkles"), QStringLiteral("画质"), this);
+    QMenu *qualityMenu = createStyledSubmenu(QStringLiteral("sparkles"), I18n::tr("画质"), this);
     struct PresetDef {
         const char *id;
         const char *label;
@@ -254,13 +216,13 @@ void ControlCenterMenu::rebuild() {
 
     // 自定义分辨率 submenu
     QMenu *customResMenu =
-        createStyledSubmenu(QStringLiteral("layout"), QStringLiteral("自定义分辨率"), qualityMenu);
+        createStyledSubmenu(QStringLiteral("layout"), I18n::tr("自定义分辨率"), qualityMenu);
     const QPair<QString, QString> resList[] = {
-        {QStringLiteral("auto"), QStringLiteral("智能 1080P (自动)")},
-        {QStringLiteral("native"), QStringLiteral("原生分辨率 (2K/4K)")},
+        {QStringLiteral("auto"), I18n::tr("智能 1080P (自动)")},
+        {QStringLiteral("native"), I18n::tr("原生分辨率 (2K/4K)")},
         {QStringLiteral("1080p"), QStringLiteral("1080P (1920x1080)")},
-        {QStringLiteral("720p"), QStringLiteral("720P (1280x720 · 高帧率)")},
-        {QStringLiteral("540p"), QStringLiteral("540P (960x540 · 极速)")},
+        {QStringLiteral("720p"), I18n::tr("720P (1280x720 · 高帧率)")},
+        {QStringLiteral("540p"), I18n::tr("540P (960x540 · 极速)")},
     };
     for (const auto &r : resList) {
         const bool sel = (m_state.resolution == r.first);
@@ -277,7 +239,7 @@ void ControlCenterMenu::rebuild() {
     for (const int fps : {144, 90, 60, 30}) {
         const bool sel = (m_state.fps == fps);
         auto *a = addRichItem(qualityMenu, sel ? QStringLiteral("dot") : QString(),
-                              QStringLiteral("%1 帧").arg(fps), QString(), QString(), sel);
+                              I18n::tr("%1 帧").arg(fps), QString(), QString(), sel);
         connect(a, &QAction::triggered, this, [this, fps] {
             emit qualityChanged(m_state.qualityPreset, m_state.resolution, fps,
                                 m_state.bitrateKbps, m_state.codec);
@@ -286,8 +248,8 @@ void ControlCenterMenu::rebuild() {
 
     qualityMenu->addSeparator();
     const QPair<QString, QString> codecs[] = {
-        {QStringLiteral("hevc"), QStringLiteral("H.265 (HEVC · 高画质省带宽)")},
-        {QStringLiteral("h264"), QStringLiteral("H.264 (低延迟通用)")},
+        {QStringLiteral("hevc"), I18n::tr("H.265 (HEVC · 高画质省带宽)")},
+        {QStringLiteral("h264"), I18n::tr("H.264 (低延迟通用)")},
     };
     for (const auto &c : codecs) {
         const bool sel = (m_state.codec == c.first);
@@ -301,35 +263,35 @@ void ControlCenterMenu::rebuild() {
     }
 
     // 4. 窗口 submenu
-    QMenu *winMenu = createStyledSubmenu(QStringLiteral("layout"), QStringLiteral("窗口"), this);
+    QMenu *winMenu = createStyledSubmenu(QStringLiteral("layout"), I18n::tr("窗口"), this);
     {
         const bool fit = (m_state.scaleMode == RemoteView::ScaleMode::Fit);
         auto *aFit = addRichItem(winMenu, fit ? QStringLiteral("dot") : QString(),
-                                 QStringLiteral("自适应"), QString(), QString(), fit);
+                                 I18n::tr("自适应"), QString(), QString(), fit);
         connect(aFit, &QAction::triggered, this, [this] {
             emit scaleModeChanged(RemoteView::ScaleMode::Fit);
         });
         auto *a11 = addRichItem(winMenu, !fit ? QStringLiteral("dot") : QString(),
-                                QStringLiteral("实际大小 1:1"), QString(), QString(), !fit);
+                                I18n::tr("实际大小 1:1"), QString(), QString(), !fit);
         connect(a11, &QAction::triggered, this, [this] {
             emit scaleModeChanged(RemoteView::ScaleMode::ActualSize);
         });
         auto *aVsync = addRichItem(winMenu, m_state.vsync ? QStringLiteral("check") : QString(),
-                                   QStringLiteral("垂直同步 (VSync)"),
-                                   QStringLiteral("关闭可解锁 90/144fps 并降低显示延迟"),
+                                   I18n::tr("垂直同步 (VSync)"),
+                                   I18n::tr("关闭可解锁 90/144fps 并降低显示延迟"),
                                    QString(), m_state.vsync);
         connect(aVsync, &QAction::triggered, this, [this] {
             emit vsyncToggled(!m_state.vsync);
         });
         auto *aMini = addRichItem(winMenu, m_state.miniWindow ? QStringLiteral("check") : QString(),
-                                  QStringLiteral("小窗模式"), QString(), QStringLiteral("Ctrl+Alt+U"),
+                                  I18n::tr("小窗模式"), QString(), QStringLiteral("Ctrl+Alt+U"),
                                   m_state.miniWindow);
         connect(aMini, &QAction::triggered, this, [this] {
             emit miniWindowToggled(!m_state.miniWindow);
         });
 
         QMenu *opacityMenu =
-            createStyledSubmenu(QStringLiteral("sliders"), QStringLiteral("小窗不透明度"), winMenu);
+            createStyledSubmenu(QStringLiteral("sliders"), I18n::tr("小窗不透明度"), winMenu);
         for (const int pct : {100, 90, 80, 70, 50}) {
             const bool sel = (m_state.miniOpacity == pct);
             auto *a = addRichItem(opacityMenu, sel ? QStringLiteral("dot") : QString(),
@@ -341,7 +303,7 @@ void ControlCenterMenu::rebuild() {
     // 5. 声音 submenu
     QMenu *audioMenu = createStyledSubmenu(
         m_state.muted ? QStringLiteral("volume-off") : QStringLiteral("volume-on"),
-        QStringLiteral("声音"), this);
+        I18n::tr("声音"), this);
     {
         auto *wa = new QWidgetAction(audioMenu);
         auto *panel = new QWidget(audioMenu);
@@ -356,29 +318,24 @@ void ControlCenterMenu::rebuild() {
             m_state.muted ? QStringLiteral("volume-off") : QStringLiteral("volume-on"),
             QColor(0x4e, 0x59, 0x69), 15));
         muteBtn->setCursor(Qt::PointingHandCursor);
-        muteBtn->setStyleSheet(QStringLiteral("QPushButton{background:transparent;border:none;}"
-                                              "QPushButton:hover{background:#eef2f7;border-radius:8px;}"));
+        muteBtn->setObjectName(QStringLiteral("controlMuteButton"));
         row->addWidget(muteBtn);
 
-        auto *lbl = new QLabel(QStringLiteral("音量"), panel);
-        lbl->setStyleSheet(QStringLiteral("background:transparent;color:#1f2329;font-size:13px;"));
+        auto *lbl = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "音量"), panel);
+        lbl->setObjectName(QStringLiteral("controlMenuTitle"));
         row->addWidget(lbl);
 
         auto *slider = new QSlider(Qt::Horizontal, panel);
         slider->setRange(0, 100);
         slider->setValue(m_state.muted ? 0 : m_state.volume);
         slider->setFixedWidth(148);
-        slider->setStyleSheet(QStringLiteral(
-            "QSlider::groove:horizontal{height:4px;background:#dfe4ec;border-radius:2px;}"
-            "QSlider::sub-page:horizontal{background:#2b6cf7;border-radius:2px;}"
-            "QSlider::handle:horizontal{width:14px;height:14px;margin:-5px 0;border-radius:7px;"
-            "background:#ffffff;border:2px solid #2b6cf7;}"));
+        slider->setObjectName(QStringLiteral("controlVolumeSlider"));
         row->addWidget(slider);
 
         auto *pctLabel = new QLabel(QStringLiteral("%1%").arg(slider->value()), panel);
         pctLabel->setFixedWidth(34);
         pctLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        pctLabel->setStyleSheet(QStringLiteral("background:transparent;color:#6e7781;font-size:12px;"));
+        pctLabel->setObjectName(QStringLiteral("controlMenuHint"));
         row->addWidget(pctLabel);
 
         connect(slider, &QSlider::valueChanged, this, [this, pctLabel, muteBtn](int v) {
@@ -404,40 +361,40 @@ void ControlCenterMenu::rebuild() {
     }
 
     // 6. 安全 submenu
-    QMenu *secMenu = createStyledSubmenu(QStringLiteral("shield"), QStringLiteral("安全"), this);
+    QMenu *secMenu = createStyledSubmenu(QStringLiteral("shield"), I18n::tr("安全"), this);
     {
         auto *aLockAfter = addRichItem(
             secMenu, m_state.lockOnDisconnect ? QStringLiteral("check") : QString(),
-            QStringLiteral("远程结束后，被控端自动锁屏"), QString(), QString(),
+            I18n::tr("远程结束后，被控端自动锁屏"), QString(), QString(),
             m_state.lockOnDisconnect);
         connect(aLockAfter, &QAction::triggered, this, [this] {
             emit lockOnDisconnectToggled(!m_state.lockOnDisconnect);
         });
 
         auto *aLockNow = addRichItem(secMenu, QStringLiteral("lock"),
-                                     QStringLiteral("立即锁定被控端屏幕"), QString());
+                                     I18n::tr("立即锁定被控端屏幕"), QString());
         connect(aLockNow, &QAction::triggered, this, &ControlCenterMenu::lockScreenNowRequested);
 
         auto *aMuteHost = addRichItem(
             secMenu, m_state.muteHost ? QStringLiteral("check") : QString(),
-            QStringLiteral("被控端静音运行"),
-            QStringLiteral("开启后会将被控端设置为静音，控制端仍能播放声音。"),
+            I18n::tr("被控端静音运行"),
+            I18n::tr("开启后会将被控端设置为静音，控制端仍能播放声音。"),
             QString(), m_state.muteHost);
         connect(aMuteHost, &QAction::triggered, this, [this] {
             emit muteHostToggled(!m_state.muteHost);
         });
 
         QMenu *privacyMenu =
-            createStyledSubmenu(QStringLiteral("eye-off"), QStringLiteral("被控端防窥模式"), secMenu);
+            createStyledSubmenu(QStringLiteral("eye-off"), I18n::tr("被控端防窥模式"), secMenu);
         const bool pOff = (m_state.privacyMode == QLatin1String("off"));
         auto *aPOff = addRichItem(privacyMenu, pOff ? QStringLiteral("dot") : QString(),
-                                  QStringLiteral("不启用"), QString(), QString(), pOff);
+                                  I18n::tr("不启用"), QString(), QString(), pOff);
         connect(aPOff, &QAction::triggered, this, [this] {
             emit privacyModeChanged(QStringLiteral("off"));
         });
         auto *aPMon = addRichItem(privacyMenu, !pOff ? QStringLiteral("dot") : QString(),
-                                  QStringLiteral("关闭显示屏"),
-                                  QStringLiteral("向被控端发送关闭物理显示器指令以防止旁观。"),
+                                  I18n::tr("关闭显示屏"),
+                                  I18n::tr("向被控端发送关闭物理显示器指令以防止旁观。"),
                                   QString(), !pOff);
         connect(aPMon, &QAction::triggered, this, [this] {
             emit privacyModeChanged(QStringLiteral("monitor_off"));
@@ -445,47 +402,47 @@ void ControlCenterMenu::rebuild() {
     }
 
     // 7. 外设 submenu
-    QMenu *periMenu = createStyledSubmenu(QStringLiteral("keyboard"), QStringLiteral("外设"), this);
+    QMenu *periMenu = createStyledSubmenu(QStringLiteral("keyboard"), I18n::tr("外设"), this);
     {
-        addSectionHeader(periMenu, QStringLiteral("键盘"));
+        addSectionHeader(periMenu, I18n::tr("键盘"));
         auto *aSysKeys = addRichItem(
             periMenu, m_state.sendSystemKeys ? QStringLiteral("check") : QString(),
-            QStringLiteral("发送系统快捷键到被控端"),
-            QStringLiteral("开启时，系统快捷键（如 Alt+Tab、Win 键）将传给被控端。"),
+            I18n::tr("发送系统快捷键到被控端"),
+            I18n::tr("开启时，系统快捷键（如 Alt+Tab、Win 键）将传给被控端。"),
             QString(), m_state.sendSystemKeys);
         connect(aSysKeys, &QAction::triggered, this, [this] {
             emit sendSystemKeysToggled(!m_state.sendSystemKeys);
         });
 
         QMenu *comboMenu =
-            createStyledSubmenu(QStringLiteral("keyboard"), QStringLiteral("发送快捷组合键"), periMenu);
+            createStyledSubmenu(QStringLiteral("keyboard"), I18n::tr("发送快捷组合键"), periMenu);
         auto addCombo = [this, comboMenu](const QString &label, const QList<quint16> &codes) {
             auto *a = addRichItem(comboMenu, QStringLiteral("chevron-right"), label, QString());
             connect(a, &QAction::triggered, this, [this, label, codes] {
                 emit keyComboRequested(label, codes);
             });
         };
-        addCombo(QStringLiteral("Ctrl + Shift + Esc (任务管理器)"), {0xE0, 0xE1, 0x29});
-        addCombo(QStringLiteral("Win + D (显示桌面)"), {0xE3, 0x07});
-        addCombo(QStringLiteral("Win + L (锁屏)"), {0xE3, 0x0F});
-        addCombo(QStringLiteral("Alt + Tab (切换窗口)"), {0xE2, 0x2B});
-        addCombo(QStringLiteral("Win + R (运行)"), {0xE3, 0x15});
+        addCombo(I18n::tr("Ctrl + Shift + Esc (任务管理器)"), {0xE0, 0xE1, 0x29});
+        addCombo(I18n::tr("Win + D (显示桌面)"), {0xE3, 0x07});
+        addCombo(I18n::tr("Win + L (锁屏)"), {0xE3, 0x0F});
+        addCombo(I18n::tr("Alt + Tab (切换窗口)"), {0xE2, 0x2B});
+        addCombo(I18n::tr("Win + R (运行)"), {0xE3, 0x15});
 
         periMenu->addSeparator();
-        addSectionHeader(periMenu, QStringLiteral("剪贴板"));
+        addSectionHeader(periMenu, I18n::tr("剪贴板"));
         auto *aClip = addRichItem(
             periMenu, m_state.clipboardSync ? QStringLiteral("check") : QStringLiteral("clipboard"),
-            QStringLiteral("双向剪贴板同步"),
-            QStringLiteral("自动在主控端与被控端之间同步文本剪贴板。"),
+            I18n::tr("双向剪贴板同步"),
+            I18n::tr("自动在主控端与被控端之间同步文本剪贴板。"),
             QString(), m_state.clipboardSync);
         connect(aClip, &QAction::triggered, this, [this] {
             emit clipboardSyncToggled(!m_state.clipboardSync);
         });
 
         periMenu->addSeparator();
-        addSectionHeader(periMenu, QStringLiteral("鼠标"));
+        addSectionHeader(periMenu, I18n::tr("鼠标"));
         QMenu *mouseMenu =
-            createStyledSubmenu(QStringLiteral("mouse"), QStringLiteral("鼠标模式"), periMenu);
+            createStyledSubmenu(QStringLiteral("mouse"), I18n::tr("鼠标模式"), periMenu);
         struct MouseOpt {
             RemoteView::MouseMode mode;
             const char *title;
@@ -510,30 +467,30 @@ void ControlCenterMenu::rebuild() {
     }
 
     // 8. 工具 submenu
-    QMenu *toolsMenu = createStyledSubmenu(QStringLiteral("wrench"), QStringLiteral("工具"), this);
+    QMenu *toolsMenu = createStyledSubmenu(QStringLiteral("wrench"), I18n::tr("工具"), this);
     {
         auto *aShot = addRichItem(toolsMenu, QStringLiteral("camera"),
-                                  QStringLiteral("截屏保存"), QStringLiteral("保存当前远控画面为 PNG"));
+                                  I18n::tr("截屏保存"), I18n::tr("保存当前远控画面为 PNG"));
         connect(aShot, &QAction::triggered, this, &ControlCenterMenu::screenshotRequested);
 
         auto *aViewOnly = addRichItem(
             toolsMenu, m_state.viewOnly ? QStringLiteral("check") : QStringLiteral("eye"),
-            QStringLiteral("启用观看模式"), QString(), QStringLiteral("Alt+Shift+V"),
+            I18n::tr("启用观看模式"), QString(), QStringLiteral("Alt+Shift+V"),
             m_state.viewOnly);
         connect(aViewOnly, &QAction::triggered, this, [this] {
             emit viewOnlyToggled(!m_state.viewOnly);
         });
 
         auto *aIdr = addRichItem(toolsMenu, QStringLiteral("refresh"),
-                                 QStringLiteral("刷新画面 (请求关键帧)"), QString());
+                                 I18n::tr("刷新画面 (请求关键帧)"), QString());
         connect(aIdr, &QAction::triggered, this, &ControlCenterMenu::refreshFrameRequested);
     }
 
     // 9. 更多 submenu
-    QMenu *moreMenu = createStyledSubmenu(QStringLiteral("more"), QStringLiteral("更多"), this);
+    QMenu *moreMenu = createStyledSubmenu(QStringLiteral("more"), I18n::tr("更多"), this);
     {
         auto *aStats = addRichItem(moreMenu, m_state.showStats ? QStringLiteral("check") : QString(),
-                                   QStringLiteral("显示网络状态"), QString(), QString(),
+                                   I18n::tr("显示网络状态"), QString(), QString(),
                                    m_state.showStats);
         connect(aStats, &QAction::triggered, this, [this] {
             emit showStatsToggled(!m_state.showStats);
@@ -541,7 +498,7 @@ void ControlCenterMenu::rebuild() {
 
         auto *aHideBall = addRichItem(
             moreMenu, m_state.hideFloatBallInFullscreen ? QStringLiteral("check") : QString(),
-            QStringLiteral("全屏状态隐藏悬浮球"), QString(), QStringLiteral("Ctrl+Alt+G"),
+            I18n::tr("全屏状态隐藏悬浮球"), QString(), QStringLiteral("Ctrl+Alt+G"),
             m_state.hideFloatBallInFullscreen);
         connect(aHideBall, &QAction::triggered, this, [this] {
             emit hideFloatBallToggled(!m_state.hideFloatBallInFullscreen);
@@ -549,8 +506,8 @@ void ControlCenterMenu::rebuild() {
 
         moreMenu->addSeparator();
         auto *aDebug = addRichItem(moreMenu, QStringLiteral("bug"),
-                                   QStringLiteral("打开调试日志与性能诊断"),
-                                   QStringLiteral("实时查看帧率、丢帧、编码/解码与网络日志"));
+                                   I18n::tr("打开调试日志与性能诊断"),
+                                   I18n::tr("实时查看帧率、丢帧、编码/解码与网络日志"));
         connect(aDebug, &QAction::triggered, this, &ControlCenterMenu::openDebugLogRequested);
     }
 
@@ -560,12 +517,12 @@ void ControlCenterMenu::rebuild() {
     auto *aFs = addRichItem(
         this,
         m_state.fullscreen ? QStringLiteral("exit-fullscreen") : QStringLiteral("fullscreen"),
-        m_state.fullscreen ? QStringLiteral("退出全屏") : QStringLiteral("全屏显示"),
+        m_state.fullscreen ? I18n::tr("退出全屏") : I18n::tr("全屏显示"),
         QString(), QStringLiteral("Ctrl+Alt+F"));
     connect(aFs, &QAction::triggered, this, &ControlCenterMenu::toggleFullscreenRequested);
 
     // 11. 退出远控 (red)
-    auto *aExit = addRichItem(this, QStringLiteral("log-out"), QStringLiteral("退出远控"),
+    auto *aExit = addRichItem(this, QStringLiteral("log-out"), I18n::tr("退出远控"),
                               QString(), QString(), false, true);
     connect(aExit, &QAction::triggered, this, &ControlCenterMenu::disconnectRequested);
 }

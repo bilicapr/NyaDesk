@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net"
@@ -37,6 +38,7 @@ type daemon struct {
 	reload        chan struct{}
 	rotatePairing chan struct{}
 	enableSignal  bool
+	p2pPort       int
 
 	mu             sync.Mutex
 	cfg            config.Settings
@@ -279,7 +281,7 @@ func (a *daemon) VideoDropped(role string, data []byte) {
 
 // watchNetwork periodically snapshots local interface IPs so a Wi-Fi/Ethernet/VPN
 // switch immediately invalidates stale STUN mappings and kicks signaling reconnect.
-func (a *daemon) watchNetwork(sockets punch.Sockets) {
+func (a *daemon) watchNetwork() {
 	snapshot := func() string {
 		addrs, err := net.InterfaceAddrs()
 		if err != nil {
@@ -308,12 +310,12 @@ func (a *daemon) watchNetwork(sockets punch.Sockets) {
 			if cur != "" && cur != prev {
 				prev = cur
 				a.log.Info("local network interfaces changed; refreshing STUN and signaling")
-				sockets.InvalidateSTUNCache()
 				a.mu.Lock()
-				stunServers := a.cfg.STUN
+				if sm := a.sessions.Load(); sm != nil {
+					sm.RefreshSTUN(a.cfg.STUN)
+				}
 				client := a.client
 				a.mu.Unlock()
-				sockets.WarmSTUN(a.ctx, stunServers)
 				if client != nil {
 					client.ReconnectNow()
 				}
@@ -471,6 +473,19 @@ func (a *daemon) savePeer(server string, p signal.Peer) error {
 	return nil
 }
 
+func (a *daemon) openP2P(port int, preferPhysical bool) (punch.Sockets, *quicx.Transport, error) {
+	sockets, err := punch.OpenWithOptions(port, punch.OpenOptions{PreferPhysicalUDP: preferPhysical}, a.log)
+	if err != nil {
+		return punch.Sockets{}, nil, fmt.Errorf("open UDP sockets: %w", err)
+	}
+	transport, err := quicx.New(a.ctx, sockets, a.id, a.log)
+	if err != nil {
+		sockets.Close()
+		return punch.Sockets{}, nil, fmt.Errorf("start QUIC listeners: %w", err)
+	}
+	return sockets, transport, nil
+}
+
 func (a *daemon) update(params json.RawMessage) error {
 	var p struct {
 		Server            *string   `json:"server_url"`
@@ -541,8 +556,45 @@ func (a *daemon) update(params json.RawMessage) error {
 	if p.PairingCustomCode != nil {
 		next.PairingCustomCode = strings.TrimSpace(*p.PairingCustomCode)
 	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	routeChanged := next.PreferPhysicalUDP != a.cfg.PreferPhysicalUDP
+	stunChanged := !slices.Equal(next.STUN, a.cfg.STUN)
+	sm := a.sessions.Load()
+	var sockets punch.Sockets
+	var transport *quicx.Transport
+	if routeChanged && sm != nil {
+		var err error
+		sockets, transport, err = a.openP2P(a.p2pPort, next.PreferPhysicalUDP)
+		if err != nil && a.p2pPort != 0 {
+			// The old path still owns the requested port. Advertise fresh
+			// ephemeral sockets rather than disrupting its active sessions.
+			a.log.Warn("could not reuse configured UDP port during route change", "port", a.p2pPort, "error", err)
+			sockets, transport, err = a.openP2P(0, next.PreferPhysicalUDP)
+		}
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if transport != nil {
+				transport.Close()
+				sockets.Close()
+			}
+		}()
+	}
 	if err := next.Save(a.dir); err != nil {
 		return err
+	}
+	if transport != nil {
+		if !sm.ReplaceNetwork(sockets, transport) {
+			return errors.New("session manager is shutting down")
+		}
+		transport = nil // transferred to the session manager
+		a.log.Info("p2p udp routing updated for new sessions", "prefer_physical_udp", next.PreferPhysicalUDP)
+	}
+	if sm != nil && (routeChanged || stunChanged) {
+		sm.RefreshSTUN(next.STUN)
 	}
 	changed := next.ServerURL != a.cfg.ServerURL
 	// Switching flavour or cadence should show up at once instead of at the
@@ -550,9 +602,6 @@ func (a *daemon) update(params json.RawMessage) error {
 	pairingChanged := next.PairingRefresh != a.cfg.PairingRefresh ||
 		next.PairingMode != a.cfg.PairingMode ||
 		next.PairingCustomCode != a.cfg.PairingCustomCode
-	if next.PreferPhysicalUDP != a.cfg.PreferPhysicalUDP {
-		a.log.Info("p2p udp routing preference saved; restart required", "prefer_physical_udp", next.PreferPhysicalUDP)
-	}
 	a.cfg = next
 	if changed {
 		a.client = nil
@@ -667,11 +716,13 @@ func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *
 		if a.client != client {
 			return fail("SIGNAL_REJECTED", "signaling server is changing")
 		}
+		cfg = a.cfg
 		sm := a.sessions.Load()
 		if sm == nil {
 			return fail("SIGNAL_REJECTED", "session manager is starting")
 		}
 		id, err := sm.Start(client, p.ID, a.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, a.name, friendlyPlatform(), cfg.STUN, session.StartOption{
+			RequestID:    req.ID,
 			RelayEnabled: cfg.RelayEnabled(),
 			RelayURL:     cfg.EffectiveRelayURL(),
 		})

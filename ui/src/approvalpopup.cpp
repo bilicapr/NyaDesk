@@ -1,3 +1,5 @@
+#include "appstyle.h"
+#include "preferences.h"
 #include "approvalpopup.h"
 #include "icons.h"
 
@@ -41,7 +43,7 @@ ApprovalPopup::ApprovalPopup(const Request &req, QWidget *parent)
       m_remainingSec(req.timeoutSeconds > 0 ? req.timeoutSeconds : 45) {
     setWindowFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     setAttribute(Qt::WA_TranslucentBackground);
-    setWindowTitle(QStringLiteral("远程协助连接请求"));
+    setWindowTitle(I18n::tr("远程协助连接请求"));
 
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(kShadowPad, kShadowPad, kShadowPad, kShadowPad);
@@ -50,74 +52,7 @@ ApprovalPopup::ApprovalPopup(const Request &req, QWidget *parent)
     auto *card = new QFrame(this);
     card->setObjectName(QStringLiteral("approvalCard"));
     card->setFixedWidth(kCardWidth);
-    card->setStyleSheet(QStringLiteral(R"(
-QFrame#approvalCard {
-    background: #ffffff;
-    border: 1px solid #dce1e8;
-    border-radius: 14px;
-    font-family: "HarmonyOS Sans SC", "HarmonyOS Sans SC Medium", "Microsoft YaHei UI", "Segoe UI", sans-serif;
-}
-QFrame#approvalInfoBox {
-    background: #f7f8fa;
-    border: 1px solid #eceff4;
-    border-radius: 10px;
-}
-QLabel#approvalTitle {
-    color: #1f2329;
-    font-size: 15px;
-    font-weight: 700;
-    background: transparent;
-}
-QLabel#approvalKey {
-    color: #6b7280;
-    font-size: 12px;
-    background: transparent;
-}
-QLabel#approvalVal {
-    color: #1f2329;
-    font-size: 13px;
-    font-weight: 600;
-    background: transparent;
-}
-QLabel#approvalMuted {
-    color: #8a919c;
-    font-size: 12px;
-    background: transparent;
-}
-QPushButton#approvalAccept {
-    background: #1a9c5b;
-    color: #ffffff;
-    border: none;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 13px;
-    font-weight: 600;
-}
-QPushButton#approvalAccept:hover { background: #15844c; }
-QPushButton#approvalAccept:pressed { background: #116d3e; }
-QPushButton#approvalViewOnly {
-    background: #f2f4f7;
-    color: #1f2329;
-    border: 1px solid #dcdfe6;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 13px;
-    font-weight: 500;
-}
-QPushButton#approvalViewOnly:hover { background: #e6ebf2; border-color: #c8cfd9; }
-QPushButton#approvalViewOnly:pressed { background: #dce2ec; }
-QPushButton#approvalReject {
-    background: #e53935;
-    color: #ffffff;
-    border: none;
-    border-radius: 8px;
-    padding: 8px 12px;
-    font-size: 13px;
-    font-weight: 600;
-}
-QPushButton#approvalReject:hover { background: #cc2e2a; }
-QPushButton#approvalReject:pressed { background: #b32420; }
-)"));
+
 
     auto *shadow = new QGraphicsDropShadowEffect(card);
     shadow->setBlurRadius(22);
@@ -143,7 +78,7 @@ QPushButton#approvalReject:pressed { background: #b32420; }
     iconLabel->setStyleSheet(QStringLiteral("background:transparent;"));
     headerRow->addWidget(iconLabel);
 
-    auto *titleLabel = new QLabel(QStringLiteral("远程协助连接请求"), card);
+    auto *titleLabel = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "远程协助连接请求"), card);
     titleLabel->setObjectName(QStringLiteral("approvalTitle"));
     headerRow->addWidget(titleLabel);
     headerRow->addStretch();
@@ -156,8 +91,8 @@ QPushButton#approvalReject:pressed { background: #b32420; }
 
     // --- Warning subtitle ---
     auto *subtitle = new QLabel(
-        req.hasPairingCode ? QStringLiteral("对方已提供配对码，正在请求连接您的电脑")
-                           : QStringLiteral("对方未使用配对码，正在请求连接您的电脑"),
+        req.hasPairingCode ? I18n::tr("对方已提供配对码，正在请求连接您的电脑")
+                           : I18n::tr("对方未使用配对码，正在请求连接您的电脑"),
         card);
     subtitle->setWordWrap(true);
     subtitle->setStyleSheet(
@@ -192,7 +127,7 @@ QPushButton#approvalReject:pressed { background: #b32420; }
     };
 
     // Row 0: 控制者设备
-    grid->addWidget(makeKey(QStringLiteral("控制者设备")), 0, 0, Qt::AlignTop);
+    grid->addWidget(makeKey(I18n::tr("控制者设备")), 0, 0, Qt::AlignTop);
     const QString name = req.fromName.trimmed();
     const QString formattedId = formatDeviceId(req.fromDeviceId);
     if (!name.isEmpty() && !formattedId.isEmpty()) {
@@ -207,20 +142,20 @@ QPushButton#approvalReject:pressed { background: #b32420; }
         grid->addLayout(devCol, 0, 1);
     } else {
         const QString fallbackDev =
-            !name.isEmpty() ? name : (!formattedId.isEmpty() ? formattedId : QStringLiteral("未知设备"));
+            !name.isEmpty() ? name : (!formattedId.isEmpty() ? formattedId : I18n::tr("未知设备"));
         grid->addWidget(makeVal(fallbackDev), 0, 1);
     }
 
     // Row 1: 操作系统
-    grid->addWidget(makeKey(QStringLiteral("操作系统")), 1, 0, Qt::AlignVCenter);
+    grid->addWidget(makeKey(I18n::tr("操作系统")), 1, 0, Qt::AlignVCenter);
     const QString platform =
-        req.fromPlatform.trimmed().isEmpty() ? QStringLiteral("未知") : req.fromPlatform.trimmed();
+        req.fromPlatform.trimmed().isEmpty() ? I18n::tr("未知") : req.fromPlatform.trimmed();
     grid->addWidget(makeVal(platform), 1, 1);
 
     // Row 2: 公网 IP
-    grid->addWidget(makeKey(QStringLiteral("公网 IP")), 2, 0, Qt::AlignVCenter);
+    grid->addWidget(makeKey(I18n::tr("公网 IP")), 2, 0, Qt::AlignVCenter);
     const QString publicIp = req.fromPublicIp.trimmed().isEmpty()
-                                 ? QStringLiteral("局域网直连 / 未知")
+                                 ? I18n::tr("局域网直连 / 未知")
                                  : req.fromPublicIp.trimmed();
     grid->addWidget(makeVal(publicIp), 2, 1);
 
@@ -231,31 +166,31 @@ QPushButton#approvalReject:pressed { background: #b32420; }
     btnRow->setContentsMargins(0, 2, 0, 0);
     btnRow->setSpacing(8);
 
-    auto *acceptBtn = new QPushButton(QStringLiteral("同意"), card);
+    auto *acceptBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "同意"), card);
     acceptBtn->setObjectName(QStringLiteral("approvalAccept"));
-    acceptBtn->setIcon(Icons::icon(QStringLiteral("check"), QColor(0xff, 0xff, 0xff), 15));
+    AppStyle::bindColorIcon(acceptBtn, QStringLiteral("check"), QColor(0xff, 0xff, 0xff), 15);
     acceptBtn->setIconSize(QSize(15, 15));
     acceptBtn->setCursor(Qt::PointingHandCursor);
     connect(acceptBtn, &QPushButton::clicked, this, [this] { decideAccept(m_allowControl); });
     btnRow->addWidget(acceptBtn, 1);
 
     if (m_allowControl) {
-        auto *viewOnlyBtn = new QPushButton(QStringLiteral("仅观看"), card);
+        auto *viewOnlyBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "仅观看"), card);
         viewOnlyBtn->setObjectName(QStringLiteral("approvalViewOnly"));
-        viewOnlyBtn->setIcon(Icons::icon(QStringLiteral("eye"), QColor(0x1f, 0x23, 0x29), 15));
+        AppStyle::bindColorIcon(viewOnlyBtn, QStringLiteral("eye"), QColor(0x1f, 0x23, 0x29), 15);
         viewOnlyBtn->setIconSize(QSize(15, 15));
         viewOnlyBtn->setCursor(Qt::PointingHandCursor);
         connect(viewOnlyBtn, &QPushButton::clicked, this, [this] { decideAccept(false); });
         btnRow->addWidget(viewOnlyBtn, 1);
     }
 
-    auto *rejectBtn = new QPushButton(QStringLiteral("拒绝"), card);
+    auto *rejectBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "拒绝"), card);
     rejectBtn->setObjectName(QStringLiteral("approvalReject"));
-    rejectBtn->setIcon(Icons::icon(QStringLiteral("close"), QColor(0xff, 0xff, 0xff), 15));
+    AppStyle::bindColorIcon(rejectBtn, QStringLiteral("close"), QColor(0xff, 0xff, 0xff), 15);
     rejectBtn->setIconSize(QSize(15, 15));
     rejectBtn->setCursor(Qt::PointingHandCursor);
     connect(rejectBtn, &QPushButton::clicked, this,
-            [this] { decideReject(QStringLiteral("对方拒绝了连接请求")); });
+            [this] { decideReject(I18n::tr("对方拒绝了连接请求")); });
     btnRow->addWidget(rejectBtn, 1);
 
     layout->addLayout(btnRow);
@@ -310,7 +245,7 @@ void ApprovalPopup::closeEvent(QCloseEvent *event) {
         m_timer->stop();
     if (!m_decided) {
         m_decided = true;
-        emit rejected(m_sessionId, QStringLiteral("对方拒绝了连接请求"));
+        emit rejected(m_sessionId, I18n::tr("对方拒绝了连接请求"));
     }
     QWidget::closeEvent(event);
 }
@@ -324,7 +259,7 @@ void ApprovalPopup::onTick() {
     if (m_remainingSec <= 0) {
         m_remainingSec = 0;
         updateCountdownBadge();
-        decideReject(QStringLiteral("等待确认超时"));
+        decideReject(I18n::tr("等待确认超时"));
         return;
     }
     updateCountdownBadge();

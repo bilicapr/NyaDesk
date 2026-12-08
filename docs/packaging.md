@@ -90,7 +90,7 @@ make ui dist
 
 ### Windows：让 P2P 优先使用实体网卡
 
-在 **设置 → 网络 → P2P 优先使用实体网卡** 打开选项并保存，再从托盘彻底退出并重启 NyaDesk。切换 Wi-Fi / 网线后如需重新选卡，也请重启。该选项默认关闭，对应 `settings.json` 的 `"prefer_physical_udp": true`。
+在 **设置 → 网络 → P2P 优先使用实体网卡** 打开选项后自动保存，无需重启；后续建立的会话使用新路径，已连接的会话保留原路径。该选项默认关闭，对应 `settings.json` 的 `"prefer_physical_udp": true`。
 
 开启后，每个地址族的 STUN、UDP 打洞和直连 QUIC 共用绑定到实体网卡的 UDP 套接字，只公布实际绑定的本地地址。没有可用的实体默认路由或绑定失败时，仍走系统路由；信令和中继不绑定网卡。可在日志中查找 `p2p udp bound to physical interface` 或 `p2p physical interface unavailable`。
 
@@ -104,6 +104,12 @@ make ui dist
   `dist/NyaDesk/` 后运行 `scripts/make-installer.sh`，产出 `.run` 安装器；
   `installscript.qs` 已处理 Linux 可执行权限与 `.desktop` 快捷方式。
 - 未验证前不要把 Linux 包标为可用。
+
+## 桌面语言与外观
+
+在 **设置 → 常规** 切换简体中文、繁體中文、English 或日本語，以及浅色／深色外观。两项默认跟随系统，切换无需重启；不支持的系统语言回退到 English。应用和 Qt 对话框的语言资源随主程序打包。
+
+网络页的有效文本在停止输入或离开输入框后自动写入配置，选项开关即时保存。修改信令服务器会重新连接信令；STUN 和网卡选择用于后续新建的会话。
 
 ## 许可注意
 

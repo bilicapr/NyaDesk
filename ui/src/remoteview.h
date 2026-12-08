@@ -63,12 +63,13 @@ public:
     explicit RemoteView(QWidget *parent = nullptr);
     ~RemoteView() override;
 
-    void setSessionId(qint64 id);
+    void setSessionId(quint64 id);
     void setControlEnabled(bool enabled);
     bool controlEnabled() const { return m_controlEnabled; }
     void clear();
 
     void setStatistics(double rttMs, bool showOverlay);
+    void setTransport(const QString &transport);
     void setRemoteAddr(const QString &addr);
     void setOverlayVisible(bool visible);
     bool overlayVisible() const { return m_overlayVisible; }
@@ -101,7 +102,6 @@ public:
 
 public slots:
     // Legacy compatibility slot: payload = 30-byte frame header + Annex-B access unit.
-    void handleVideoFrame(const QByteArray &payload);
 
 signals:
     void inputEvent(const QJsonObject &event);
@@ -136,7 +136,7 @@ private:
     void installKeyboardHook();
     void uninstallKeyboardHook();
     void emitHidKey(quint16 code, bool down);
-    void releaseAllHeldKeys();
+    void releaseHeldInput();
 #ifdef Q_OS_WIN
     bool handleLowLevelKey(unsigned long msg, unsigned long vkCode,
                            unsigned long scanCode, unsigned long flags);
@@ -245,7 +245,7 @@ private:
     std::atomic<quint64> m_rxFramesWindow{0};
     std::atomic<quint64> m_idrFramesWindow{0};
     std::atomic<quint64> m_lostFramesWindow{0};
-    std::atomic<qint64> m_sessionId{0};
+    std::atomic<quint64> m_sessionId{0};
     std::atomic<bool> m_zeroCopyActive{false};
 
     // Session & view settings
@@ -254,11 +254,14 @@ private:
     MouseMode m_mouseMode = MouseMode::Smart;
     bool m_sendSystemKeys = true;
     QSet<quint16> m_heldKeys;
+    QSet<int> m_heldMouseButtons;
+    quint64 m_focusGeneration = 0;
     bool m_winLeftHeld = false;
     bool m_winRightHeld = false;
     QSize m_sourceSize;
     QPointF m_panOffset;
     int m_lastScreen = -1;
+    QString m_transport;
     QString m_qualityTag = QStringLiteral("auto");
 
     // 125Hz mouse-move coalescing + fractional wheel accumulator

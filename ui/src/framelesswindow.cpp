@@ -1,5 +1,7 @@
+#include "appstyle.h"
 #include "framelesswindow.h"
 #include "icons.h"
+#include "preferences.h"
 
 #include <QColor>
 #include <QEvent>
@@ -526,12 +528,18 @@ void FramelessWindow::installTitleBar(QWidget *leftContent) {
     };
     auto *minimize = makeButton(QStringLiteral("minimize"), QStringLiteral("titleButton"));
     m_minimizeButton = minimize;
+    AppStyle::bindColorIcon(minimize, QStringLiteral("minimize"), iconColor, 13);
     m_maximizeButton = makeButton(QStringLiteral("maximize"), QStringLiteral("titleButton"));
     auto *close = makeButton(QStringLiteral("close"), QStringLiteral("titleButtonClose"));
     close->installEventFilter(this);
     m_titleLayout->addWidget(minimize);
     m_titleLayout->addWidget(m_maximizeButton);
     m_titleLayout->addWidget(close);
+    connect(Preferences::instance(), &Preferences::themeChanged, this, [this, close] {
+        close->setIcon(Icons::icon(QStringLiteral("close"), QColor(0x3c, 0x40, 0x48), 13));
+        m_maximizeButton->setIcon(Icons::icon(isMaximized() ? QStringLiteral("restore") : QStringLiteral("maximize"),
+                                            QColor(0x3c, 0x40, 0x48), 13));
+    });
     connect(minimize, &QPushButton::clicked, this, &FramelessWindow::showMinimized);
     connect(m_maximizeButton, &QPushButton::clicked, this, &FramelessWindow::toggleMaximize);
     connect(close, &QPushButton::clicked, this, &FramelessWindow::close);

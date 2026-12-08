@@ -1,3 +1,4 @@
+#include "preferences.h"
 #include "remoteview.h"
 
 #include <chrono>
@@ -18,7 +19,6 @@
 #include <QResizeEvent>
 #include <QVector2D>
 #include <QWheelEvent>
-#include <QtEndian>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -88,7 +88,6 @@ struct RemoteView::WglDxFns {
 
 namespace {
 
-constexpr int kFrameHeader = 30;
 // 队列按"时间预算"限流，而不是固定帧数：3 帧在 60fps 下是 50ms，240fps 下只剩
 // 12.5ms，连首帧解码初始化（实测 ~83ms）都撑不过，必然触发溢出。
 // 100ms 预算覆盖初始化/长帧抖动，32 帧硬上限只做安全阀（正常由时间预算先触发）。
@@ -101,14 +100,6 @@ qint64 steadyNowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
-}
-
-quint64 readU64(const QByteArray &b, int off) {
-    return qFromLittleEndian<quint64>(reinterpret_cast<const uchar *>(b.constData() + off));
-}
-
-quint16 readU16(const QByteArray &b, int off) {
-    return qFromLittleEndian<quint16>(reinterpret_cast<const uchar *>(b.constData() + off));
 }
 
 // Qt::Key -> USB HID Usage Code (Keyboard/Keypad, 0x07 page).
@@ -376,7 +367,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
     setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
     setMinimumSize(320, 200);
 
-    m_waitingLabel = new QLabel(QStringLiteral("正在连接并等待画面…"), this);
+    m_waitingLabel = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "正在连接并等待画面…"), this);
     m_waitingLabel->setAlignment(Qt::AlignCenter);
     m_waitingLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_waitingLabel->setStyleSheet(QStringLiteral(
@@ -461,7 +452,7 @@ RemoteView::RemoteView(QWidget *parent) : QOpenGLWidget(parent) {
                                         .arg(m_sourceSize.height())
                                   : QString();
             snap.remoteAddr = m_remoteAddr;
-            DebugLog::instance()->updateUiPerf(snap);
+            DebugLog::instance()->updateUiPerf(QString::number(m_sessionId.load()), snap);
         }
 
         refreshHudOverlay();
@@ -649,7 +640,7 @@ void RemoteView::initializeGL() {
         m_program.reset();
         if (m_waitingLabel) {
             m_waitingLabel->setText(
-                QStringLiteral("OpenGL 渲染初始化失败，请更新显卡驱动或切换渲染模式"));
+                I18n::tr("OpenGL 渲染初始化失败，请更新显卡驱动或切换渲染模式"));
             m_waitingLabel->show();
         }
         return;
@@ -1125,7 +1116,7 @@ void RemoteView::decodeLoop() {
         nyadesk_decoder_destroy(decoder);
 }
 
-void RemoteView::setSessionId(qint64 id) {
+void RemoteView::setSessionId(quint64 id) {
     m_sessionId.store(id, std::memory_order_release);
 }
 
@@ -1134,7 +1125,7 @@ void RemoteView::setControlEnabled(bool enabled) {
     if (!enabled) {
         m_mouseFlushTimer.stop();
         m_hasPendingMousePos = false;
-        releaseAllHeldKeys();
+        releaseHeldInput();
         uninstallKeyboardHook();
     } else if (hasFocus() && m_sendSystemKeys) {
         installKeyboardHook();
@@ -1145,7 +1136,7 @@ void RemoteView::setControlEnabled(bool enabled) {
 void RemoteView::setSendSystemKeys(bool enabled) {
     m_sendSystemKeys = enabled;
     if (!enabled) {
-        releaseAllHeldKeys();
+        releaseHeldInput();
         uninstallKeyboardHook();
     } else if (hasFocus() && m_controlEnabled) {
         installKeyboardHook();
@@ -1173,18 +1164,25 @@ void RemoteView::emitHidKey(quint16 code, bool down) {
     emit inputEvent(ev);
 }
 
-void RemoteView::releaseAllHeldKeys() {
+void RemoteView::releaseHeldInput() {
+    ++m_focusGeneration;
+    m_mouseFlushTimer.stop();
+    m_hasPendingMousePos = false;
     m_winLeftHeld = false;
     m_winRightHeld = false;
-    if (m_heldKeys.isEmpty())
-        return;
     const QList<quint16> keys = m_heldKeys.values();
     m_heldKeys.clear();
     for (quint16 code : keys) {
-        QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("key")},
-                       {QStringLiteral("code"), int(code)},
-                       {QStringLiteral("down"), false}};
-        emit inputEvent(ev);
+        emit inputEvent(QJsonObject{{QStringLiteral("kind"), QStringLiteral("key")},
+                                    {QStringLiteral("code"), int(code)},
+                                    {QStringLiteral("down"), false}});
+    }
+    const QList<int> buttons = m_heldMouseButtons.values();
+    m_heldMouseButtons.clear();
+    for (int button : buttons) {
+        emit inputEvent(QJsonObject{{QStringLiteral("kind"), QStringLiteral("mouse_button")},
+                                    {QStringLiteral("button"), button},
+                                    {QStringLiteral("down"), false}});
     }
 }
 
@@ -1263,7 +1261,11 @@ bool RemoteView::handleLowLevelKey(unsigned long msg, unsigned long vkCode,
         // the Qt event queue and return immediately (<5 us) so Windows never
         // stalls system input or silently removes the hook.
         QMetaObject::invokeMethod(
-            this, [this, hid, down] { emitHidKey(hid, down); }, Qt::QueuedConnection);
+            this, [this, hid, down, generation = m_focusGeneration] {
+                if (generation == m_focusGeneration && m_controlEnabled && hasFocus() &&
+                    isActiveWindow())
+                    emitHidKey(hid, down);
+            }, Qt::QueuedConnection);
     };
 
     if (vkCode == VK_LWIN || vkCode == VK_RWIN) {
@@ -1308,7 +1310,7 @@ bool RemoteView::event(QEvent *e) {
         }
     }
     if (e->type() == QEvent::WindowDeactivate) {
-        releaseAllHeldKeys();
+        releaseHeldInput();
         uninstallKeyboardHook();
     }
     return QOpenGLWidget::event(e);
@@ -1320,7 +1322,7 @@ void RemoteView::focusInEvent(QFocusEvent *event) {
 }
 
 void RemoteView::focusOutEvent(QFocusEvent *event) {
-    releaseAllHeldKeys();
+    releaseHeldInput();
     uninstallKeyboardHook();
     QOpenGLWidget::focusOutEvent(event);
 }
@@ -1368,6 +1370,11 @@ void RemoteView::setStatistics(double rttMs, bool showOverlay) {
     m_rttMs = rttMs;
     setOverlayVisible(showOverlay);
     refreshHudOverlay();
+}
+
+void RemoteView::setTransport(const QString &transport) {
+    if (!transport.isEmpty())
+        m_transport = transport;
 }
 
 void RemoteView::setRemoteAddr(const QString &addr) {
@@ -1456,31 +1463,13 @@ bool RemoteView::saveScreenshot(const QString &filePath) {
     return grabFramebuffer().save(filePath, "PNG");
 }
 
-void RemoteView::handleVideoFrame(const QByteArray &payload) {
-    if (payload.size() <= kFrameHeader)
-        return;
-    VideoPacket pkt;
-    pkt.buffer = payload;
-    pkt.sessionId = readU64(pkt.buffer, 0);
-    pkt.seq = readU64(pkt.buffer, 8);
-    pkt.flags = static_cast<quint8>(pkt.buffer[16]);
-    pkt.screen = static_cast<quint8>(pkt.buffer[17]);
-    pkt.width = readU16(pkt.buffer, 18);
-    pkt.height = readU16(pkt.buffer, 20);
-    pkt.ptsUs = readU64(pkt.buffer, 22);
-    pkt.nalOffset = kFrameHeader;
-    pkt.nalLength = int(pkt.buffer.size() - kFrameHeader);
-    pkt.rxSteadyUs = steadyNowUs();
-    enqueueVideoPacket(std::move(pkt));
-}
-
 void RemoteView::enqueueVideoPacket(VideoPacket &&pkt) {
     if (pkt.nalLength <= 0)
         return;
 
     // Validate session_id to drop stale packets from closed/previous sessions.
-    const qint64 expectedSid = m_sessionId.load(std::memory_order_acquire);
-    if (expectedSid > 0 && pkt.sessionId != 0 && pkt.sessionId != quint64(expectedSid))
+    const quint64 expectedSid = m_sessionId.load(std::memory_order_acquire);
+    if (expectedSid == 0 || pkt.sessionId != expectedSid)
         return;
 
     const qint64 nowUs = steadyNowUs();
@@ -1502,6 +1491,8 @@ void RemoteView::enqueueVideoPacket(VideoPacket &&pkt) {
 
     {
         std::lock_guard<std::mutex> lock(m_queueMutex);
+        if (m_hasSeq && seq <= m_lastSeq)
+            return;
         if (m_hasSeq && seq > m_lastSeq + 1 && seq - m_lastSeq < 1000) {
             const quint64 gap = seq - m_lastSeq - 1;
             m_lostFramesWindow.fetch_add(gap, std::memory_order_relaxed);
@@ -1581,7 +1572,7 @@ void RemoteView::refreshHudOverlay() {
                  .arg(secs / 3600, 2, 10, QLatin1Char('0'))
                  .arg((secs / 60) % 60, 2, 10, QLatin1Char('0'))
                  .arg(secs % 60, 2, 10, QLatin1Char('0'));
-    lines << QStringLiteral("UDP P2P");
+    lines << (m_transport == QLatin1String("relay") ? I18n::tr("中继") : QStringLiteral("UDP P2P"));
     lines << QStringLiteral("%1/%2 fps").arg(qRound(m_fps)).arg(qRound(m_renderFps));
     if (m_kbps >= 1000.0)
         lines << QStringLiteral("%1 Mbps").arg(m_kbps / 1000.0, 0, 'f', 1);
@@ -1608,9 +1599,9 @@ void RemoteView::refreshHudOverlay() {
     const QString codecName = codecLabel(m_codecId.load(std::memory_order_relaxed));
     const QString hwTag =
         m_hwDecode.load(std::memory_order_relaxed)
-            ? (m_zeroCopyActive.load(std::memory_order_relaxed) ? QStringLiteral("硬解·零拷贝")
-                                                                : QStringLiteral("硬解"))
-            : QStringLiteral("软解");
+            ? (m_zeroCopyActive.load(std::memory_order_relaxed) ? I18n::tr("硬解·零拷贝")
+                                                                : I18n::tr("硬解"))
+            : I18n::tr("软解");
     lines << QStringLiteral("%1 %2").arg(hwTag, codecName);
 
     const QString text = lines.join(QLatin1Char('\n'));
@@ -1656,6 +1647,10 @@ void RemoteView::sendButton(QMouseEvent *event, bool down) {
     case Qt::ForwardButton: button = 5; break;
     default: return;
     }
+    if (down)
+        m_heldMouseButtons.insert(button);
+    else if (!m_heldMouseButtons.remove(button))
+        return;
     QJsonObject ev{{QStringLiteral("kind"), QStringLiteral("mouse_button")},
                    {QStringLiteral("button"), button},
                    {QStringLiteral("down"), down}};

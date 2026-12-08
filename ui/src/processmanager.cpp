@@ -1,3 +1,4 @@
+#include "preferences.h"
 #include "processmanager.h"
 
 #include <QCoreApplication>
@@ -46,7 +47,7 @@ void ProcessManager::hideConsoleWindow(QProcess::CreateProcessArguments *args) {
 bool ProcessManager::start(const QString &profile) {
     const QString net = findExecutable(QStringLiteral("nyadesk-net.exe"));
     if (net.isEmpty()) {
-        m_lastError = QStringLiteral("未找到 nyadesk-net.exe");
+        m_lastError = I18n::tr("未找到 nyadesk-net.exe");
         return false;
     }
 
@@ -108,7 +109,7 @@ bool ProcessManager::start(const QString &profile) {
     }
 
     if (!m_net->waitForStarted(1500)) {
-        m_lastError = QStringLiteral("启动 nyadesk-net 失败：%1").arg(m_net->errorString());
+        m_lastError = I18n::tr("启动 nyadesk-net 失败：%1").arg(m_net->errorString());
         stop();
         return false;
     }

@@ -20,6 +20,7 @@ import (
 )
 
 func openTestSessionPair(t *testing.T, ctx context.Context, allow Permission) (clientSess, hostSess *Session) {
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	t.Helper()
 	newPeer := func() (*Transport, *device.Identity, netip.AddrPort) {
 		t.Helper()

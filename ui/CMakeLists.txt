@@ -1,4 +1,4 @@
-find_package(Qt6 REQUIRED COMPONENTS Widgets Network OpenGL OpenGLWidgets Svg)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network OpenGL OpenGLWidgets Svg LinguistTools)
 
 set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
@@ -22,6 +22,8 @@ add_executable(nyadesk-ui WIN32
     src/netclient.cpp
     src/netclient.h
     src/pages.cpp
+    src/preferences.cpp
+    src/preferences.h
     src/processmanager.cpp
     src/processmanager.h
     src/pages.h
@@ -83,4 +85,26 @@ else()
     set_target_properties(nyadesk-ui PROPERTIES
         BUILD_RPATH "${NYADESK_CARGO_DIR}/debug"
     )
+endif()
+
+qt_add_translations(nyadesk-ui
+    TS_FILES i18n/nyadesk_en.ts i18n/nyadesk_ja.ts i18n/nyadesk_zh_TW.ts
+    LUPDATE_OPTIONS -no-obsolete -locations none
+    RESOURCE_PREFIX /i18n
+)
+# Bundle Qt's standard dialog/button strings next to the application catalogs.
+get_target_property(qt_qmake Qt6::qmake IMPORTED_LOCATION)
+if (qt_qmake)
+    execute_process(COMMAND "${qt_qmake}" -query QT_INSTALL_TRANSLATIONS
+                    OUTPUT_VARIABLE qt_translations OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
+set(qt_dialog_catalogs)
+foreach(lang zh_CN zh_TW ja)
+    if (EXISTS "${qt_translations}/qtbase_${lang}.qm")
+        list(APPEND qt_dialog_catalogs "${qt_translations}/qtbase_${lang}.qm")
+    endif()
+endforeach()
+if (qt_dialog_catalogs)
+    qt_add_resources(nyadesk-ui qt_dialog_translations PREFIX /i18n
+                     BASE "${qt_translations}" FILES ${qt_dialog_catalogs})
 endif()
