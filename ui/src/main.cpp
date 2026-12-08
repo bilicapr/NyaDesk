@@ -4,6 +4,7 @@
 #include <QFontDatabase>
 #include <QIcon>
 #include <QSurfaceFormat>
+#include <QSysInfo>
 
 #include "appstyle.h"
 #include "debuglog.h"
@@ -47,6 +48,7 @@ void loadBundledFonts() {
 
 int main(int argc, char **argv) {
     DebugLog::installQtHandler();
+    DebugLog::installCrashHandler();
     // Default swapInterval=0 unlocks 90/144fps rendering and eliminates +1 frame
     // VSync display latency; users can toggle VSync dynamically in ControlCenter.
     QSurfaceFormat glFmt = QSurfaceFormat::defaultFormat();
@@ -58,6 +60,13 @@ int main(int argc, char **argv) {
     app.setApplicationVersion(QStringLiteral(NYADESK_VERSION));
     DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
                                  QStringLiteral("NyaDesk v%1 started").arg(QStringLiteral(NYADESK_VERSION)));
+    DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                 QStringLiteral("Logs: %1").arg(DebugLog::logDirectory()));
+    DebugLog::instance()->append(
+        QStringLiteral("UI"), QStringLiteral("INFO"),
+        QStringLiteral("System: %1 (%2), exe: %3")
+            .arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture(),
+                 QCoreApplication::applicationFilePath()));
     loadBundledFonts();
     app.setWindowIcon(QIcon(QStringLiteral(":/nyadesk.png")));
     app.setStyleSheet(AppStyle::styleSheet());
