@@ -484,6 +484,19 @@ func (m *Manager) Close() {
 	m.workers.Wait()
 }
 
+// stunWaitForCandidates bounds how long the first offer/answer waits for a
+// srflx mapping before it goes out with host candidates only.
+const stunWaitForCandidates = 1200 * time.Millisecond
+
+func hasSrflx(candidates []signal.Candidate) bool {
+	for _, c := range candidates {
+		if c.Type == "srflx" {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 	trickle := func(c signal.Candidate) {
 		cand := c
@@ -498,6 +511,16 @@ func (m *Manager) gatherImmediateAndTrickle(e *entry) []signal.Candidate {
 		ctx, cancel := context.WithTimeout(e.ctx, gatherTimeout)
 		defer cancel()
 		local = m.sockets.Gather(ctx, e.stun)
+	} else if len(e.stun) > 0 && !hasSrflx(local) {
+		// GatherStream returns host candidates immediately and refreshes STUN in
+		// the background. The first session after start-up has no cached mapping
+		// yet, so its offer/answer would carry only private addresses the peer
+		// can never reach, and it falls back to relay. Wait briefly for srflx.
+		ctx, cancel := context.WithTimeout(e.ctx, stunWaitForCandidates)
+		defer cancel()
+		if refreshed := m.sockets.Gather(ctx, e.stun); len(refreshed) > 0 {
+			local = refreshed
+		}
 	}
 	return local
 }
@@ -795,6 +818,8 @@ func (m *Manager) dialSequential(ctx context.Context, sessionID string, endpoint
 
 func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	local := m.gatherImmediateAndTrickle(e)
+	m.log.Info("local candidates", "session_id", e.id, "role", e.role,
+		"count", len(local), "summary", candidateSummary(local))
 	if len(local) == 0 {
 		m.finish(e, fault(CandidatesEmpty, punch.ErrEmpty))
 		return
