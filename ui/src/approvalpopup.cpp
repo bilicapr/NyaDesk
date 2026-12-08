@@ -54,13 +54,13 @@ ApprovalPopup::ApprovalPopup(const Request &req, QWidget *parent)
 QFrame#approvalCard {
     background: #ffffff;
     border: 1px solid #dce1e8;
-    border-radius: 12px;
+    border-radius: 14px;
     font-family: "HarmonyOS Sans SC", "HarmonyOS Sans SC Medium", "Microsoft YaHei UI", "Segoe UI", sans-serif;
 }
 QFrame#approvalInfoBox {
     background: #f7f8fa;
     border: 1px solid #eceff4;
-    border-radius: 8px;
+    border-radius: 10px;
 }
 QLabel#approvalTitle {
     color: #1f2329;
@@ -88,7 +88,7 @@ QPushButton#approvalAccept {
     background: #1a9c5b;
     color: #ffffff;
     border: none;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 8px 12px;
     font-size: 13px;
     font-weight: 600;
@@ -99,7 +99,7 @@ QPushButton#approvalViewOnly {
     background: #f2f4f7;
     color: #1f2329;
     border: 1px solid #dcdfe6;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 8px 12px;
     font-size: 13px;
     font-weight: 500;
@@ -110,7 +110,7 @@ QPushButton#approvalReject {
     background: #e53935;
     color: #ffffff;
     border: none;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 8px 12px;
     font-size: 13px;
     font-weight: 600;
@@ -163,9 +163,9 @@ QPushButton#approvalReject:pressed { background: #b32420; }
     subtitle->setStyleSheet(
         req.hasPairingCode
             ? QStringLiteral("background:#eff6ff;color:#1d4ed8;border:1px solid #bfdbfe;"
-                             "border-radius:6px;padding:6px 10px;font-size:12px;")
+                             "border-radius:8px;padding:6px 10px;font-size:12px;")
             : QStringLiteral("background:#fffbeb;color:#b45309;border:1px solid #fde68a;"
-                             "border-radius:6px;padding:6px 10px;font-size:12px;"));
+                             "border-radius:8px;padding:6px 10px;font-size:12px;"));
     layout->addWidget(subtitle);
 
     // --- Info grid ---
