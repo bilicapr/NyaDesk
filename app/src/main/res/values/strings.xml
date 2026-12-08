@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NyaDesk</string>
+    <string name="accessibility_service_label">NyaDesk Remote Input</string>
+    <string name="accessibility_service_description">Allows authorized NyaDesk remote sessions to perform touch, scroll, and keyboard input on this device while screen sharing is active.</string>
+    <string name="host_notification_channel_name">Remote Screen Sharing</string>
+    <string name="host_notification_channel_desc">Active when NyaDesk is sharing this device\'s screen for remote assistance.</string>
+    <string name="host_notification_title">NyaDesk Remote Assistance Active</string>
+    <string name="host_notification_text">This device is ready to share its screen with authorized controllers.</string>
+    <string name="host_notification_stop">Stop Sharing</string>
+</resources>

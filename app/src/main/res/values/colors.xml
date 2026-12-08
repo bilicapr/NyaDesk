@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nyadesk_primary">#5B6CF9</color>
+    <color name="nyadesk_primary_dark">#3F4FD6</color>
+    <color name="nyadesk_surface_dark">#11131C</color>
+    <color name="nyadesk_accent">#2DD4BF</color>
+</resources>
