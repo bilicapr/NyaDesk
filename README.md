@@ -1,12 +1,12 @@
 <img src="./LOGO.png" width="112" alt="NyaDesk 标志" align="right">
 
-# NyaDesk Android
+# NyaDesk Phone
 
-NyaDesk 的 Android 客户端，既能用手机或平板远程协助其他设备，也能将本机屏幕共享给对方。连接优先尝试 P2P 直连；无法直连时可回退到加密中继。
+NyaDesk 的移动端仓库。**Android 已提供安装包；iOS 正在准备网络库和接入。** Android 版既能用手机或平板远程协助其他设备，也能将本机屏幕共享给对方。连接优先尝试 P2P 直连，无法直连时可回退到加密中继。
 
 [下载安装包][releases] · [桌面端][desktop] · [信令服务][server]
 
-## 下载安装
+## Android 下载安装
 
 打开 [GitHub Releases][releases]，在对应版本的 **Assets** 中下载 `NyaDesk-Android-<版本>-debug.apk`，不要下载 `Source code` 压缩包。
 
@@ -31,7 +31,7 @@ Android 端也可以在 **我的 → 设置 → 被控端安全设置** 选用�
 | 语言与外观 | 在 **我的 → 设置** 选择简体中文、繁體中文、English、日本語，可跟随系统。外观默认跟随系统，也可固定为浅色或深色。 |
 | 设置自动生效 | 无需手动保存。开关和选项即时应用，网络地址等文本输入在短暂停顿后校验并提交；引擎拒绝修改时会提示并保留原设置。 |
 
-## 从源码构建
+## Android 源码构建
 
 ### 环境准备
 
@@ -43,8 +43,8 @@ Android 端也可以在 **我的 → 设置 → 被控端安全设置** 选用�
 
 ```bash
 git clone https://github.com/bilicapr/NyaDesk.git
-git clone https://github.com/bilicapr/NyaDesk_Android.git
-cd NyaDesk_Android
+git clone https://github.com/bilicapr/NyaDesk_Phone.git
+cd NyaDesk_Phone
 ```
 
 ### Windows（PowerShell）
@@ -92,7 +92,7 @@ Gradle 生成的调试 APK 位于 `app/build/outputs/apk/debug/`。构建可用�
 
 本项目采用 [Apache License 2.0](./LICENSE)。
 
-[releases]: https://github.com/bilicapr/NyaDesk_Android/releases
+[releases]: https://github.com/bilicapr/NyaDesk_Phone/releases
 [desktop]: https://github.com/bilicapr/NyaDesk
 [server]: https://github.com/bilicapr/NyaDesk_SERVER
 [protocol]: https://github.com/bilicapr/NyaDesk/blob/main/proto/protocol.md
