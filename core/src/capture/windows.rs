@@ -427,6 +427,7 @@ impl DesktopCapture {
                     // native format, which the CPU path cannot read. BitBlt
                     // composites the desktop to SDR, so switch capture to GDI
                     // for good and deliver this frame from there.
+                    eprintln!("[capture] unsupported desktop format: {error}; switching to GDI BitBlt");
                     self.pipeline = None;
                     let gdi = GdiFallback::open(self.screen)?;
                     self.gdi_fallback = Some(gdi);
@@ -443,6 +444,7 @@ impl DesktopCapture {
                     return Ok(Some(frame));
                 }
                 Err(error) if error.is_access_lost() => {
+                    eprintln!("[capture] duplication access lost: {error}; reopening");
                     self.pipeline = None;
                     if attempt == 1 {
                         return Err(error);
@@ -1048,9 +1050,23 @@ impl Pipeline {
             DXGI_FORMAT_R16G16B16A16_FLOAT,
         ];
         let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
-            let dup = unsafe { output5.DuplicateOutput1(&device, 0, &sdr_formats) }.or_else(|_| {
+            let sdr = unsafe { output5.DuplicateOutput1(&device, 0, &sdr_formats) };
+            match &sdr {
+                Ok(_) => eprintln!("[capture] DuplicateOutput1 SDR BGRA8 accepted"),
+                Err(error) => eprintln!(
+                    "[capture] DuplicateOutput1 SDR BGRA8 rejected: {error} (falling back to the native format list)"
+                ),
+            }
+            let dup = sdr.or_else(|_| {
                 // Some drivers refuse a single-format list; accept native HDR.
-                unsafe { output5.DuplicateOutput1(&device, 0, &native_formats) }
+                let native = unsafe { output5.DuplicateOutput1(&device, 0, &native_formats) };
+                match &native {
+                    Ok(_) => eprintln!("[capture] DuplicateOutput1 native format list accepted"),
+                    Err(error) => eprintln!(
+                        "[capture] DuplicateOutput1 native format list rejected: {error} (falling back to DuplicateOutput)"
+                    ),
+                }
+                native
             });
             match dup {
                 Ok(dup) => dup,
@@ -1060,10 +1076,19 @@ impl Pipeline {
                 }
             }
         } else {
+            eprintln!("[capture] IDXGIOutput5 unavailable; using DuplicateOutput");
             let output1: IDXGIOutput1 = output.cast().at("query IDXGIOutput1")?;
             unsafe { output1.DuplicateOutput(&device) }.at("DuplicateOutput for monitor")?
         };
-        let rotation = unsafe { duplication.GetDesc() }.Rotation;
+        let duplication_desc = unsafe { duplication.GetDesc() };
+        eprintln!(
+            "[capture] duplication: format={} {}x{} rotation={:?}",
+            duplication_desc.ModeDesc.Format.0,
+            duplication_desc.ModeDesc.Width,
+            duplication_desc.ModeDesc.Height,
+            duplication_desc.Rotation
+        );
+        let rotation = duplication_desc.Rotation;
         Ok(Self {
             duplication,
             device,
