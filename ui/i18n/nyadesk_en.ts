@@ -1449,5 +1449,9 @@ Start a remote session now?</translation>
             <source>移除安全密码</source>
             <translation>Remove security password</translation>
         </message>
+        <message>
+            <source>NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。</source>
+            <translation>NyaDesk is still running in the background. Left-click to open the window; right-click the tray icon to quit.</translation>
+        </message>
     </context>
 </TS>

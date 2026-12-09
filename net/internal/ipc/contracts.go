@@ -11,6 +11,13 @@ type VideoDropHandler interface {
 	VideoDropped(role string, data []byte)
 }
 
+// ConnectHandler is an optional interface implemented by Handler to observe a
+// control peer attaching after a successful handshake. It mirrors Disconnected
+// so owners can track whether a desktop UI is still driving the daemon.
+type ConnectHandler interface {
+	Connected(role string)
+}
+
 type Fault struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`

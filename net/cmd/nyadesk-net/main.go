@@ -18,7 +18,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.60"
+const version = "0.2.61"
 
 func main() {
 	if err := run(); err != nil {
@@ -50,8 +50,10 @@ func run() error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
-	ctx, stop := osSignal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signalCtx, stop := osSignal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(signalCtx)
+	defer cancel()
 	if *dir == "" {
 		var err error
 		*dir, err = config.DefaultDataDir(*profile)
@@ -93,6 +95,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	app.cancel = cancel
 	// Dial the signaling server immediately in parallel with local UDP/QUIC/IPC init.
 	go app.signaling()
 	go app.pairingLoop()

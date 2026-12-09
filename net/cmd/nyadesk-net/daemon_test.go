@@ -290,3 +290,111 @@ func TestPhysicalUDPPreferencePersists(t *testing.T) {
 	update(`{"prefer_physical_udp":false}`)
 	check(false)
 }
+
+func TestDaemonStopsAfterUIDisconnects(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	id, err := device.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app, err := newDaemon(ctx, dir, "test", config.Settings{ServerURL: config.DefaultServer}, id, log, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.uiExitDelay = 50 * time.Millisecond
+	stopped := make(chan struct{})
+	app.cancel = func() {
+		select {
+		case <-stopped:
+		default:
+			close(stopped)
+		}
+		cancel()
+	}
+
+	profile := fmt.Sprintf("test-ui-exit-%d", os.Getpid())
+	ep, err := ipc.Start(ctx, profile, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.endpoint.Store(ep)
+	defer ep.Close()
+
+	uiConn, _ := dialTestRole(t, ctx, profile, ipc.UI)
+	if !app.uiSeen.Load() {
+		t.Fatal("expected the daemon to record the attached UI")
+	}
+	uiConn.Close()
+
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop after its UI disappeared")
+	}
+}
+
+func TestDaemonStaysWhenUINeverAttached(t *testing.T) {
+	dir := t.TempDir()
+	id, err := device.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app, err := newDaemon(context.Background(), dir, "test", config.Settings{ServerURL: config.DefaultServer}, id, log, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.uiExitDelay = 20 * time.Millisecond
+	stopped := make(chan struct{}, 1)
+	app.cancel = func() { stopped <- struct{}{} }
+
+	app.Disconnected(ipc.UI)
+	select {
+	case <-stopped:
+		t.Fatal("a daemon that never served a UI must not stop itself")
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestDaemonSurvivesUIRestartWithinGrace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	id, err := device.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app, err := newDaemon(ctx, dir, "test", config.Settings{ServerURL: config.DefaultServer}, id, log, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.uiExitDelay = 400 * time.Millisecond
+	stopped := make(chan struct{}, 1)
+	app.cancel = func() { stopped <- struct{}{}; cancel() }
+
+	profile := fmt.Sprintf("test-ui-restart-%d", os.Getpid())
+	ep, err := ipc.Start(ctx, profile, app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.endpoint.Store(ep)
+	defer ep.Close()
+
+	first, _ := dialTestRole(t, ctx, profile, ipc.UI)
+	first.Close()
+	time.Sleep(50 * time.Millisecond)
+	second, _ := dialTestRole(t, ctx, profile, ipc.UI)
+	defer second.Close()
+
+	select {
+	case <-stopped:
+		t.Fatal("daemon stopped even though a UI reattached within the grace period")
+	case <-time.After(700 * time.Millisecond):
+	}
+}

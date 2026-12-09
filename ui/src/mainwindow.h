@@ -140,6 +140,7 @@ private:
     QString m_networkSaveId;
     QString m_connectingSessionId;
     bool m_quitting = false;
+    bool m_trayHintShown = false;
     QString m_deviceId;
     QString m_pairCode;
 };
