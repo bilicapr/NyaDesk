@@ -38,7 +38,6 @@ object AppLanguage {
             activity.getSystemService(LocaleManager::class.java).applicationLocales = LocaleList.forLanguageTags(tag)
         } else {
             prefs(activity).edit().putString(KEY, tag).apply()
-            activity.recreate()
         }
     }
 

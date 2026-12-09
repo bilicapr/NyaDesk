@@ -1,37 +1,43 @@
-# NyaDesk iOS 接入准备
+# NyaDesk iOS 构建与联调
 
-这里是 iOS 的原生网络库构建和验证入口，不是可安装的 iOS 应用。本目录不参与 Android APK 编译，也不包含签名证书或预编译库。
+NyaDesk iOS 使用 `flutter/` 中的共用界面。当前接入控制端，可用设备 ID 或配对码连接现有 NyaDesk 设备，显示 H.264 画面。对端允许控制后，支持直接触控、外接键盘、文本和快捷键。仅观看会话不会发送输入。iOS 本机屏幕共享仍待开发，当前没有 TestFlight 或 App Store 安装包。
 
-## 首版建议：先做控制端
+## 环境
 
-让 iPhone / iPad 连接现有 NyaDesk 设备：配置同一信令服务，输入 9 位设备 ID 或 6 位配对码，等待对方授权后显示远程画面。设备 ID 可规范为大写；自定义配对码的大小写必须原样保留。最近连接保存解析出的设备 ID，不保存配对码或会话密码。
+- Apple Silicon Mac，完整的 Xcode 及对应的 iOS 模拟器运行时。应用最低系统版本为 iOS 16.0。
+- Flutter 3.44.4 和与桌面端 `net/go.mod` 对应的 Go 工具链。
+- 支持 SHA-256 对象格式的新版 Git。使用独立的桌面源码副本按 `ios/net-revision.txt` 固定 Go 引擎版本。
 
-第一阶段先完成仅观看链路；再加入已授权会话中的触控板、鼠标和键盘输入。输入只发往远端设备，并由会话的 `permission.control` 决定是否可用。后台切换、断线或授权撤销时释放已发送的按键，不将连通状态等同于输入授权。
+## 构建
 
-## 构建网络库
+在移动端仓库根目录运行。示例将固定版本检出到独立目录。已有专用副本时，可将 `engine_source` 设为该目录的绝对路径。
 
-需要 Apple Silicon Mac、完整的 Xcode 和与 NyaDesk `net/go.mod` 匹配的 Go 工具链。默认构建目标为 iOS 16.0（暂定，可用 `IOS_MIN_VERSION` 覆盖），分别生成真机 `arm64` 和 Apple Silicon 模拟器 `arm64` 切片。暂不构建 Intel 模拟器切片。
+~~~bash
+engine_source="$(cd .. && pwd)/NyaDesk-ios-engine"
+git clone https://github.com/bilicapr/NyaDesk.git "$engine_source"
+git -C "$engine_source" checkout --detach "$(cat ios/net-revision.txt)"
+GO_NET_DIR="$engine_source/net" bash scripts/build-ios-net.sh
+cd flutter
+flutter pub get --enforce-lockfile
+flutter analyze --no-pub
+flutter test --no-pub
+flutter build ios --simulator --debug --no-pub
+flutter build ios --debug --no-codesign --no-pub
+~~~
 
-1. 在本仓库旁放置 [NyaDesk 桌面仓库](https://github.com/bilicapr/NyaDesk)，或用 `GO_NET_DIR` 指向其中的 `net/`。为复现 CI，请让专用的源码副本使用 [`net-revision.txt`](./net-revision.txt) 中记录的提交，不要切换有未提交修改的工作区。
-2. 在本仓库根目录运行 `bash scripts/build-ios-net.sh`。输出为 `dist/ios/NyaDeskNet.xcframework`，不需要 Apple 签名。脚本若发现同名构建产物会停止，可先把旧产物移到别处再重建。
-3. GitHub Actions 的 **iOS bridge preflight** 使用固定的 Go 引擎提交，分别构建真机和模拟器的静态库，并编译、链接 [`BridgeSmoke.swift`](./smoke/BridgeSmoke.swift)。通过后在[该次 Actions 运行](https://github.com/bilicapr/NyaDesk_Android/actions/workflows/ios-preflight.yml)的 **Artifacts** 下载 XCFramework。它不是 IPA，构建通过不等于在 iPhone 上运行过。
-4. 后续在独立的 iOS Xcode 工程中添加 XCFramework，设为 **Do Not Embed**，链接 `CoreFoundation.framework`、`Security.framework` 和 `libresolv.tbd`，然后 `import NyaDeskNet`。XCFramework 使用与 Android JNI 相同的 `nyadesk_net.h`，不复制协议实现。
+构建脚本用 `BridgeSmoke.swift` 验证 Swift 到 Go 的链接，并生成 `dist/ios/NyaDeskNet.xcframework`。该目录含真机和 Apple Silicon 模拟器各一个 arm64 切片，Runner 从此路径链接静态库。已有同名产物时，先移走旧目录再重建。 [固定引擎提交](./net-revision.txt) · [Swift 链接探针](./smoke/BridgeSmoke.swift)
 
-## iOS 工程接入边界
+模拟器产物位于 `flutter/build/ios/iphonesimulator/Runner.app`，未签名的真机产物位于 `flutter/build/ios/iphoneos/Runner.app`。在 Mac 上打开 `flutter/ios/Runner.xcworkspace`，可运行 Runner 的 XCTest。真机运行前，在 Runner 中选择自己的开发团队和可用的 Bundle ID。GitHub Actions 构建两种产物，并在模拟器上运行 XCTest。 [iOS GitHub Actions 构建][actions]
 
-| 模块 | 接入方式 |
-| --- | --- |
-| 网络与会话 | 复用 Go 网络层的注册、配对、信令、加密直连与中继。控制端依次处理 `device.info`、`pairing.join`（配对码连接时）、`session.connect`；按 `session.state` 更新导航。不要让 SwiftUI 直接调用 RPC。 |
-| 原生桥接 | 启动时明确传 `platform: "ios"`、`friendly_platform: "iOS"` 和沙盒内可写的 `data_dir`（建议用 Application Support）。RPC 和 `nyadesk_stop` 不在主线程执行。RPC 返回字符串由调用方用 `nyadesk_free` 释放。回调来自 Go 线程，缓冲区只在回调内有效；跨线程前复制，视频进有界队列，不能在回调里同步执行 `stop`。`stop` 返回后再释放回调上下文；已排队的 UI 更新按会话标识丢弃。 |
-| 显示与画质 | 解码单独封装。按协议解析 30 字节小端帧头，丢弃不属于当前会话的数据；第一阶段使用 H.264，处理 Annex B 到 AVCC 的转换，用 VideoToolbox 解码。遇到丢帧或格式切换时等待配置和关键帧，按需请求 IDR；HEVC 后续加。 |
-| UI 与偏好 | 建议用 SwiftUI，连接页、设备记录和设置与远控画面分开；会话状态负责进出远控页，避免重复跳转。保留 `zh-Hans`、`zh-Hant`、英语、日语与系统外观（可本地固定浅色或深色）。 |
-| iOS 本机共享 | 单独验证：iOS 27 起评估 ScreenCaptureKit 和系统共享选择器；较旧系统如需支持，再评估 ReplayKit 广播扩展。两条路径都需真机验证用户确认、后台行为和签名能力。只用公开 API，不以 Android 的无障碍输入注入类比或承诺对 iOS 其他 App 做系统级控制。 |
+## 原生实现
 
-## 下一轮验收（需要 iPhone / iPad）
+Swift 桥接层在串行队列处理 Go 会话，在主线程推送 Flutter 状态和显示视频。Go 回调中的帧先按会话匹配，再进入有界队列。显示端解析 Annex B 数据并交给 `AVSampleBufferDisplayLayer`，在丢包或格式变化后请求关键帧。最近连接、收藏和外观偏好存于本地。 [Runner 源码](../flutter/ios/Runner/) · [通信协议][protocol]
 
-- 先验证离线启动、`device.info` 和停止后的 RPC 错误，再对接本地信令验证注册、配对（包括错误大小写）以及断线、重连和权限撤销。
-- 验证同网段与跨网的直连／中继，配置 `NSLocalNetworkUsageDescription`，并覆盖同意、拒绝、回到前台后的重新连接。使用真实设备测权限；模拟器不能替代这一项。
-- 分别用 Windows 与 Android 作为被控端，确认授权后首个 H.264 关键帧可显示。再测触控板、外接键盘和仅观看权限；未授权的输入不能发出。
-- 真机开发签名和 TestFlight 另行配置；本次不申请 Apple 权限、不制作 IPA，也不发布 iOS 应用。
+## 真机验收
 
-参考：[NyaDesk 协议](https://github.com/bilicapr/NyaDesk/blob/main/proto/protocol.md) · [Apple XCFramework](https://developer.apple.com/documentation/xcode/creating-a-multi-platform-binary-framework) · [本地网络权限](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) · [VideoToolbox](https://developer.apple.com/documentation/videotoolbox) · [iOS ScreenCaptureKit 示例](https://developer.apple.com/documentation/screencapturekit/capturing-screen-content-on-ios) · [ReplayKit](https://developer.apple.com/documentation/replaykit)
+- 用同一信令服务注册 iPhone 或 iPad 与 Windows、Android 被控端。分别检查错误大小写的配对码、正确配对码、仅观看授权和控制授权。
+- 验证同网段本地网络权限允许和拒绝两种情况，再验证跨网直连或中继。对端断开或手机进入后台后，检查会话退出和重新连接。
+- 对两个平台的被控端验证 H.264 首帧、触控、键盘和权限撤回。Apple Silicon 模拟器构建只验证目标可编译、可链接，实际配对、画面、网络权限与输入仍需在真机验证。
+
+[actions]: https://github.com/bilicapr/NyaDesk_Phone/actions/workflows/ios-preflight.yml
+[protocol]: https://github.com/bilicapr/NyaDesk/blob/main/proto/protocol.md

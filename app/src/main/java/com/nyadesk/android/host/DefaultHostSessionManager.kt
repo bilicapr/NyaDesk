@@ -513,7 +513,7 @@ class DefaultHostSessionManager(
                     Log.d(TAG, "force_idr requested for session=${session.sessionId}")
                     activeEncoder?.requestKeyFrame()
                 }
-                "quality", ControlAction.ACTION_SET_QUALITY -> {
+                ControlAction.ACTION_QUALITY, ControlAction.ACTION_SET_QUALITY -> {
                     val current = session.encoderConfig
                     val updated = current.copy(
                         fps = control.fps?.coerceIn(1, 240) ?: current.fps,

@@ -1,96 +1,84 @@
-<img src="./LOGO.png" width="112" alt="NyaDesk 标志" align="right">
-
 # NyaDesk Phone
 
-NyaDesk 的移动端仓库。**Android 已提供安装包；iOS 正在准备网络库和接入。** Android 版既能用手机或平板远程协助其他设备，也能将本机屏幕共享给对方。连接优先尝试 P2P 直连，无法直连时可回退到加密中继。
+<img src="./LOGO.png" width="112" alt="NyaDesk 标志" align="right">
 
-[下载安装包][releases] · [桌面端][desktop] · [信令服务][server]
+NyaDesk 的 Android 和 iOS 应用共用 Flutter 界面与 Go 网络引擎。Android 支持远程协助和本机屏幕共享。iPhone 与 iPad 端可发起连接，在获授权后观看或控制远端设备。两端均支持简体中文、繁體中文、English、日本語，默认跟随系统语言和外观，也可在设置中固定语言及浅色或深色外观。
 
-## Android 下载安装
+[下载 Android 安装包][releases] · [桌面端][desktop] · [信令服务][server] · [iOS 构建说明](./ios/README.md)
 
-打开 [GitHub Releases][releases]，在对应版本的 **Assets** 中下载 `NyaDesk-Android-<版本>-debug.apk`，不要下载 `Source code` 压缩包。
+## 安装 Android
 
-- **系统要求：** Android 8.0（API 26）及以上，支持 `arm64-v8a`、`armeabi-v7a` 和 `x86_64`。
-- **版本说明：** 使用调试签名的 APK 会标为预发布版（Pre-release）。同一发布页的 `.sha256` 文件可用于校验下载内容。
+Android 8.0（API 26）及以上可安装。调试包包含 `arm64-v8a`、`armeabi-v7a` 和 `x86_64`。在对应版本的 **Assets** 中下载 `NyaDesk-Android-<版本>-debug.apk` 和同名 `.sha256` 文件。调试签名版本标为 Pre-release。 [GitHub Releases][releases]
 
-## 快速开始
+在 PowerShell 中可用 `Get-FileHash -Algorithm SHA256 .\NyaDesk-Android-<版本>-debug.apk` 计算安装包的 SHA-256，并和校验文件中的哈希对比。
 
-1. **配置信令。** 两端使用同一个可访问的 NyaDesk 信令服务。Android 端在 **我的 → 设置 → 信令与网络 → 信令服务器 URL** 填写服务地址，例如 `https://signal.example.com`。对外使用建议配置 HTTPS；`127.0.0.1` 指当前设备，不能用来连接另一台电脑上的信令服务。部署方式见 [NyaDesk_SERVER][server]。
-2. **在被控端开启共享。** 如果被控端是 Android，进入 **共享**，打开 **允许他人远程协助**，按系统提示授权屏幕采集，然后把设备 ID 或有效配对码发给对方；点眼睛图标可显示配对码。仅共享画面不需要无障碍权限；如需让对方操作触控或键盘，再按需启用 NyaDesk 的无障碍服务。
-3. **在控制端发起连接。** 如果控制端是 Android，进入 **协助**，输入对方的 **9 位设备 ID** 或 **6 位配对码**。 临时码为数字；自定义码可包含英文字母或数字，区分大小写。如需仅查看画面，可在 **连接选项** 中选 **仅观看**。若被控端弹出连接请求，核实对方身份后再授权；临时配对码不要公开分享。
+## 发起远程协助
 
-Android 端也可以在 **我的 → 设置 → 被控端安全设置** 选用自定义配对码。自定义码可重复使用，请只告诉可信的人；连接记录只保存解析后的设备 ID，不保存新的配对码。已有的旧版配对码记录可在「最近连接」清除。
+1. 在两端的设置中配置同一个可访问的信令服务。手机端的路径是 **我的 → 设置 → 信令与网络**。跨网络使用时可启用中继。 [信令服务部署说明][server]
+2. 让被控端准备共享。Android 被控端在 **共享** 页面启用 **允许他人远程协助**，按系统提示授权屏幕采集。若要接受远程触控和键盘输入，还需开启 NyaDesk 的无障碍服务并允许远程控制。
+3. 在控制端打开 **协助**，输入对方的 9 位设备 ID 或 6 位配对码。临时码为数字，自定义码可包含英文字母和数字，区分大小写。可选择仅观看，或在对端明确授权后操作。
 
-## 主要功能
+连接成功后，最近连接保存解析得到的设备 ID。收藏可记录设备 ID 和备注，清空最近连接时会保留收藏。设置开关和选项即时生效，文本输入在短暂停顿后校验并应用。
 
-| 功能 | 说明 |
-| --- | --- |
-| 远程操作 | 支持直接触控、触控板、双指缩放、外接键鼠和软键盘输入。连接后点顶部状态栏展开工具栏，再点「更多」调整画质或打开快捷键栏。 |
-| 屏幕共享 | 支持 H.264 / H.265（HEVC）和自适应码率，实际可用的编解码能力取决于设备。 |
-| 最近连接与收藏 | 可在 **协助 → 收藏设备 → 添加** 保存设备 ID 和备注，也可在设备 ID 旁点星标。清空最近连接不会删除收藏；临时配对码不能收藏，会话密码不会存入收藏。 |
-| 语言与外观 | 在 **我的 → 设置** 选择简体中文、繁體中文、English、日本語，可跟随系统。外观默认跟随系统，也可固定为浅色或深色。 |
-| 设置自动生效 | 无需手动保存。开关和选项即时应用，网络地址等文本输入在短暂停顿后校验并提交；引擎拒绝修改时会提示并保留原设置。 |
+## 从源码构建
 
-## Android 源码构建
+将移动端和桌面端仓库放在同一目录。桌面仓库的 `net/mobile/capi` 提供 Go 网络引擎，移动端构建只需用到其 `net/` 源码。桌面仓库采用 SHA-256 对象格式，请使用支持该格式的新版 Git。
 
-### 环境准备
-
-- JDK 17 或 21，设置 `JAVA_HOME`。
-- Android SDK Platform 35、Build Tools 35.0.0、Android NDK `28.2.13676358` 和 CMake `3.22.1`。可通过 Android Studio 的 SDK 管理器安装，并使用 `ANDROID_HOME` 或本地 `local.properties` 指定 SDK 路径。
-- Go 工具链版本以桌面端的 [`net/go.mod`](https://github.com/bilicapr/NyaDesk/blob/main/net/go.mod) 为准。
-
-将桌面端和 Android 端放在同一级目录。Android 端通过 JNI 复用桌面仓库 `net/mobile/capi` 提供的 Go 网络库，不需要先编译桌面界面。
-
-```bash
+~~~bash
 git clone https://github.com/bilicapr/NyaDesk.git
 git clone https://github.com/bilicapr/NyaDesk_Phone.git
 cd NyaDesk_Phone
-```
+~~~
 
-### Windows（PowerShell）
+### Android
 
-```powershell
+- Flutter 3.44.4（包含 Dart 3.12.2）、JDK 17，以及与桌面端 `net/go.mod` 匹配的 Go 工具链。将 Flutter 与 Go 放入 `PATH`，并设置 `JAVA_HOME`。
+- Android SDK Platform 35 和 36、Build Tools 35.0.0 或更新版、NDK `28.2.13676358`、CMake `3.22.1`。设置 `ANDROID_HOME` 指向 Android SDK。若 Flutter 选用了其他 JDK，可运行 `flutter config --jdk-dir=<JDK 17 的路径>` 为 Flutter 指定 JDK。
+
+Windows PowerShell 在仓库根目录运行以下命令。Flutter 未加入 `PATH` 时，可用 `-FlutterPath` 指定 `flutter.bat` 的路径。
+
+~~~powershell
 .\scripts\build-go-net.ps1
 .\scripts\package-debug.ps1
-```
+~~~
 
-第一个脚本生成各架构的 `libnyadesk_net.so`；第二个脚本运行单元测试、构建调试 APK，并将带版本号的安装包和 SHA-256 校验文件放在 `dist/`。仅运行单元测试可执行 `.\gradlew.bat :app:testDebugUnitTest`。
+第一个脚本构建三个架构的 Go 网络库。第二个脚本运行 Kotlin 单元测试、Flutter 分析及测试，从 Flutter 宿主生成 APK，检查实际清单和原生库后，将安装包及 SHA-256 文件写入 `dist/`。依赖已有缓存时可用 `-Offline` 构建。
 
-### Linux / macOS（Bash）
+Linux 或 macOS 上可运行下列命令。Flutter 的通用架构调试包位于 `flutter/build/app/outputs/flutter-apk/app-debug.apk`。
 
-设置 `ANDROID_HOME` 指向 Android SDK；如果安装了多个 NDK 版本，可用 `ANDROID_NDK_HOME` 明确指定构建所用的版本。
+~~~bash
+bash scripts/build-go-net.sh
+bash gradlew :app:testDebugUnitTest
+cd flutter
+flutter pub get
+flutter analyze --no-pub
+flutter test --no-pub
+flutter build apk --debug --no-pub
+~~~
 
-```bash
-bash ./scripts/build-go-net.sh
-bash ./gradlew :app:testDebugUnitTest :app:assembleDebug
-```
+### iOS
 
-Gradle 生成的调试 APK 位于 `app/build/outputs/apk/debug/`。构建可用的 APK 前需先编译 Go 网络库；只跑 JVM 单元测试时可跳过这一步。
+使用 Apple Silicon Mac、完整的 Xcode 和 iOS 16.0 或更新版本的设备。按说明构建 Go XCFramework 后，可从 Flutter 工程生成模拟器应用及未签名的真机构建。iOS 控制端使用 H.264 接收远程画面。真机运行需要自行设置开发签名，当前 GitHub Releases 提供 Android APK。 [iOS 构建与验收](./ios/README.md)
 
-## 项目结构
+## 目录
 
 | 路径 | 职责 |
 | --- | --- |
-| `app/src/main/java/com/nyadesk/android/ui/` | Jetpack Compose 界面、导航和会话操作 |
-| `app/src/main/java/com/nyadesk/android/domain/`、`data/` | 设备校验、收藏规则、外观偏好与本地存储 |
-| `app/src/main/java/com/nyadesk/android/core/`、`net/` | 协议模型、会话接口及 Go 网络库桥接 |
-| `app/src/main/java/com/nyadesk/android/controller/`、`host/` | 控制端解码与输入、被控端屏幕采集与授权 |
-| `app/src/main/cpp/`、`app/src/main/res/` | JNI 封装，以及图标、主题和多语言资源 |
-| `scripts/` | 原生库构建与调试包打包脚本 |
+| `flutter/lib/src/screens/`、`flutter/lib/src/ui/navigation/` | Flutter 页面与会话导航 |
+| `flutter/lib/src/domain/`、`flutter/lib/src/native/` | 连接目标、界面状态与平台接口 |
+| `flutter/android/`、`app/` | Android 应用宿主与原生模块，负责会话、持久化、共享、输入和解码 |
+| `flutter/ios/Runner/` | iOS 原生会话、H.264 显示、授权输入和本地偏好 |
+| `ios/`、`scripts/` | Go C 接口验证、原生库构建和 Android 打包 |
 
-通信协议见 [NyaDesk 协议文档][protocol]（v0.2）。
-
-## iOS 开发准备
-
-[查看 iOS 接入说明](./ios/README.md)：复用 Go 网络层的 XCFramework 构建、Swift 桥接验证和首版联调清单。本仓库暂不提供 iOS 应用安装包。
+信令、权限与媒体报文见 [NyaDesk 协议文档][protocol]。
 
 ## 版本发布
 
-应用发版时同步递增 `app/build.gradle.kts` 中的 `versionName` 和 `versionCode`。测试、打包并核对 APK 版本后，提交并推送源码，为实际构建的提交打上 `v<版本>` 标签，再到 [GitHub Releases][releases] 发布更新说明、APK 和 `.sha256` 校验文件。详细要求见 [AGENTS.md](./AGENTS.md)。APK 不提交到 Git；仅修改文档或补打未变更的版本时，不另发新版。
+Android 产品更新时，将 `app/build.gradle.kts` 中的 `nyadeskVersionName` 和 `nyadeskVersionCode` 各递增一次，并同步 `flutter/pubspec.yaml` 的 `version`，供 Flutter 和 iOS 使用。运行打包脚本后审阅变更，提交并推送源码，以 `v<版本>` 标记该提交，核对发布草稿中的 APK 和 `.sha256` 后发布为预发布版。同一成品版本重建时沿用现有版本与发布记录。 [仓库交付要求](./AGENTS.md)
 
 ## 许可证
 
-本项目采用 [Apache License 2.0](./LICENSE)。
+[Apache License 2.0](./LICENSE)
 
 [releases]: https://github.com/bilicapr/NyaDesk_Phone/releases
 [desktop]: https://github.com/bilicapr/NyaDesk
