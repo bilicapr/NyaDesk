@@ -34,6 +34,16 @@ type daemon struct {
 	enableSignal       bool
 	p2pPort            int
 
+	// uiSeen records that a desktop UI attached at least once. A daemon that
+	// was started on its own (CLI use) must stay up, so the exit-on-idle rule
+	// only applies after the UI has actually driven this process.
+	uiSeen atomic.Bool
+	// cancel stops the run loop; set by main so the daemon can retire itself
+	// when its UI disappears without a clean stop (crash or forced kill).
+	cancel context.CancelFunc
+	// uiExitDelay is the grace period for a restarting UI to attach again.
+	uiExitDelay time.Duration
+
 	// mu guards the current settings, signaling client, peer pins and pairing state.
 	mu              sync.Mutex
 	cfg             config.Settings
@@ -53,7 +63,7 @@ func newDaemon(ctx context.Context, dir, name string, cfg config.Settings, id *d
 	return &daemon{
 		ctx: ctx, dir: dir, name: name, cfg: cfg, id: id, log: log, enableSignal: enabled,
 		signalDone: make(chan struct{}), reload: make(chan struct{}, 1), pairingMaintenance: pairing.NewMaintenance(),
-		pins: pins,
+		pins: pins, uiExitDelay: 2 * time.Second,
 	}, nil
 }
 
@@ -91,9 +101,42 @@ func (a *daemon) Frame(role string, kind byte, data []byte) {
 	}
 }
 
+func (a *daemon) Connected(role string) {
+	if role == ipc.UI {
+		a.uiSeen.Store(true)
+	}
+}
+
 func (a *daemon) Disconnected(role string) {
 	if s := a.sessions.Load(); s != nil {
 		s.Disconnected(role)
+	}
+	if role == ipc.UI && a.uiSeen.Load() {
+		go a.exitWhenUIAbsent()
+	}
+}
+
+// exitWhenUIAbsent retires a desktop-started daemon when its UI vanished
+// without stopping it (crash, forced kill or a sign-out race). The delay lets
+// a restarting UI attach again, and a CLI-started daemon never arms this path.
+func (a *daemon) exitWhenUIAbsent() {
+	delay := a.uiExitDelay
+	if delay <= 0 {
+		delay = 2 * time.Second
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-a.ctx.Done():
+		return
+	}
+	if endpoint := a.endpoint.Load(); endpoint != nil && endpoint.HasRole(ipc.UI) {
+		return
+	}
+	if a.cancel != nil {
+		a.log.Info("desktop UI disconnected; stopping daemon")
+		a.cancel()
 	}
 }
 

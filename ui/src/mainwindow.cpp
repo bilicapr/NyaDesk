@@ -397,6 +397,15 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         event->ignore();
         lockClientOnMinimize();
         hide();
+        // Without a hint the window simply vanishes and the process keeps
+        // running, which reads as "quit did nothing".
+        if (!m_trayHintShown) {
+            m_trayHintShown = true;
+            m_tray->showMessage(
+                QStringLiteral("NyaDesk"),
+                I18n::tr("NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。"),
+                QSystemTrayIcon::Information, 5000);
+        }
         return;
     }
     event->ignore();

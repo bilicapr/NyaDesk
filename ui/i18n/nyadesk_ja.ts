@@ -1449,5 +1449,9 @@
             <source>移除安全密码</source>
             <translation>セキュリティパスワードを削除</translation>
         </message>
+        <message>
+            <source>NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。</source>
+            <translation>NyaDesk はバックグラウンドで実行中です。左クリックでウィンドウを開き、トレイアイコンを右クリックすると終了できます。</translation>
+        </message>
     </context>
 </TS>

@@ -152,16 +152,25 @@ func (s *Server) handshake(p *peer, r *bufio.Reader) bool {
 	}
 	// Only attach a peer after its hello reply is queued. Events may follow
 	// immediately, but can never be delivered ahead of that acknowledgement.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed || p.ctx.Err() != nil || !p.send(Control, reply) {
-		return false
+	attached := func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.closed || p.ctx.Err() != nil || !p.send(Control, reply) {
+			return false
+		}
+		p.role = h.Role
+		if !p.media {
+			s.adjustControlCount(p.role, 1)
+		}
+		return true
+	}()
+	if attached && !p.media {
+		// Report outside s.mu: handlers may query HasRole in response.
+		if ch, ok := s.handler.(ConnectHandler); ok {
+			ch.Connected(h.Role)
+		}
 	}
-	p.role = h.Role
-	if !p.media {
-		s.adjustControlCount(p.role, 1)
-	}
-	return true
+	return attached
 }
 
 func parseRequest(data []byte) (Request, *Fault) {

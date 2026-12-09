@@ -20,6 +20,42 @@ QString helperName(const QString &base) {
 
 #ifdef Q_OS_WIN
 #include <windows.h>
+
+namespace {
+// The create-process modifier below bypasses Qt's own job setup, so Windows
+// will not reap the helpers if the UI crashes. Put both in one kill-on-close
+// job; the kernel then terminates them when the last handle goes away.
+HANDLE killOnCloseJob() {
+    static HANDLE job = [] {
+        HANDLE handle = CreateJobObjectW(nullptr, nullptr);
+        if (!handle)
+            return static_cast<HANDLE>(nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &info,
+                                     sizeof(info))) {
+            CloseHandle(handle);
+            return static_cast<HANDLE>(nullptr);
+        }
+        return handle;
+    }();
+    return job;
+}
+
+void joinKillJob(QProcess *process) {
+    if (!process || process->state() == QProcess::NotRunning)
+        return;
+    HANDLE job = killOnCloseJob();
+    if (!job)
+        return;
+    HANDLE handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE,
+                                static_cast<DWORD>(process->processId()));
+    if (!handle)
+        return;
+    AssignProcessToJobObject(job, handle);
+    CloseHandle(handle);
+}
+} // namespace
 #endif
 
 ProcessManager::ProcessManager(QObject *parent) : QObject(parent) {}
@@ -133,6 +169,11 @@ bool ProcessManager::start(const QString &profile) {
         stop();
         return false;
     }
+#ifdef Q_OS_WIN
+    joinKillJob(m_net);
+    if (m_host && m_host->waitForStarted(1500))
+        joinKillJob(m_host);
+#endif
     m_managed = true;
     return true;
 }

@@ -1449,5 +1449,9 @@
             <source>移除安全密码</source>
             <translation>移除安全密碼</translation>
         </message>
+        <message>
+            <source>NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。</source>
+            <translation>NyaDesk 仍在背景執行。左鍵開啟視窗，右鍵點擊托盤圖示可結束。</translation>
+        </message>
     </context>
 </TS>
