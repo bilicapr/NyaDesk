@@ -3,9 +3,15 @@
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QStringList>
+#include <QSystemTrayIcon>
 #include <QTimer>
 
+#include <chrono>
+#include <cstdlib>
+#include <thread>
+
 #include "assistpage.h"
+#include "debuglog.h"
 #include "netclient.h"
 #include "pages.h"
 #include "preferences.h"
@@ -76,6 +82,12 @@ void MainWindow::setupDaemonConnection() {
 
 void MainWindow::startDaemonConnection() {
     // Non-blocking async probe so startup never stalls the GUI main thread.
+    // An empty profile would make the pipe name invalid, so fall back before
+    // the first probe instead of reporting a confusing "invalid name".
+    if (m_profile.isEmpty())
+        m_profile = QStringLiteral("default");
+    DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                 QStringLiteral("attach probe profile='%1'").arg(m_profile));
     m_initialProbe = true;
     m_attachInFlight = true;
     m_net->connectToDaemonAsync(m_profile);
@@ -290,12 +302,35 @@ QString MainWindow::logRequestError(const QJsonObject &error) {
 }
 
 void MainWindow::quitAfterSavingSettings() {
-    if (m_quitting)
+    DebugLog *log = DebugLog::instance();
+    if (m_quitting) {
+        // A second request means the first one is still waiting on the daemon
+        // or a modal loop swallowed it. Stop now instead of ignoring the click.
+        log->append(QStringLiteral("UI"), QStringLiteral("WARN"),
+                    QStringLiteral("quit requested again; forcing exit"));
+        QCoreApplication::exit(0);
         return;
+    }
     m_quitting = true;
+    log->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                QStringLiteral("quit requested (pending network save=%1)")
+                    .arg(m_networkSaveId.isEmpty() ? QStringLiteral("no")
+                                                   : QStringLiteral("yes")));
+    // Immediate feedback: leaving the window and tray icon visible while
+    // settings flush and helpers stop reads as "quit did nothing".
+    hide();
+    if (m_tray)
+        m_tray->hide();
     m_settings->saveNetworkText();
     closeAllApprovalPopups();
     closeRemoteWindows();
+    // Last resort: a helper stuck in the kernel or a nested modal loop must not
+    // keep the process alive after the user asked it to leave. The Windows job
+    // object and the daemon's UI watchdog clean up the children either way.
+    std::thread([] {
+        std::this_thread::sleep_for(std::chrono::seconds(12));
+        std::_Exit(0);
+    }).detach();
     if (m_networkSaveId.isEmpty()) {
         qApp->quit();
     } else {

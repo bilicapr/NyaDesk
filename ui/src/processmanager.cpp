@@ -193,7 +193,9 @@ void ProcessManager::stop() {
         }
 #else
         process->kill();
-        process->waitForFinished(2000);
+        // TerminateProcess is immediate; a long wait only delays app exit when
+        // a helper is wedged. The quit watchdog covers the rest.
+        process->waitForFinished(1000);
 #endif
         process->deleteLater();
         *slot = nullptr;

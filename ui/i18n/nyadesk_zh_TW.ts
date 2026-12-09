@@ -978,7 +978,7 @@
             <translation>淺色</translation>
         </message>
         <message>
-            <source>深色</source>
+            <source>黑暗色</source>
             <translation>深色</translation>
         </message>
         <message>
