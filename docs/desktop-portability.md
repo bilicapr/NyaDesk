@@ -1,6 +1,6 @@
 # Linux / macOS 桌面开发与验证
 
-Linux / macOS 提供主控和被控的源码开发预览。Qt 桌面程序通过本机 IPC 连接 Go 网络进程和 Rust 被控进程。Unix 使用 OpenH264 软件编解码。正式安装包当前提供 Windows x64 版。
+Linux / macOS 提供主控和被控的开发预览。Qt 桌面程序通过本机 IPC 连接 Go 网络进程和 Rust 被控进程。Unix 使用 OpenH264 软件编解码。Ubuntu 24.04 x64 可使用 `.deb` 安装，macOS 可从源码构建。[Linux 安装说明](../README.md#安装-linux-客户端ubuntu-2404-x64)
 
 ## 从源码构建
 
@@ -48,4 +48,4 @@ Qt 构建使用 `build-unix/cargo/` 中的 Rust 媒体核心，开发运行时�
 
 1. 在 macOS 和 Linux X11 / Wayland 实机上分别验证主控与被控，覆盖首次授权、拒绝、仅观看、控制、停止共享及会话重连。
 2. 检查分数缩放、组合键、指针定位、桌面锁定和撤权后的按键状态。记录 macOS 版本或 Linux 发行版、桌面与 portal 后端版本。
-3. 正式分发前验证目标 Linux 环境的运行库，以及 macOS 的签名、公证、权限请求和升级体验。
+3. 扩展 Linux 包的验证范围，并在 macOS 验证签名、公证、权限请求和升级体验。

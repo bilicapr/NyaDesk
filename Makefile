@@ -54,6 +54,12 @@ dist: deploy
 	$(CARGO) build -p nyadesk-host
 	CONFIG=$(CONFIG) bash scripts/dist.sh
 	bash scripts/make-installer.sh
+else ifeq ($(shell uname -s),Linux)
+deploy:
+	@echo "$@ currently requires Windows; use 'make ui' for a Linux development build." >&2; exit 1
+
+dist:
+	bash scripts/dist-linux.sh
 else
 deploy dist:
 	@echo "$@ currently requires Windows; use 'make ui' for a Unix development build." >&2; exit 1

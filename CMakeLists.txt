@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(NyaDesk VERSION 0.2.58 LANGUAGES CXX)
+project(NyaDesk VERSION 0.2.59 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,3 +43,10 @@ add_custom_target(nyadesk_core ALL
 
 include(CTest)
 add_subdirectory(ui)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    option(NYADESK_PACKAGE_DEB "Configure Debian package generation" OFF)
+    if (NYADESK_PACKAGE_DEB)
+        include(scripts/installer/deb/package.cmake)
+    endif()
+endif()

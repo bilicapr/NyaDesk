@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=NyaDesk
+Exec=nyadesk
+Icon=nyadesk
+Terminal=false
+Categories=Network;RemoteAccess;

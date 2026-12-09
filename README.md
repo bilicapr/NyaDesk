@@ -4,7 +4,7 @@
 
 NyaDesk 是一款远程桌面与远程协助工具。在两台电脑上运行同一个客户端，就可以发起协助、查看对方的桌面，或在获得授权后操作键盘和鼠标。连接优先尝试 P2P 直连，也可以使用自己部署的信令服务。
 
-**目前正式发布的桌面平台仍是 Windows x64。** Linux / macOS 的被控端提供源码开发预览，需本机同意后才会共享桌面；暂不提供 Linux / macOS 安装包。
+**GitHub Releases 提供 Windows x64 安装版和便携版，以及 Ubuntu 24.04 x64 的 Linux 预览安装包。** macOS 提供源码开发预览。Linux 和 macOS 的被控端需本机同意后才会共享桌面。
 
 [安装与连接](#安装与连接) · [信令服务](#信令服务) · [源码构建](#源码构建) · [测试与打包](#测试与打包) · [常见问题](#常见问题) · [开发文档](#开发文档)
 
@@ -26,6 +26,16 @@ NyaDesk 是一款远程桌面与远程协助工具。在两台电脑上运行同
 - **便携版**：解压整个 `NyaDesk-win64` 压缩包，再运行其中的 `nyadesk.exe`。不要只复制主程序：`bin/` 中的守护进程、Qt 插件目录和同目录下的 DLL 都需要保留。
 
 正常启动时，`nyadesk.exe` 会自动启动本机的 `nyadesk-net.exe` 和 `nyadesk-host.exe`，无需分别手动启动。若 Windows 防火墙询问是否允许 `nyadesk-net.exe` 通信，请按所在网络的安全策略允许需要的 UDP 通信，不必关闭防火墙。
+
+### 安装 Linux 客户端（Ubuntu 24.04 x64）
+
+从 [GitHub Releases](https://github.com/bilicapr/NyaDesk/releases) 下载 `nyadesk_<版本>_amd64.deb`，在下载目录运行以下命令。将 `<版本>` 替换为文件名里的版本号。
+
+```bash
+sudo apt install './nyadesk_<版本>_amd64.deb'
+```
+
+安装后从应用菜单启动 NyaDesk，也可以运行 `nyadesk`。更新时安装新版 `.deb`，卸载使用 `sudo apt remove nyadesk`。Wayland 被控端需要当前桌面对应的 portal 后端。[被控端授权](docs/desktop-portability.md#被控端授权)
 
 ### 第一次远程协助
 
@@ -80,7 +90,7 @@ make server-dev
 | 构建工具 | Git for Windows（含 Git Bash）、GNU Make、Go 1.26+、CMake 3.24+；不要把 WSL 的 `bash.exe` 当作此处的 Git Bash。 |
 | Qt | Qt 6 的 **MSVC 2022 64-bit** 套件，包含 Widgets、Network、OpenGL、OpenGLWidgets、Svg 和 LinguistTools。`QTDIR` 应指向套件根目录；已有 Qt 时也可向 `make` 传入 `QT_PREFIX=...`。 |
 | FFmpeg、libclang | FFmpeg 9.1 的 Windows x64 **LGPL shared 开发包**（含 `bin/`、`include/`、`lib/`），以及供 Rust `bindgen` 使用的 `libclang.dll`。不要只下载静态版 `ffmpeg.exe`；Qt 构建也会查找对应的 FFmpeg DLL。 |
-| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm；制作 Windows 安装包需要 Inno Setup 6（`ISCC.exe`，6.3 或更高）；Linux `.run` 安装器使用 QtIFW 的 `binarycreator`。 |
+| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm。制作 Windows 安装包需要 Inno Setup 6（`ISCC.exe`，6.3 或更高）。 |
 
 可用 [Windows 工具链脚本](scripts/setup-toolchain.ps1) 安装 Go、Python、CMake、Ninja、aqtinstall 和 Qt，并配置用户级 `QTDIR`。Rust、Visual Studio、GNU Make、Git Bash、FFmpeg 和 libclang 仍需自行准备。
 
@@ -135,17 +145,18 @@ NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe
 | `make e2e` | 本机启动 Worker、两个网络进程和一个被控进程，验证配对、连接协商、QUIC 和视频帧接收。 |
 | `make e2e-ui` | 用 Qt 客户端发起连接，并保存主窗口与远程窗口截图；先执行 `make deploy`。 |
 | `make e2e-input` | 验证输入事件能到达被控端；被控进程只记录事件，不向本机系统注入键鼠。 |
-| `make dist` | 构建并组装 Windows x64 安装版、便携版和解包目录。 |
+| `make dist` | 在 Windows 构建安装版和便携版，在 Ubuntu 24.04 构建 Linux `.deb` 安装包。 |
 
 运行 `make e2e*` 前，先在服务端仓库执行 `npm ci`，退出占用 `8787` 的本地开发服务，并保持 Windows 图形会话登录且解锁。脚本会自行启动 Worker，测试日志和截图写入 `logs/e2e/`，该目录会在下一次运行时重建。更多验证步骤见[测试文档](docs/testing.md)。
 
-当前 `make dist` 默认生成用于开发验证的 `Debug` 版，可能依赖 MSVC 调试运行库。无论是用默认命令，还是使用下方的 Release 流程，分发目录和文件名均如下：
+Windows 上 `make dist` 默认生成用于开发验证的 `Debug` 版，可能依赖 MSVC 调试运行库。
 
 | 产物 | 内容 |
 | --- | --- |
 | `dist/NyaDesk-Setup-<版本>.exe` | Inno Setup 离线安装包。 |
 | `dist/NyaDesk-win64-<版本>.zip` | Windows x64 便携包。 |
 | `dist/NyaDesk/` | 未压缩的分发目录，便于检查文件和调试。 |
+| `dist/nyadesk_<版本>_amd64.deb` | Ubuntu 24.04 x64 安装包。 |
 
 ### 为非开发机打包 Release 版
 
@@ -161,6 +172,10 @@ bash scripts/make-installer.sh
 ```
 
 如果使用自备的 Qt 套件，先将 `QTDIR` 指向其根目录。若编译器不在默认路径，把 `ISCC` 指向 `ISCC.exe`。打包会重新生成 `dist/NyaDesk/` 和带版本号的 ZIP；将 ZIP 与安装包一同发布到 GitHub Releases。迁移旧安装和验证步骤见[打包文档](docs/packaging.md)。
+
+### 打包 Ubuntu 24.04 x64 安装版
+
+在 Ubuntu 24.04 x64 上安装源码构建依赖及 `dpkg-dev`、`file`，使用发行版的 Qt 6，然后在仓库根目录运行 `make dist` 或 `bash scripts/dist-linux.sh`。脚本构建 Release 程序，运行本地 IPC 测试并生成 `dist/nyadesk_<版本>_amd64.deb`。GitHub Actions 的 Unix desktop 工作流也会生成和验证此安装包。[Linux 构建依赖](docs/desktop-portability.md#从源码构建)
 
 ## 常见问题
 

@@ -11,6 +11,7 @@ make dist
 | `dist/NyaDesk-Setup-<version>.exe` | Windows 离线安装向导（Inno Setup） |
 | `dist/NyaDesk-win64-<version>.zip` | 便携版压缩包 |
 | `dist/NyaDesk/` | 未压缩的目录树（调试用） |
+| `dist/nyadesk_<version>_amd64.deb` | Ubuntu 24.04 x64 安装包 |
 
 ### Windows 安装与覆盖更新
 
@@ -24,7 +25,6 @@ ISCC='C:/Program Files (x86)/Inno Setup 6/ISCC.exe' bash scripts/make-installer.
 - 安装包默认装到 `C:\Program Files\NyaDesk`，需要管理员权限，提供开始菜单快捷方式和「已安装的应用」卸载入口。
 - 更新时先从托盘退出 NyaDesk，再运行新安装包。不需要先卸载；之前使用自定义目录的旧版，首次迁移时请选择原目录。此后安装包自动沿用已有目录及同一个卸载登记。
 - 从 QtIFW 旧版更新时，只有新卸载登记写入成功后，才清理当前用户及系统范围中名称、发布者、安装路径和旧卸载器均匹配的历史登记。不会运行旧卸载器、清空安装目录或修改 `%APPDATA%\NyaDesk`。不要逐个点击重复旧条目的「卸载」，因为它们可能指向同一个目录。
-- Linux `.run` 仍走 `scripts/installer/qifw/`；通过 `PATH` 或 `BINARYCREATOR` 指定 QtIFW 工具。
 
 可以通过命令行进行无人值守安装或卸载（默认仍需管理员权限）：
 
@@ -65,8 +65,7 @@ make ui dist
 
 安装包和便携 ZIP 均不附带 `使用说明.txt`、`docs/` 或 `README.md`；文档保留在源码仓库。
 
-`make dist` 默认出 Debug 包；正式分发按 [README 的 Release 打包流程](../README.md#为非开发机打包-release-版)。
-交付时将安装包和便携 ZIP 一同发布到对应版本的 GitHub Release。
+Windows 上 `make dist` 默认出 Debug 包。正式分发使用 Release 构建。[Windows Release 打包流程](../README.md#为非开发机打包-release-版)
 
 ## 安装与首次运行
 
@@ -91,9 +90,11 @@ make ui dist
 
 直连会向 STUN 服务和经信令交换候选的对端暴露真实网络出口。只在允许绕开本机 TUN 的网络上启用；受 VPN 锁网、防火墙、NAT 策略限制时不保证打洞成功。
 
-## Linux / macOS（开发构建）
+## Linux 安装包与 macOS 开发构建
 
-Linux / macOS 的主控和被控目前以源码开发预览提供。Wayland 被控端在用户图形会话内通过 PipeWire 和桌面 portal 请求共享权限。Linux 和 macOS 安装包将在平台验收后交付。[跨平台开发与验证](desktop-portability.md)
+Ubuntu 24.04 x64 使用 `apt` 安装 `.deb`。包内包括客户端、Rust 核心、两个辅助进程、字体和应用菜单入口，Qt 和 PipeWire 库由系统包提供。使用同一个 `nyadesk` 包名覆盖更新，用户配置独立保存在当前用户的数据目录。每次发布都将 Linux `.deb` 与同版本的 Windows 安装包和便携 ZIP 上传到 GitHub Release。[Linux 打包方式](../README.md#打包-ubuntu-2404-x64-安装版)
+
+macOS 继续提供源码开发预览。Wayland 被控端在用户图形会话内通过 PipeWire 和桌面 portal 请求共享权限。[跨平台开发与验证](desktop-portability.md)
 
 ## 桌面语言与外观
 

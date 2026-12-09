@@ -32,7 +32,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build nasm libgl-dev libegl-dev \
             qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev \
-            libpipewire-0.3-dev libclang-dev xvfb xauth
+            libpipewire-0.3-dev libclang-dev dpkg-dev file xvfb xauth
       - name: Select Xcode 26 for the macOS host
         if: runner.os == 'macOS'
         env:
@@ -51,22 +51,54 @@ jobs:
             "$(brew --prefix qtbase)" "$(brew --prefix qtsvg)" "$(brew --prefix qttools)" >> "$GITHUB_ENV"
       - name: Select native Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Test and build the Go daemon
+      - name: Test the Go daemon
         working-directory: net
         run: |
           go test ./...
           go run ./cmd/net-cli selftest
-          go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net
       - name: Test Rust core and host
         run: cargo test --locked --workspace
       - name: Exercise X11 capture, consent, and key release
         if: runner.os == 'Linux'
         run: xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked -p nyadesk-host -- --ignored --test-threads=1
       - name: Build the native desktop host
+        if: runner.os == 'macOS'
         run: cargo build --locked --release -p nyadesk-host
-      - name: Build the Qt desktop client and run the IPC smoke test
+      - name: Build the macOS desktop client and run the IPC smoke test
+        if: runner.os == 'macOS'
         run: |
+          (cd net && go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net)
           cmake -S . -B build-unix -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DNYADESK_NET_EXECUTABLE="$RUNNER_TEMP/nyadesk-net"
           cmake --build build-unix --parallel 3
           ctest --test-dir build-unix --output-on-failure
+      - name: Build, launch and remove the Linux package
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/dist-linux.sh
+          sudo apt-get install -y --no-install-recommends ./dist/nyadesk_*_amd64.deb
+          version=$(dpkg-query -W -f='${Version}' nyadesk)
+          test "$(/usr/lib/nyadesk/bin/nyadesk-host --version)" = "nyadesk-host $version"
+          build-linux/ui/nyadesk-ipc-smoke /usr/lib/nyadesk/bin/nyadesk-net "$version"
+          smoke_home=$(mktemp -d /tmp/nyadesk-install.XXXXXXXX)
+          mkdir -p "$smoke_home/.config/nyadesk"
+          install -d -m 0700 "$smoke_home/run"
+          printf '%s\n' '{"server_url":"http://127.0.0.1:1","stun":[]}' > "$smoke_home/.config/nyadesk/settings.json"
+          status=0
+          xvfb-run -a -s '-screen 0 1280x720x24' env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET \
+            HOME="$smoke_home" XDG_CONFIG_HOME="$smoke_home/.config" XDG_DATA_HOME="$smoke_home/data" \
+            XDG_RUNTIME_DIR="$smoke_home/run" XDG_SESSION_TYPE=x11 QT_QPA_PLATFORM=xcb \
+            timeout --kill-after=3s 10s /usr/bin/nyadesk || status=$?
+          test "$status" -eq 124
+          grep -rF --include='nyadesk-*.log' 'connected to nyadesk-net control and media IPC' "$smoke_home/data"
+          sudo apt-get remove -y nyadesk
+          test ! -e /usr/lib/nyadesk/nyadesk
+          test ! -e /usr/share/applications/nyadesk.desktop
+          test -s "$smoke_home/.config/nyadesk/device.json"
+      - name: Upload the Ubuntu 24.04 amd64 installer
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: NyaDesk-Ubuntu-24.04-amd64
+          path: dist/nyadesk_*_amd64.deb
+          if-no-files-found: error
