@@ -119,7 +119,7 @@ void SettingsPage::buildGeneralTab() {
         I18n::update(theme, [theme] {
             theme->setItemText(0, I18n::tr("跟随系统"));
             theme->setItemText(1, I18n::tr("浅色"));
-            theme->setItemText(2, I18n::tr("深色"));
+            theme->setItemText(2, I18n::tr("黑暗色"));
             theme->setAccessibleName(I18n::tr("外观"));
         });
         connect(theme, &QComboBox::activated, this, [theme, prefs](int index) {
