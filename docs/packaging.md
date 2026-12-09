@@ -93,7 +93,7 @@ make ui dist
 
 ## Linux / macOS（开发构建）
 
-参见[跨平台开发与验证](desktop-portability.md)。控制端开发构建暂不需要 PipeWire/portal；这些依赖属于未来 Linux Wayland 的**被控端**。QtIFW `.run` 只是预留方案，macOS `.app`、签名和公证均未交付。不要使用 Windows 的 `dist/NyaDesk/` 作为 Unix 安装器负载。
+Linux / macOS 的主控和被控目前以源码开发预览提供。Wayland 被控端在用户图形会话内通过 PipeWire 和桌面 portal 请求共享权限。Linux 和 macOS 安装包将在平台验收后交付。[跨平台开发与验证](desktop-portability.md)
 
 ## 桌面语言与外观
 

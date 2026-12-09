@@ -114,8 +114,10 @@ type entry struct {
 	transport                           string
 	addr                                string
 	approval                            bool
-	approved                            bool
 	uiNotified                          bool
+	desktopAuth                         bool // the local host must obtain native permission
+	desktopControl                      bool // settings ceiling for this offer
+	localApproval                       *quicx.Permission
 	link                                *quicx.Session
 	video                               chan []byte
 	input                               chan queuedInput
@@ -306,6 +308,32 @@ func (m *Manager) finishLocked(e *entry, failure *ipc.Fault) {
 	m.releaseNetwork(e.network)
 }
 
+// Approve records the choice of the local UI. During native desktop
+// authorization, it does not answer the peer or open a QUIC session.
+func (m *Manager) Approve(id string, allow quicx.Permission) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := m.sessions[id]
+	if !allow.View || e == nil || e.role != ipc.Host || e.state != Connecting ||
+		e.approval || !e.uiNotified || e.localApproval != nil {
+		return errors.New("no incoming session awaiting approval")
+	}
+	if e.desktopAuth {
+		allow.Control = allow.Control && e.desktopControl
+		e.localApproval = &allow
+	}
+	// Queue this before starting negotiation: the Windows host needs the
+	// approval event to match subsequent state/permission notifications.
+	m.sink.Event(ipc.Host, "session.approved", map[string]any{"session_id": id, "allow": allow})
+	if e.desktopAuth {
+		m.sink.Event(ipc.UI, "session.waiting_desktop", map[string]string{"session_id": id})
+		return nil
+	}
+	m.acceptLocked(e, allow)
+	return nil
+}
+
+// Accept is the host's final authorization, not the UI's approval.
 func (m *Manager) Accept(id string, allow quicx.Permission) error {
 	if !allow.View {
 		return errors.New("view permission is required to accept a session")
@@ -316,10 +344,19 @@ func (m *Manager) Accept(id string, allow quicx.Permission) error {
 	if e == nil || e.role != ipc.Host || e.approval || e.state != Connecting {
 		return errors.New("no incoming session awaiting approval")
 	}
-	e.approval = true
-	e.approved = true
-	m.runNegotiation(e, func() { m.answer(e, allow) })
+	if e.desktopAuth {
+		if e.localApproval == nil {
+			return errors.New("local UI approval is required")
+		}
+		allow.Control = allow.Control && e.localApproval.Control
+	}
+	m.acceptLocked(e, allow)
 	return nil
+}
+
+func (m *Manager) acceptLocked(e *entry, allow quicx.Permission) {
+	e.approval = true
+	m.runNegotiation(e, func() { m.answer(e, allow) })
 }
 
 func (m *Manager) Reject(id, reason string) error {
@@ -369,7 +406,7 @@ func (m *Manager) Disconnected(role string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, e := range m.sessions {
-		if e.role == role {
+		if e.role == role || (role == ipc.UI && e.desktopAuth) {
 			m.finishLocked(e, nil)
 		}
 	}

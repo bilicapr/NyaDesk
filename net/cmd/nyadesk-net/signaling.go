@@ -101,6 +101,7 @@ func (a *daemon) onSignal(client *signal.Client, server string, msg signal.Messa
 						ActiveCustomPairingCode: custom.CodeAt(now),
 						UIOnline:                uiOnline,
 						HostUnavailable:         !hostOnline,
+						RequireDesktopAuth:      runtime.GOOS == "darwin" || runtime.GOOS == "linux",
 						RelayEnabled:            cfg.RelayEnabled(),
 						RelayURL:                cfg.EffectiveRelayURL(),
 					})

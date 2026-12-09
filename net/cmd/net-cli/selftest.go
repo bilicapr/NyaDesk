@@ -113,6 +113,14 @@ func selftest() error {
 		return err
 	}
 	defer host.Close()
+	var hostUI *ipcClient
+	if unix {
+		hostUI, _, err = waitIPC(ctx, profiles[1], ipc.UI)
+		if err != nil {
+			return err
+		}
+		defer hostUI.Close()
+	}
 	if uiID == hostID {
 		return errors.New("instances share an identity")
 	}
@@ -156,7 +164,19 @@ func selftest() error {
 	if json.Unmarshal(incoming.Data, &offered) != nil || offered.ID != id || offered.From != uiID {
 		return errors.New("unexpected incoming offer")
 	}
-	if err := host.rpc("session.accept", map[string]any{"session_id": id, "allow": quicx.Permission{View: true, Control: true}}, nil); err != nil {
+	approval := map[string]any{"session_id": id, "allow": quicx.Permission{View: true, Control: true}}
+	if hostUI != nil {
+		if err := hostUI.rpc("session.accept", approval, nil); err != nil {
+			return fmt.Errorf("approving local desktop access: %w", err)
+		}
+		if _, err := host.match(func(e envelope) (bool, error) {
+			return e.Event == "session.approved", nil
+		}); err != nil {
+			return fmt.Errorf("waiting for local desktop approval: %w", err)
+		}
+	}
+	// This test process represents a host that already has desktop permission.
+	if err := host.rpc("session.accept", approval, nil); err != nil {
 		return err
 	}
 	if err := ui.state(id, "connected"); err != nil {

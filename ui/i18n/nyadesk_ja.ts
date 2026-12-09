@@ -440,8 +440,8 @@
             <translation>設定</translation>
         </message>
         <message>
-            <source>本机正被远程控制</source>
-            <translation>このデバイスはリモート操作されています</translation>
+            <source>本机正在共享桌面</source>
+            <translation>このデスクトップを共有中</translation>
         </message>
         <message>
             <source>断开</source>
@@ -618,8 +618,8 @@
             <translation>相手のデバイスがオフラインです</translation>
         </message>
         <message>
-            <source>本机开始被远程控制：%1（%2 %3）</source>
-            <translation>%1 によるリモート操作が開始されました（%2 %3）</translation>
+            <source>本机开始共享桌面：%1（%2 %3）</source>
+            <translation>デスクトップの共有を開始しました：%1（%2 %3）</translation>
         </message>
         <message>
             <source>被控会话异常结束：%1</source>
@@ -694,8 +694,12 @@
             <translation>接続を拒否しました：%1（%2）</translation>
         </message>
         <message>
-            <source>本机正被远程控制  %1  ·  %2</source>
-            <translation>このデバイスはリモート操作されています  %1  ·  %2</translation>
+            <source>本机正在共享桌面  %1  ·  %2</source>
+            <translation>デスクトップを共有中  %1  ·  %2</translation>
+        </message>
+        <message>
+            <source>正在等待系统桌面授权  ·  %1</source>
+            <translation>OS のデスクトップ共有許可を待っています  ·  %1</translation>
         </message>
         <message>
             <source>截图已保存：%1</source>

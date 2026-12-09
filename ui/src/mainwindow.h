@@ -54,7 +54,7 @@ private:
     void handleIncoming(const QJsonObject &data);
     void closeApprovalPopup(const QString &sessionId);
     void closeAllApprovalPopups();
-    void showControlledBanner(const QString &sessionId);
+    void showControlledBanner(const QString &sessionId, bool waitingForPermission = false);
     void hideControlledBanner();
     void updateControlledBanner();
 
@@ -116,6 +116,7 @@ private:
     QTimer *m_controlledTimer = nullptr;
     QElapsedTimer m_controlledSince;
     QString m_controlledSessionId;
+    bool m_waitingForDesktopPermission = false;
     QHash<QString, QString> m_incomingPeers;
     RemoteTarget m_connectingTarget;
     QString m_connectRequestId;

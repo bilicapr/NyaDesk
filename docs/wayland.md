@@ -1,13 +1,13 @@
 # Linux Wayland 支持
 
 Wayland 的屏幕采集与输入注入都必须经过 xdg-desktop-portal 授权，且采集与输入是**两项独立能力**。
-NyaDesk 的规则：采集成功但输入授权失败时进入**仅观看**，不静默降级到特权方案。
+本机同意协助后，NyaDesk 请求共享一个显示器。采集获准但键盘和指针权限不足时，进入**仅观看**。如果系统共享请求被拒绝或共享会话结束，连接随即结束。
 
 ## 1. 采集：ScreenCast portal
 
 1. `ashpd::desktop::screencast::Screencast::new()`
 2. `create_session()` 持有会话直到采集结束
-3. `select_sources()`：按后端支持的 `AvailableSourceTypes`/`AvailableCursorModes` 选择显示器或窗口
+3. `select_sources()` 请求一个显示器，按 `AvailableCursorModes` 决定是否嵌入指针
 4. `start()` 返回 `Streams`（v6 后端优先用 `pipewire_serial()`，否则 node id）
 5. `open_pipe_wire_remote()` 取得受限的 PipeWire fd
 6. `ContextBox::connect_fd` + `StreamBox`，在 `param_changed` 解析 `VideoInfoRaw`，
@@ -16,7 +16,7 @@ NyaDesk 的规则：采集成功但输入授权失败时进入**仅观看**，�
 依赖：`libpipewire-0.3-dev`、`pkg-config`、SPA 头文件；运行期需要用户的图形会话、
 PipeWire 与匹配桌面的 portal 后端。
 
-## 2. 输入：RemoteDesktop portal / EIS
+## 2. 输入：RemoteDesktop portal
 
 需要控制时，用**同一个 RemoteDesktop 会话**：
 
@@ -24,8 +24,9 @@ PipeWire 与匹配桌面的 portal 后端。
 2. `select_devices()`（键盘/指针）
 3. 在同一 session 上调用 `ScreenCast::select_sources()`（视频源）
 4. 只调用一次 `RemoteDesktop::start()`
-5. `connect_to_eis()` 取得 EIS fd（RemoteDesktop v2 每会话只能调用一次）
-6. `reis` 握手为 sender、绑定 seat 能力、等待 device resumed，再发送输入与 frame
+5. 使用 RemoteDesktop 的 `Notify*` 方法发送已授权的键盘和指针事件
+
+后端需要支持这些方法及共享流的逻辑尺寸，才能发送键鼠事件。EIS 是后续可验证的输入路径，可通过 `connect_to_eis()` 建立并绑定获准的 seat 能力。
 
 后端差异（2026-12 核对）：
 

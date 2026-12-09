@@ -5,6 +5,8 @@ mod input;
 mod ipc;
 mod media;
 mod session;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_desktop;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
@@ -32,6 +34,10 @@ struct Cli {
     /// Log incoming input events instead of injecting them (safe link testing).
     #[arg(long)]
     dry_run_input: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    /// Check local desktop permissions without prompting or injecting input.
+    #[arg(long)]
+    check_permissions: bool,
     #[arg(long, default_value = "info")]
     log_level: tracing::level_filters::LevelFilter,
 }
@@ -83,6 +89,11 @@ async fn main() -> Result<()> {
         .try_init()
         .map_err(anyhow::Error::msg)
         .context("initialize logging")?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if cli.check_permissions {
+        return unix_desktop::check_permissions().await;
+    }
 
     let options = CaptureOptions {
         fps: cli.fps.unwrap_or(60),

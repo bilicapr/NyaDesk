@@ -21,9 +21,13 @@ mod clipboard;
 mod desktop;
 mod lifecycle;
 mod remote_control;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_access;
 
 #[cfg(all(windows, test))]
 mod approval_tests;
+#[cfg(all(target_os = "linux", test))]
+mod unix_tests;
 #[cfg(all(windows, test))]
 mod windows_tests;
 
@@ -32,11 +36,11 @@ use self::clipboard::ClipboardPoller;
 use self::lifecycle::Incoming;
 
 pub async fn run(cli: &Cli, options: CaptureOptions) -> Result<()> {
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     let (mut control, mut media) = tokio::select! {
-        result = establish(&cli.profile) => result?,
-        result = &mut shutdown => return result.context("handle Ctrl+C"),
+        result = establish_on_startup(&cli.profile) => result?,
+        result = &mut shutdown => return result.context("handle shutdown signal"),
     };
     tracing::info!("connected to nyadesk-net control and media IPC");
     loop {
@@ -50,7 +54,7 @@ pub async fn run(cli: &Cli, options: CaptureOptions) -> Result<()> {
         loop {
             let reconnected = tokio::select! {
                 result = establish(&cli.profile) => result,
-                result = &mut shutdown => return result.context("handle Ctrl+C"),
+                result = &mut shutdown => return result.context("handle shutdown signal"),
             };
             match reconnected {
                 Ok(pair) => {
@@ -68,12 +72,43 @@ pub async fn run(cli: &Cli, options: CaptureOptions) -> Result<()> {
     }
 }
 
-async fn establish(
-    profile: &str,
-) -> Result<(
-    impl AsyncRead + AsyncWrite + Unpin,
-    impl AsyncRead + AsyncWrite + Unpin,
-)> {
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
+type IpcStream = ipc::Connection;
+
+async fn establish_on_startup(profile: &str) -> Result<(IpcStream, IpcStream)> {
+    #[cfg(unix)]
+    {
+        // QProcess starts the host alongside the network daemon. Unlike
+        // the Windows pipe connector, Unix connect can fail immediately.
+        let deadline = Instant::now() + ipc::IO_TIMEOUT;
+        loop {
+            match establish(profile).await {
+                Err(error) if Instant::now() < deadline => {
+                    tracing::debug!(%error, "waiting for network daemon");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    establish(profile).await
+}
+
+async fn establish(profile: &str) -> Result<(IpcStream, IpcStream)> {
     let mut control = ipc::connect(profile, false).await?;
     ipc::handshake(&mut control, profile, false).await?;
     let mut media = ipc::connect(profile, true).await?;
@@ -94,12 +129,16 @@ async fn serve(
     let (frames, mut inbox) = mpsc::channel(256);
     let (stats_tx, mut stats_rx) = mpsc::channel(16);
     let (active_queue, queue_rx) = watch::channel(None);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = options;
     let mut host = Host {
         cli,
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         options,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        preparation: None,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        desktop: None,
         session: None,
         pending_offer: None,
         capture: None,
@@ -153,7 +192,7 @@ struct ActiveSession {
     /// net daemon's UI setting, then defaults).
     #[cfg(windows)]
     options: CaptureOptions,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     live_options: watch::Sender<CaptureOptions>,
     #[cfg(windows)]
     net_feedback: watch::Sender<crate::capture::NetFeedback>,
@@ -170,8 +209,12 @@ struct ActiveSession {
 
 struct Host<'a> {
     cli: &'a Cli,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     options: CaptureOptions,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    preparation: Option<unix_access::Preparation>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    desktop: Option<crate::unix_desktop::Desktop>,
     session: Option<ActiveSession>,
     pending_offer: Option<Incoming>,
     capture: Option<CaptureWorker>,
@@ -192,6 +235,8 @@ impl Host<'_> {
         let mut stats_seq: u64 = 0;
         let mut clipboard = ClipboardPoller::new();
         let mut pending_control: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut permission_tick = tokio::time::interval(Duration::from_millis(500));
+        permission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             while let Some(ctrl_payload) = pending_control.pop_front() {
                 if self.control_message(writer, &ctrl_payload).await? {
@@ -201,7 +246,7 @@ impl Host<'_> {
             let deadline = self
                 .session
                 .as_ref()
-                .filter(|s| !s.state.ready())
+                .filter(|s| !s.state.effective().view)
                 .map(|s| s.deadline);
             let poll_clipboard = cfg!(windows)
                 && self
@@ -211,15 +256,22 @@ impl Host<'_> {
             tokio::select! {
                 biased;
                 result = &mut shutdown => {
-                    result.context("handle Ctrl+C")?;
-                    tracing::info!("stopping on Ctrl+C");
+                    result.context("handle shutdown signal")?;
+                    tracing::info!("stopping on shutdown signal");
                     return self.close_session(writer).await;
                 }
-                result = wait_capture(&mut self.capture) => {
-                    self.capture.take();
-                    tracing::error!(error = ?result, "desktop capture worker stopped");
-                    self.close_session(writer).await?;
-                }
+                event = self.wait_background(&mut permission_tick) => match event {
+                    Background::CaptureStopped(result) => {
+                        self.capture.take();
+                        self.active_queue.send_replace(None);
+                        tracing::error!(error = ?result, "desktop capture worker stopped");
+                        self.close_session(writer).await?;
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Background::Prepared(result) => self.finish_desktop_preparation(writer, result).await?,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    Background::CheckPermissions => self.check_desktop_permissions(writer).await?,
+                },
                 () = wait_deadline(deadline) => {
                     tracing::warn!("incoming session timed out");
                     self.close_session(writer).await?;
@@ -230,7 +282,13 @@ impl Host<'_> {
                         CONTROL if self.control_message(writer, &payload).await? => return Ok(()),
                         CONTROL => {}
                         INPUT => {
-                            self.handle_input_burst(payload, inbox, &mut pending_control);
+                            let usable = self.handle_input_burst(payload, inbox, &mut pending_control).await;
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            if !usable {
+                                self.desktop_input_failed(writer).await?;
+                            }
+                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            let _ = usable;
                         }
                         _ => tracing::debug!(kind, "discarding unexpected IPC frame"),
                     }
@@ -259,6 +317,22 @@ impl Host<'_> {
         }
     }
 
+    async fn wait_background(&mut self, tick: &mut tokio::time::Interval) -> Background {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            tokio::select! {
+                result = wait_capture(&mut self.capture) => Background::CaptureStopped(result),
+                result = unix_access::wait_preparation(&mut self.preparation) => Background::Prepared(result),
+                _ = tick.tick(), if self.desktop.is_some() => Background::CheckPermissions,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = tick;
+            Background::CaptureStopped(wait_capture(&mut self.capture).await)
+        }
+    }
+
     async fn control_message(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
@@ -278,7 +352,7 @@ impl Host<'_> {
                 "session.incoming" => self.incoming(writer, data).await?,
                 "session.approved" => self.approved(data).await,
                 "session.state" => self.session_state(data).await,
-                "session.permission" => self.session_permission(data).await,
+                "session.permission" => self.session_permission(writer, data).await?,
                 "session.control" => self.handle_remote_control(writer, &data).await?,
                 #[cfg(windows)]
                 "session.net_feedback" => self.net_feedback(data),
@@ -306,6 +380,14 @@ impl Host<'_> {
         }
         Ok(false)
     }
+}
+
+enum Background {
+    CaptureStopped(Result<()>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Prepared(Result<(crate::unix_desktop::Desktop, bool)>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    CheckPermissions,
 }
 
 async fn wait_deadline(deadline: Option<Instant>) {

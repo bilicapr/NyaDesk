@@ -84,13 +84,14 @@ func (a *daemon) rpcAcceptSession(_ context.Context, role string, req ipc.Reques
 	if sm == nil {
 		return rpcFailure("SIGNAL_REJECTED", sessionStarting)
 	}
-	// Accept/Reject check incoming ownership and pending approval state under
-	// the manager's lock, including when the local UI approves for the host.
-	if err := sm.Accept(p.SessionID, allow); err != nil {
-		return rpcFailure("SIGNAL_REJECTED", err.Error())
-	}
+	var err error
 	if role == ipc.UI {
-		a.Event(ipc.Host, "session.approved", map[string]any{"session_id": p.SessionID, "allow": allow})
+		err = sm.Approve(p.SessionID, allow)
+	} else {
+		err = sm.Accept(p.SessionID, allow)
+	}
+	if err != nil {
+		return rpcFailure("SIGNAL_REJECTED", err.Error())
 	}
 	return struct{}{}, nil
 }
@@ -125,6 +126,23 @@ func (a *daemon) rpcCloseSession(_ context.Context, role string, req ipc.Request
 	// Ownership is enforced atomically by the manager. A session owned by
 	// another role is indistinguishable from an unknown session to the caller.
 	if err := sm.CloseSession(role, p.SessionID); err != nil {
+		return rpcFailure("SIGNAL_REJECTED", err.Error())
+	}
+	return struct{}{}, nil
+}
+
+// Only the local UI can use this explicit operation to stop its own
+// machine's sharing. The role-scoped session.close RPC remains unchanged.
+func (a *daemon) rpcStopSharing(_ context.Context, _ string, req ipc.Request) (any, *ipc.Fault) {
+	var p sessionRef
+	if !decodeRPCObject(req.Params, &p) || !validSessionID(p.SessionID) {
+		return rpcFailure("SIGNAL_REJECTED", "invalid session parameters")
+	}
+	sm := a.sessions.Load()
+	if sm == nil {
+		return rpcFailure("SIGNAL_REJECTED", sessionStarting)
+	}
+	if err := sm.CloseSession(ipc.Host, p.SessionID); err != nil {
 		return rpcFailure("SIGNAL_REJECTED", err.Error())
 	}
 	return struct{}{}, nil

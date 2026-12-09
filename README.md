@@ -4,7 +4,7 @@
 
 NyaDesk 是一款远程桌面与远程协助工具。在两台电脑上运行同一个客户端，就可以发起协助、查看对方的桌面，或在获得授权后操作键盘和鼠标。连接优先尝试 P2P 直连，也可以使用自己部署的信令服务。
 
-**目前正式发布的桌面平台仍是 Windows x64。** Linux / macOS 正在验证控制端的原生构建和本机通信；Unix 被控端的屏幕采集、输入注入和安装包还没有就绪。
+**目前正式发布的桌面平台仍是 Windows x64。** Linux / macOS 的被控端提供源码开发预览，需本机同意后才会共享桌面；暂不提供 Linux / macOS 安装包。
 
 [安装与连接](#安装与连接) · [信令服务](#信令服务) · [源码构建](#源码构建) · [测试与打包](#测试与打包) · [常见问题](#常见问题) · [开发文档](#开发文档)
 
@@ -123,9 +123,9 @@ NYADESK_PROFILE=host-dev ./build/ui/Debug/nyadesk.exe
 NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe
 ```
 
-### Linux / macOS 开发构建（仅控制端）
+### Linux / macOS 开发构建（含被控端预览）
 
-参见[跨平台开发与验证](docs/desktop-portability.md)：包括 Qt/Rust/Go 构建、本机双通道验证，以及后续的采集、输入和分发计划。这不是可分发版本。
+参见[跨平台开发与验证](docs/desktop-portability.md)，了解构建方法、X11／Wayland／macOS 的授权步骤和当前限制。
 
 ## 测试与打包
 
@@ -203,7 +203,7 @@ Qt 客户端通过 C ABI 调用 Rust 媒体核心解码，由独立窗口呈现�
 | [`proto/protocol.md`](proto/protocol.md) | 本地 IPC、信令和会话协议。 |
 | [`docs/architecture.md`](docs/architecture.md) · [`docs/security.md`](docs/security.md) | 进程与模块边界、身份和授权模型。 |
 | [`docs/testing.md`](docs/testing.md) · [`docs/packaging.md`](docs/packaging.md) · [`docs/versions.md`](docs/versions.md) | 分阶段验证记录、安装器与工具链参考。 |
-| [`docs/wayland.md`](docs/wayland.md) | Linux Wayland 采集与输入的设计方案，不代表当前版本已支持。 |
+| [`docs/wayland.md`](docs/wayland.md) | Linux Wayland 采集与输入相关的设计和后续计划。 |
 
 ## 许可证
 

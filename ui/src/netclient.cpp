@@ -184,6 +184,11 @@ void NetClient::rejectSession(const QString &sessionId, const QString &reason) {
                         {QStringLiteral("reason"), reason}});
 }
 
+void NetClient::stopSharing(const QString &sessionId) {
+    sendRpc(QStringLiteral("session.stop_sharing"),
+            QJsonObject{{QStringLiteral("session_id"), sessionId}});
+}
+
 void NetClient::closeSession(const QString &sessionId) {
     sendRpc(QStringLiteral("session.close"),
             QJsonObject{{QStringLiteral("session_id"), sessionId}});

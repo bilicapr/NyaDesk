@@ -15,9 +15,9 @@ const MAX_CONTROL: usize = 64 << 10;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
-type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
+pub(crate) type Connection = tokio::net::windows::named_pipe::NamedPipeClient;
 #[cfg(unix)]
-type Connection = tokio::net::UnixStream;
+pub(crate) type Connection = tokio::net::UnixStream;
 
 pub async fn connect(profile: &str, media: bool) -> Result<Connection> {
     #[cfg(windows)]

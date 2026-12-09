@@ -91,11 +91,8 @@ pub struct InputState {
 }
 
 impl InputState {
-    pub fn apply(
-        &mut self,
-        event: Event,
-        mut inject: impl FnMut(Event) -> io::Result<()>,
-    ) -> io::Result<()> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    pub fn prepare(&mut self, event: Event) -> io::Result<Option<Event>> {
         if !event.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -103,40 +100,79 @@ impl InputState {
             ));
         }
         match event {
-            Event::Key { code, down } => {
-                if down || self.keys.contains(&code) {
-                    inject(event)?;
-                    if down {
-                        self.keys.insert(code);
-                    } else {
-                        self.keys.remove(&code);
-                    }
-                }
-            }
-            Event::MouseButton { button, down } => {
-                if down || self.buttons.contains(&button) {
-                    inject(event)?;
-                    if down {
-                        self.buttons.insert(button);
-                    } else {
-                        self.buttons.remove(&button);
-                    }
-                }
-            }
+            Event::Key { code, down: false } if !self.keys.contains(&code) => Ok(None),
+            Event::MouseButton {
+                button,
+                down: false,
+            } if !self.buttons.contains(&button) => Ok(None),
             Event::Wheel { dx, dy } => {
                 let x = dx + self.wheel_remainder.0;
                 let y = dy + self.wheel_remainder.1;
                 let (dx, dy) = (x.trunc(), y.trunc());
-                if dx != 0.0 || dy != 0.0 {
-                    inject(Event::Wheel { dx, dy })?;
-                }
                 self.wheel_remainder = (x - dx, y - dy);
+                Ok((dx != 0.0 || dy != 0.0).then_some(Event::Wheel { dx, dy }))
             }
-            _ => inject(event)?,
+            _ => Ok(Some(event)),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+    pub fn record(&mut self, event: Event) {
+        match event {
+            Event::Key { code, down: true } => {
+                self.keys.insert(code);
+            }
+            Event::Key { code, down: false } => {
+                self.keys.remove(&code);
+            }
+            Event::MouseButton { button, down: true } => {
+                self.buttons.insert(button);
+            }
+            Event::MouseButton {
+                button,
+                down: false,
+            } => {
+                self.buttons.remove(&button);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn apply(
+        &mut self,
+        event: Event,
+        mut inject: impl FnMut(Event) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let previous_wheel = self.wheel_remainder;
+        if let Some(event) = self.prepare(event)? {
+            if let Err(error) = inject(event) {
+                self.wheel_remainder = previous_wheel;
+                return Err(error);
+            }
+            self.record(event);
         }
         Ok(())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn pending_releases(&mut self) -> Vec<Event> {
+        self.wheel_remainder = (0.0, 0.0);
+        self.buttons
+            .iter()
+            .map(|&button| Event::MouseButton {
+                button,
+                down: false,
+            })
+            .chain(
+                self.keys
+                    .iter()
+                    .map(|&code| Event::Key { code, down: false }),
+            )
+            .collect()
+    }
+
+    #[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
     pub fn release(&mut self, mut inject: impl FnMut(Event) -> io::Result<()>) {
         self.wheel_remainder = (0.0, 0.0);
         self.buttons.retain(|&button| {
@@ -192,7 +228,14 @@ pub fn inject(event: Event) -> io::Result<()> {
                 Some(r) if r.width > 0 && r.height > 0 => {
                     (r.left, r.top, r.width as i32, r.height as i32)
                 }
-                _ => unsafe { (0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) },
+                _ => unsafe {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN),
+                        GetSystemMetrics(SM_CYSCREEN),
+                    )
+                },
             };
             let (vx, vy) = unsafe {
                 (
@@ -241,13 +284,12 @@ fn virtual_coordinate(
     if monitor_size <= 0 || virtual_size < monitor_size {
         return Err(io::Error::other("invalid desktop dimensions"));
     }
-    let pixel = f64::from(monitor_origin)
-        + (value * f64::from(monitor_size - 1)).round()
+    let pixel = f64::from(monitor_origin) + (value * f64::from(monitor_size - 1)).round()
         - f64::from(virtual_origin);
     Ok((pixel / f64::from((virtual_size - 1).max(1))).clamp(0.0, 1.0))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn inject(_event: Event) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

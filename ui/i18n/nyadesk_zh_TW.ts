@@ -440,8 +440,8 @@
             <translation>設定</translation>
         </message>
         <message>
-            <source>本机正被远程控制</source>
-            <translation>本機正被遠端控制</translation>
+            <source>本机正在共享桌面</source>
+            <translation>本機正在分享桌面</translation>
         </message>
         <message>
             <source>断开</source>
@@ -618,8 +618,8 @@
             <translation>對方裝置未上線</translation>
         </message>
         <message>
-            <source>本机开始被远程控制：%1（%2 %3）</source>
-            <translation>本機開始被遠端控制：%1（%2 %3）</translation>
+            <source>本机开始共享桌面：%1（%2 %3）</source>
+            <translation>本機開始分享桌面：%1（%2 %3）</translation>
         </message>
         <message>
             <source>被控会话异常结束：%1</source>
@@ -694,8 +694,12 @@
             <translation>已拒絕連線請求：%1（%2）</translation>
         </message>
         <message>
-            <source>本机正被远程控制  %1  ·  %2</source>
-            <translation>本機正被遠端控制  %1  ·  %2</translation>
+            <source>本机正在共享桌面  %1  ·  %2</source>
+            <translation>本機正在分享桌面  %1  ·  %2</translation>
+        </message>
+        <message>
+            <source>正在等待系统桌面授权  ·  %1</source>
+            <translation>正在等待系統桌面授權  ·  %1</translation>
         </message>
         <message>
             <source>截图已保存：%1</source>

@@ -440,8 +440,8 @@
             <translation>Settings</translation>
         </message>
         <message>
-            <source>本机正被远程控制</source>
-            <translation>This device is being controlled remotely</translation>
+            <source>本机正在共享桌面</source>
+            <translation>Sharing this desktop</translation>
         </message>
         <message>
             <source>断开</source>
@@ -618,8 +618,8 @@ Start a remote session now?</translation>
             <translation>The other device is offline</translation>
         </message>
         <message>
-            <source>本机开始被远程控制：%1（%2 %3）</source>
-            <translation>This device is now controlled by %1 (%2 %3)</translation>
+            <source>本机开始共享桌面：%1（%2 %3）</source>
+            <translation>Desktop sharing started: %1 (%2 %3)</translation>
         </message>
         <message>
             <source>被控会话异常结束：%1</source>
@@ -694,8 +694,12 @@ Start a remote session now?</translation>
             <translation>Connection rejected: %1 (%2)</translation>
         </message>
         <message>
-            <source>本机正被远程控制  %1  ·  %2</source>
-            <translation>This device is being controlled remotely  %1  ·  %2</translation>
+            <source>本机正在共享桌面  %1  ·  %2</source>
+            <translation>Sharing this desktop  %1  ·  %2</translation>
+        </message>
+        <message>
+            <source>正在等待系统桌面授权  ·  %1</source>
+            <translation>Waiting for desktop permission  ·  %1</translation>
         </message>
         <message>
             <source>截图已保存：%1</source>

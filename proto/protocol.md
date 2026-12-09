@@ -76,9 +76,12 @@ role（ui/host）关联。
 | `session.connect` | `{device_id, password?, pairing_code?, mode:"view"\|"control"}` | `{session_id}` |
 | `session.accept` | `{session_id, allow:{view:bool, control:bool}}` | `{}` |
 | `session.reject` | `{session_id, reason}` | `{}` |
-| `session.close` | `{session_id}` | `{}` |
+| `session.close` | `{session_id}`（仅关闭当前 IPC 角色拥有的会话） | `{}` |
+| `session.stop_sharing` | `{session_id}`（仅本机 UI 可结束本机被控会话） | `{}` |
 | `session.control` | `{session_id, action, ...}`（画质、切屏、锁屏、剪贴板、`force_idr` 等） | `{}` |
 | `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, prefer_physical_udp?:bool, enable_relay?:bool, relay_url?:string}` | `{}` |
+
+Linux / macOS 桌面端需要两阶段授权：本机 UI 发送 `session.accept` 后，网络进程只记录本机同意的权限上限；等待 `host` 获得桌面授权并对同一请求再次发送 `session.accept` 后，才会发送信令 answer。最终控制权限取本机设置、用户选择和系统实际授予权限的交集。`control_revoked` 仅通知主控端禁用键鼠，实际拦截由被控端执行；屏幕共享授权结束时关闭会话。信令服务器协议不变。
 
 事件：
 
@@ -88,9 +91,10 @@ role（ui/host）关联。
 | `session.permission` | `{session_id, view:bool, control:bool}` |
 | `session.incoming` | `{session_id, from_device_id, from_name?, from_platform?, from_public_ip?, fingerprint, auto_accept, requires_approval, has_pairing_code, allow_control, fps, bitrate_kbps, resolution, codec}`（host 与需要审批时的本机 ui 侧收到连接请求） |
 | `session.approved` | `{session_id, allow:{view:bool, control:bool}}`（由本机 UI 审批通过时通知 host） |
+| `session.waiting_desktop` | `{session_id}`（通知本机 UI 正在准备桌面权限，可取消） |
 | `session.stats` | `{session_id, rtt_ms:number, addr?, transport?}`（每秒更新实时 RTT） |
 | `session.net_feedback` | `{session_id, rtt_ms:number, write_ms:number, video_queue_len:int, dropped:uint64, congested:bool}`（`nyadesk-net` 定期及拥塞时推给 `host` 控制管驱动 ABR） |
-| `session.control` | `{session_id, action, ...}`（对端或本地网络层转发的控制指令，含 `force_idr`） |
+| `session.control` | `{session_id, action, ...}`（对端或本地网络层转发的控制指令，含 `force_idr` 和 `control_revoked`） |
 | `pairing.updated` | `{code:"123456", expires_at:ms}` |
 | `device.status` | `{online:bool, error?:string}` |
 | `device.online` | `{device_id, online:bool}` |

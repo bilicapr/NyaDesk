@@ -1,4 +1,4 @@
-name: Unix desktop foundation
+name: Unix desktop
 
 on:
   push:
@@ -31,7 +31,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ninja-build nasm libgl-dev libegl-dev \
-            qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev
+            qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev \
+            libpipewire-0.3-dev libclang-dev xvfb xauth
       - name: Install Qt and build tools (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -47,9 +48,14 @@ jobs:
           go test ./...
           go run ./cmd/net-cli selftest
           go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net
-      - name: Test shared Rust code
+      - name: Test Rust core and host
         run: cargo test --locked --workspace
-      - name: Build Qt controller and run IPC smoke test
+      - name: Exercise X11 capture, consent, and key release
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked -p nyadesk-host -- --ignored --test-threads=1
+      - name: Build the native desktop host
+        run: cargo build --locked --release -p nyadesk-host
+      - name: Build the Qt desktop client and run the IPC smoke test
         run: |
           cmake -S . -B build-unix -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DNYADESK_NET_EXECUTABLE="$RUNNER_TEMP/nyadesk-net"

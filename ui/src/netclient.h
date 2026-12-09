@@ -47,6 +47,7 @@ public:
     void acceptSession(const QString &sessionId, bool view, bool control);
     void rejectSession(const QString &sessionId, const QString &reason);
     void closeSession(const QString &sessionId);
+    void stopSharing(const QString &sessionId);
     void updateSettings(const QJsonObject &settings);
 
     // Input events (type 3) for an active session (non-blocking write, no forced flush).

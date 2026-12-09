@@ -583,6 +583,10 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
     if (m_sessionEnded)
         return;
     const QString action = data.value(QStringLiteral("action")).toString();
+    if (action == QLatin1String("control_revoked")) {
+        setPermission(m_viewAllowed, false);
+        return;
+    }
     if (action == QLatin1String("host_stats")) {
         DebugLog::instance()->updateHostPerf(m_sessionId, data);
         return;

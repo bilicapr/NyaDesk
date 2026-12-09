@@ -135,15 +135,14 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     auto *barDot = new QLabel(QStringLiteral("●"), m_controlledBar);
     barDot->setStyleSheet(QStringLiteral("color:#7dd3fc;font-size:12px;background:transparent;"));
     barLayout->addWidget(barDot);
-    m_controlledText = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "本机正被远程控制"), m_controlledBar);
+    m_controlledText = I18n::make<QLabel>(QT_TRANSLATE_NOOP("NyaDesk", "本机正在共享桌面"), m_controlledBar);
     barLayout->addWidget(m_controlledText, 1);
     m_controlledDisconnect = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "断开"), m_controlledBar);
     m_controlledDisconnect->setObjectName(QStringLiteral("controlledDisconnect"));
     m_controlledDisconnect->setCursor(Qt::PointingHandCursor);
     connect(m_controlledDisconnect, &QPushButton::clicked, this, [this] {
         if (!m_controlledSessionId.isEmpty() && m_net && m_net->isConnected())
-            m_net->closeSession(m_controlledSessionId);
-        hideControlledBanner();
+            m_net->stopSharing(m_controlledSessionId);
     });
     barLayout->addWidget(m_controlledDisconnect);
     m_controlledBar->setVisible(false);
@@ -465,15 +464,19 @@ void MainWindow::closeAllApprovalPopups() {
     }
 }
 
-void MainWindow::showControlledBanner(const QString &sessionId) {
+void MainWindow::showControlledBanner(const QString &sessionId, bool waitingForPermission) {
     m_controlledSessionId = sessionId;
+    m_waitingForDesktopPermission = waitingForPermission;
     m_controlledSince.start();
     if (!m_controlledTimer) {
         m_controlledTimer = new QTimer(this);
         m_controlledTimer->setInterval(1000);
         connect(m_controlledTimer, &QTimer::timeout, this, &MainWindow::updateControlledBanner);
     }
-    m_controlledTimer->start();
+    if (waitingForPermission)
+        m_controlledTimer->stop();
+    else
+        m_controlledTimer->start();
     if (m_controlledBar)
         m_controlledBar->setVisible(true);
     updateControlledBanner();
@@ -482,21 +485,25 @@ void MainWindow::showControlledBanner(const QString &sessionId) {
 void MainWindow::updateControlledBanner() {
     if (!m_controlledText || m_controlledSessionId.isEmpty())
         return;
+    const QString peer = m_incomingPeers.value(m_controlledSessionId).trimmed();
+    const QString who = peer.isEmpty() ? I18n::tr("未知设备") : peer;
+    if (m_waitingForDesktopPermission) {
+        m_controlledText->setText(I18n::tr("正在等待系统桌面授权  ·  %1").arg(who));
+        return;
+    }
     const qint64 secs = m_controlledSince.elapsed() / 1000;
     const QString clock = QStringLiteral("%1:%2:%3")
                               .arg(secs / 3600, 2, 10, QLatin1Char('0'))
                               .arg((secs % 3600) / 60, 2, 10, QLatin1Char('0'))
                               .arg(secs % 60, 2, 10, QLatin1Char('0'));
-    const QString who = m_incomingPeers.value(m_controlledSessionId).trimmed();
-    m_controlledText->setText(I18n::tr("本机正被远程控制  %1  ·  %2")
-                                  .arg(clock,
-                                       who.isEmpty() ? I18n::tr("未知设备") : who));
+    m_controlledText->setText(I18n::tr("本机正在共享桌面  %1  ·  %2").arg(clock, who));
 }
 
 void MainWindow::hideControlledBanner() {
     if (m_controlledTimer)
         m_controlledTimer->stop();
     m_controlledSessionId.clear();
+    m_waitingForDesktopPermission = false;
     if (m_controlledBar)
         m_controlledBar->setVisible(false);
 }

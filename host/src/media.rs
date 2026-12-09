@@ -140,7 +140,7 @@ struct State {
 }
 
 impl Queue {
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State {
@@ -173,12 +173,14 @@ impl Queue {
     fn record_tx(&self, bytes: usize, elapsed: Duration) {
         let us = elapsed.as_micros() as u64;
         self.stats.tx_frames.fetch_add(1, Ordering::Relaxed);
-        self.stats.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.stats
+            .tx_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         self.stats.ipc_write_us_sum.fetch_add(us, Ordering::Relaxed);
         self.stats.ipc_write_us_max.fetch_max(us, Ordering::Relaxed);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn is_closed(&self) -> bool {
         self.closed_flag.load(Ordering::Acquire)
     }
@@ -187,7 +189,7 @@ impl Queue {
     /// frames are paced smoothly to the link rate without dropping P-frames.
     /// Returns `true` only when `pending.len() < BACKPRESSURE_LIMIT` (fixing
     /// the previous timeout false-positive when `pending.len() == 2`).
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub fn wait_for_space(&self, wait: Duration) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -206,7 +208,7 @@ impl Queue {
         !state.closed && !wait_res.timed_out() && state.pending.len() < BACKPRESSURE_LIMIT
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub fn begin_encode(&self) -> Option<bool> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -227,7 +229,7 @@ impl Queue {
         Some(state.needs_idr)
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub fn publish(&self, packet: Packet, recovery_frame: bool) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -266,7 +268,7 @@ impl Queue {
         self.needs_idr_flag.load(Ordering::Acquire)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn request_idr(&self) {
         let mut state = self.state.lock().unwrap();
         state.pending.clear();

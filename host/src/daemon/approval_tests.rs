@@ -242,7 +242,8 @@ async fn input_burst_requires_effective_control_and_stops_at_control_frame() {
         view: true,
         control: true,
     });
-    host.handle_input_burst(key_down("401", 4), &mut inbox, &mut pending_control);
+    host.handle_input_burst(key_down("401", 4), &mut inbox, &mut pending_control)
+        .await;
     assert!(release_events(&mut host).is_empty());
 
     // Set readiness directly so this test does not start desktop capture.
@@ -255,7 +256,8 @@ async fn input_burst_requires_effective_control_and_stops_at_control_frame() {
     frames.try_send((CONTROL, revoke.clone())).unwrap();
     frames.try_send((INPUT, later.clone())).unwrap();
 
-    host.handle_input_burst(key_down("402", 7), &mut inbox, &mut pending_control);
+    host.handle_input_burst(key_down("402", 7), &mut inbox, &mut pending_control)
+        .await;
     assert_eq!(
         release_events(&mut host),
         [Event::Key {

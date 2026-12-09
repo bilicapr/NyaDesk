@@ -7,14 +7,17 @@ use serde::Deserialize;
 #[cfg(windows)]
 use serde_json::Value;
 #[cfg(windows)]
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::media::Queue;
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use super::ActiveSession;
 use super::Host;
 #[cfg(windows)]
-use super::{ActiveSession, desktop::update_input_monitors};
+use super::desktop::update_input_monitors;
 
 /// Initial quality cap for sessions carried by the QUIC relay (`transport ==
 /// "relay"`): measured relay throughput is ~1 Mbps, and starting at the UI's
@@ -88,7 +91,31 @@ impl CaptureWorker {
         Self { queue, task }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn start_unix(
+        session: &ActiveSession,
+        desktop: &mut crate::unix_desktop::Desktop,
+        active_queue: &watch::Sender<Option<Arc<Queue>>>,
+    ) -> Option<Self> {
+        let source = desktop.source.take()?;
+        let queue = Arc::new(Queue::new());
+        let producer = queue.clone();
+        let id = session.state.id;
+        let options = session.live_options.subscribe();
+        let visible = desktop.video_state();
+        let task = tokio::task::spawn_blocking(move || {
+            crate::unix_desktop::stream(source, id, options, producer, visible)
+        });
+        active_queue.send_replace(Some(queue.clone()));
+        Some(Self { queue, task })
+    }
+
+    pub(super) fn stop(&self, active_queue: &watch::Sender<Option<Arc<Queue>>>) {
+        self.queue.close();
+        active_queue.send_replace(None);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn request_idr(&self) {
         self.queue.request_idr();
     }
@@ -165,13 +192,23 @@ impl Host<'_> {
     }
 
     pub(super) async fn stop_capture(&mut self) {
-        if let Some(worker) = &mut self.capture {
-            worker.queue.close();
-            self.active_queue.send_replace(None);
-            if let Err(error) = (&mut worker.task).await {
-                tracing::warn!(%error, "capture worker join failed");
+        if let Some(mut worker) = self.capture.take() {
+            worker.stop(&self.active_queue);
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let result =
+                tokio::time::timeout(std::time::Duration::from_millis(750), &mut worker.task)
+                    .await
+                    .context("native capture shutdown timed out")
+                    .and_then(|result| result.context("join capture worker"))
+                    .and_then(|result| result);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let result = (&mut worker.task)
+                .await
+                .context("join capture worker")
+                .and_then(|result| result);
+            if let Err(error) = result {
+                tracing::debug!(%error, "capture worker ended during shutdown");
             }
-            self.capture.take();
         }
     }
 }

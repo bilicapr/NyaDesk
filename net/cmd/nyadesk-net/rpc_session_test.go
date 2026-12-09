@@ -38,14 +38,20 @@ func (p rpcSignalPipe) Send(ctx context.Context, _ string, data signal.Payload) 
 }
 
 type rpcSessionSink struct {
-	ready   chan struct{}
+	ready   chan bool
+	waiting chan struct{}
 	control chan map[string]any
 }
 
 func (s *rpcSessionSink) Event(_ string, name string, data any) {
 	switch name {
 	case "session.permission":
-		s.ready <- struct{}{}
+		encoded, _ := json.Marshal(data)
+		var permission struct{ Control bool }
+		_ = json.Unmarshal(encoded, &permission)
+		s.ready <- permission.Control
+	case "session.waiting_desktop":
+		s.waiting <- struct{}{}
 	case "session.control":
 		s.control <- data.(map[string]any)
 	}
@@ -75,7 +81,7 @@ func TestRPCSessionOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sink := &rpcSessionSink{ready: make(chan struct{}, 1), control: make(chan map[string]any, 4)}
+		sink := &rpcSessionSink{ready: make(chan bool, 1), waiting: make(chan struct{}, 1), control: make(chan map[string]any, 4)}
 		sm := session.NewOwned(ctx, sockets, transport, a.id, sink, a.log, "")
 		a.sessions.Store(sm)
 		t.Cleanup(sm.Close)
@@ -109,14 +115,30 @@ func TestRPCSessionOwnership(t *testing.T) {
 	}
 
 	offer := awaitRPCSession(t, ctx, uiSignals, "loopback offer")
-	hostSessions.Signal(hostSignals, ui.id.ID, offer, ui.id.Fingerprint, nil, session.Policy{UIOnline: true, AllowControl: true})
+	hostSessions.Signal(hostSignals, ui.id.ID, offer, ui.id.Fingerprint, nil, session.Policy{
+		UIOnline: true, AllowControl: true, RequireDesktopAuth: true,
+	})
+	result, fault := callTestRPC(t, host, ipc.Host, "session.accept", approval(sid))
+	assertRPCFault(t, result, fault, "SIGNAL_REJECTED", "local UI approval is required")
+	viewOnly := fmt.Sprintf(`{"session_id":%q,"allow":{"view":true,"control":false}}`, sid)
+	if result, fault := callTestRPC(t, host, ipc.UI, "session.accept", viewOnly); result != (struct{}{}) || fault != nil {
+		t.Fatalf("UI could not approve desktop viewing: %#v, %v", result, fault)
+	}
+	awaitRPCSession(t, ctx, hostSink.waiting, "waiting for native desktop authorization")
+	select {
+	case payload := <-hostSignals:
+		t.Fatalf("peer got %q before the host authorized desktop access", payload.Kind)
+	default:
+	}
 	if result, fault := callTestRPC(t, host, ipc.Host, "session.accept", approval(sid)); result != (struct{}{}) || fault != nil {
 		t.Fatalf("host could not approve an incoming session: %#v, %v", result, fault)
 	}
 	answer := awaitRPCSession(t, ctx, hostSignals, "loopback answer")
 	uiSessions.Signal(uiSignals, host.id.ID, answer, host.id.Fingerprint, nil, session.Policy{})
-	awaitRPCSession(t, ctx, uiSink.ready, "UI connected")
-	awaitRPCSession(t, ctx, hostSink.ready, "host connected")
+	if awaitRPCSession(t, ctx, uiSink.ready, "UI connected") ||
+		awaitRPCSession(t, ctx, hostSink.ready, "host connected") {
+		t.Fatal("host authorization upgraded the UI's view-only permission")
+	}
 
 	for _, side := range []struct {
 		a                         *daemon
@@ -148,7 +170,14 @@ func TestRPCSessionOwnership(t *testing.T) {
 			}
 		})
 	}
-	if result, fault := callTestRPC(t, host, ipc.Host, "session.close", sessionParams(sid)); result != (struct{}{}) || fault != nil {
-		t.Fatalf("host could not close its own session: %#v, %v", result, fault)
+	result, fault = callTestRPC(t, host, ipc.Host, "session.stop_sharing", sessionParams(sid))
+	assertRPCFault(t, result, fault, "PERMISSION_DENIED", "IPC role is not allowed")
+	result, fault = callTestRPC(t, ui, ipc.UI, "session.stop_sharing", sessionParams(sid))
+	assertRPCFault(t, result, fault, "SIGNAL_REJECTED", "session not found")
+	if result, fault := callTestRPC(t, host, ipc.UI, "session.stop_sharing", sessionParams(sid)); result != (struct{}{}) || fault != nil {
+		t.Fatalf("local UI could not stop sharing: %#v, %v", result, fault)
 	}
+	result, fault = callTestRPC(t, host, ipc.Host, "session.control",
+		fmt.Sprintf(`{"session_id":%q,"action":"host_stats"}`, sid))
+	assertRPCFault(t, result, fault, "SIGNAL_REJECTED", "session not connected")
 }

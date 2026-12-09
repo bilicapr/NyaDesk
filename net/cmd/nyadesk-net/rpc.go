@@ -37,12 +37,12 @@ var rpcRoutes = map[string]rpcRoute{
 	"pairing.create":  {rpcBoth, (*daemon).rpcCreatePairing},
 	"pairing.join":    {rpcUI, (*daemon).rpcJoinPairing},
 	"session.connect": {rpcUI, (*daemon).rpcConnectSession},
-	// Both frontends can approve/reject pending incoming sessions. Only an
-	// owning role can close a session or forward control messages on its link.
-	"session.accept":  {rpcBoth, (*daemon).rpcAcceptSession},
-	"session.reject":  {rpcBoth, (*daemon).rpcRejectSession},
-	"session.close":   {rpcBoth, (*daemon).rpcCloseSession},
-	"session.control": {rpcBoth, (*daemon).rpcSessionControl},
+	// The local UI can also end a session sharing this machine's desktop.
+	"session.accept":       {rpcBoth, (*daemon).rpcAcceptSession},
+	"session.reject":       {rpcBoth, (*daemon).rpcRejectSession},
+	"session.close":        {rpcBoth, (*daemon).rpcCloseSession},
+	"session.stop_sharing": {rpcUI, (*daemon).rpcStopSharing},
+	"session.control":      {rpcBoth, (*daemon).rpcSessionControl},
 }
 
 func (a *daemon) Call(ctx context.Context, role string, req ipc.Request) (any, *ipc.Fault) {

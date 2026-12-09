@@ -141,6 +141,13 @@ void MainWindow::handleSessionEvent(const QString &event, const QJsonObject &dat
     }
 
     const QString sessionId = data.value(QStringLiteral("session_id")).toString();
+    if (event == QLatin1String("session.waiting_desktop")) {
+        if (!sessionId.isEmpty() && (m_controlledSessionId.isEmpty() || m_controlledSessionId == sessionId)) {
+            closeApprovalPopup(sessionId);
+            showControlledBanner(sessionId, true);
+        }
+        return;
+    }
     if (auto *window = m_remoteWindows.value(sessionId).window.data()) {
         if (event == QLatin1String("session.stats")) {
             window->setStatus(data.value(QStringLiteral("rtt_ms")).toDouble(),
@@ -174,7 +181,7 @@ void MainWindow::handleSessionState(const QJsonObject &data) {
         if (connected) {
             closeApprovalPopup(sessionId);
             showControlledBanner(sessionId);
-            appendLog(I18n::tr("本机开始被远程控制：%1（%2 %3）")
+            appendLog(I18n::tr("本机开始共享桌面：%1（%2 %3）")
                           .arg(m_incomingPeers.value(sessionId, sessionId), transport, address));
         } else if (ended) {
             closeApprovalPopup(sessionId);

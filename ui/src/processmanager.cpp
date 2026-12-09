@@ -97,8 +97,8 @@ bool ProcessManager::start(const QString &profile) {
                                  QStringLiteral("Starting nyadesk-net: %1").arg(net));
     m_net->start();
 
-#ifdef Q_OS_WIN
-    // Only Windows has a desktop capture/input backend at this stage.
+#if defined(Q_OS_WIN) || defined(Q_OS_LINUX) || defined(Q_OS_MACOS)
+    // Development builds can omit the helper and remain controller-only.
     const QString host = findExecutable(helperName(QStringLiteral("nyadesk-host")));
     if (!host.isEmpty()) {
         m_host = new QProcess(this);
@@ -109,7 +109,9 @@ bool ProcessManager::start(const QString &profile) {
         // forwarded by the daemon (allow remote assistance / keyboard).
         m_host->setArguments({QStringLiteral("--profile"), profile,
                               QStringLiteral("--log-level"), QStringLiteral("debug")});
+#ifdef Q_OS_WIN
         m_host->setCreateProcessArgumentsModifier(&ProcessManager::hideConsoleWindow);
+#endif
         connect(m_host, &QProcess::readyReadStandardOutput, this, [this] {
             if (m_host)
                 DebugLog::instance()->appendProcessOutput(QStringLiteral("HOST"), m_host->readAllStandardOutput());

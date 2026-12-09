@@ -68,7 +68,22 @@ impl Session {
     }
 
     pub fn update_permission(&mut self, permission: Permission) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let permission = self.permission.map_or(permission, |previous| Permission {
+            view: permission.view && previous.view,
+            control: permission.control && previous.control,
+        });
         self.permission = Some(permission);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn allows_control(&self) -> bool {
+        self.allow_control
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn revoke_control(&mut self) {
+        self.allow_control = false;
     }
 
     pub fn ready(&self) -> bool {
@@ -79,6 +94,9 @@ impl Session {
         if !self.ready() {
             return Permission::NONE;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let view = self.permission.is_some_and(|permission| permission.view);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let view = self.permission.is_none_or(|permission| permission.view);
         let control = view && self.allow_control && self.permission.is_some_and(|p| p.control);
         Permission { view, control }
@@ -97,6 +115,9 @@ mod tests {
         assert!(s.state(RemoteState::Connected));
         assert_eq!(s.effective(), Permission::NONE);
         assert!(s.accept_reply(true));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(s.effective(), Permission::NONE);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         assert_eq!(
             s.effective(),
             Permission {
@@ -135,6 +156,63 @@ mod tests {
         );
         assert!(!s.accept_reply(false));
         assert_eq!(s.effective(), Permission::NONE);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn desktop_permissions_require_local_grant_and_cannot_be_reenabled() {
+        let mut session = Session::new(42, true);
+        assert!(session.state(RemoteState::Connected));
+        assert!(session.accept_reply(true));
+        assert_eq!(session.effective(), Permission::NONE);
+
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert!(session.effective().control);
+        session.update_permission(Permission {
+            view: true,
+            control: false,
+        });
+        assert!(!session.effective().control);
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert!(
+            !session.effective().control,
+            "a later peer update cannot restore local control consent"
+        );
+
+        session.revoke_control();
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert_eq!(
+            session.effective(),
+            Permission {
+                view: true,
+                control: false
+            }
+        );
+
+        session.update_permission(Permission {
+            view: false,
+            control: false,
+        });
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert_eq!(
+            session.effective(),
+            Permission {
+                view: false,
+                control: false
+            }
+        );
     }
 
     #[test]

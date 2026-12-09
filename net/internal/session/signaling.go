@@ -67,6 +67,7 @@ type Policy struct {
 	ActiveCustomPairingCode string
 	UIOnline                bool
 	HostUnavailable         bool // desktop daemon has no local host to handle an incoming offer
+	RequireDesktopAuth      bool // this host must wait for app and native desktop consent
 	RelayEnabled            bool
 	RelayURL                string
 }
@@ -150,24 +151,32 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			autoAccept = false
 			requiresApproval = true
 		}
+		if policy.RequireDesktopAuth {
+			if !policy.UIOnline {
+				return "需要本机确认桌面共享，但对方未开启桌面端界面"
+			}
+			autoAccept, requiresApproval = false, true
+		}
 		m.log.Info("offer accepted for negotiation", "session_id", p.SessionID, "peer", from,
 			"from_name", p.FromName, "from_platform", p.FromPlatform,
 			"from_public_ip", p.FromPublicIP, "auto_accept", autoAccept,
 			"requires_approval", requiresApproval, "has_pairing_code", hasPairingCode,
 			"relay_enabled", policy.RelayEnabled, "allow_control", policy.AllowControl)
 		e = &entry{
-			id:           p.SessionID,
-			number:       number,
-			role:         ipc.Host,
-			peer:         from,
-			devicePin:    knownPin,
-			certPin:      p.CertFingerprint,
-			initial:      p.Candidates,
-			signaler:     s,
-			stun:         stun,
-			uiNotified:   requiresApproval,
-			relayEnabled: policy.RelayEnabled,
-			relayURL:     policy.RelayURL,
+			id:             p.SessionID,
+			number:         number,
+			role:           ipc.Host,
+			peer:           from,
+			devicePin:      knownPin,
+			certPin:        p.CertFingerprint,
+			initial:        p.Candidates,
+			signaler:       s,
+			stun:           stun,
+			uiNotified:     requiresApproval,
+			desktopAuth:    policy.RequireDesktopAuth,
+			desktopControl: policy.AllowControl,
+			relayEnabled:   policy.RelayEnabled,
+			relayURL:       policy.RelayURL,
 		}
 		if err := m.add(e); err != nil {
 			return ""
