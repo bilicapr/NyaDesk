@@ -5,6 +5,7 @@ plugins {
 }
 
 val nativeModule = evaluationDependsOn(":nyadesk_native")
+val nyadeskVersionCode = nativeModule.extra["nyadeskVersionCode"] as Int
 
 android {
     namespace = "com.nyadesk.flutter"
@@ -15,9 +16,25 @@ android {
         applicationId = "com.nyadesk.android"
         minSdk = 26
         targetSdk = 35
-        versionCode = nativeModule.extra["nyadeskVersionCode"] as Int
+        versionCode = nyadeskVersionCode
         versionName = nativeModule.extra["nyadeskVersionName"] as String
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+    }
+
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("debug")
+            // AppContainer factories and JNI callbacks are resolved by name at runtime.
+            isMinifyEnabled = false
+            isShrinkResources = false
+        }
+    }
+
+    // Keep the same version code across standalone APKs so sideloaded variants can be upgraded.
+    @Suppress("DEPRECATION")
+    applicationVariants.configureEach {
+        outputs.filterIsInstance<com.android.build.gradle.api.ApkVariantOutput>().forEach {
+            it.versionCodeOverride = nyadeskVersionCode
+        }
     }
 
     compileOptions {
@@ -28,6 +45,11 @@ android {
     buildFeatures { buildConfig = true }
 
     kotlinOptions { jvmTarget = "17" }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType("release")) { variant ->
+    // Android extracts the compressed libraries during installation.
+    variant.packaging.jniLibs.useLegacyPackaging.set(true)
 }
 
 flutter { source = "../.." }

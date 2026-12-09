@@ -1,4 +1,4 @@
-# Test and package the versioned Flutter Android debug APK.
+# Test and package debug-signed Flutter release APKs, one per Android ABI.
 [CmdletBinding()]
 param(
     [switch]$Offline,
@@ -51,55 +51,88 @@ try {
         & $flutter test --no-pub
         if ($LASTEXITCODE -ne 0) { throw 'Flutter tests failed.' }
 
-        $buildArgs = @('apk', '--debug', '--no-pub', '--build-name', $versionName, '--build-number', $versionCode)
+        $buildArgs = @('apk', '--release', '--split-per-abi', '--no-pub', '--build-name', $versionName, '--build-number', $versionCode)
         if ($Offline) { $buildArgs += '--config-only' }
         & $flutter build @buildArgs
         if ($LASTEXITCODE -ne 0) { throw 'Flutter Android build failed.' }
         if ($Offline) {
             Push-Location -LiteralPath 'android'
             try {
-                & .\gradlew.bat :app:assembleDebug '-Ptarget-platform=android-arm,android-arm64,android-x64' --offline
+                & .\gradlew.bat :app:assembleRelease --offline '-Psplit-per-abi=true' `
+                    '-Ptarget-platform=android-arm,android-arm64,android-x64' '-Ptree-shake-icons=true'
                 if ($LASTEXITCODE -ne 0) { throw 'Flutter Android offline build failed.' }
             } finally { Pop-Location }
         }
     } finally { Pop-Location }
 
-    $source = Join-Path $flutterRoot 'build/app/outputs/apk/debug/app-debug.apk'
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "APK missing at $source" }
     $localProperties = Get-Content -Raw -LiteralPath 'flutter/android/local.properties'
     $sdkDir = [regex]::Match($localProperties, '(?m)^sdk\.dir=(.+?)[\r]*$').Groups[1].Value -replace '\\([\\: =])', '$1'
     if (-not $sdkDir) { throw 'Android SDK path missing from flutter/android/local.properties.' }
-    $aapt2 = Get-ChildItem -LiteralPath (Join-Path $sdkDir 'build-tools') -Directory |
+    $buildTools = Get-ChildItem -LiteralPath (Join-Path $sdkDir 'build-tools') -Directory |
         Sort-Object Name -Descending |
-        ForEach-Object { Join-Path $_.FullName 'aapt2.exe' } |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Where-Object {
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'aapt2.exe') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $_.FullName 'apksigner.bat') -PathType Leaf)
+        } |
         Select-Object -First 1
-    if (-not $aapt2) { throw "Android Build Tools with aapt2.exe are required in $sdkDir." }
-    $badging = & $aapt2 dump badging $source
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read the built APK manifest.' }
-    $package = $badging | Where-Object { $_.StartsWith('package:') } | Select-Object -First 1
-    if ($package -notlike "package: name='com.nyadesk.android' versionCode='$versionCode' versionName='$versionName'*") {
-        throw "APK manifest does not match com.nyadesk.android $versionName+$versionCode. Found: $package"
-    }
+    if (-not $buildTools) { throw "Android Build Tools with aapt2 and apksigner are required in $sdkDir." }
+    $aapt2 = Join-Path $buildTools.FullName 'aapt2.exe'
+    $apksigner = Join-Path $buildTools.FullName 'apksigner.bat'
+
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [IO.Compression.ZipFile]::OpenRead($source)
-    try {
-        foreach ($abi in $abis) {
-            foreach ($library in 'libnyadesk_net.so', 'libnyadesk_jni.so', 'libflutter.so') {
+    $dist = Join-Path $root 'dist'
+    $apks = foreach ($abi in $abis) {
+        $source = Join-Path $flutterRoot "build/app/outputs/flutter-apk/app-$abi-release.apk"
+        if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "APK missing at $source" }
+        $badging = & $aapt2 dump badging $source
+        if ($LASTEXITCODE -ne 0) { throw "Could not read the $abi APK manifest." }
+        $package = $badging | Where-Object { $_.StartsWith('package:') } | Select-Object -First 1
+        if ($package -notlike "package: name='com.nyadesk.android' versionCode='$versionCode' versionName='$versionName'*") {
+            throw "The $abi APK manifest does not match com.nyadesk.android $versionName+$versionCode. Found: $package"
+        }
+        $nativeCode = $badging | Where-Object { $_.StartsWith('native-code:') } | Select-Object -First 1
+        if ($nativeCode -ne "native-code: '$abi'") {
+            throw "The APK for $abi has unexpected architectures. Found: $nativeCode"
+        }
+
+        $archive = [IO.Compression.ZipFile]::OpenRead($source)
+        try {
+            foreach ($library in 'libapp.so', 'libflutter.so', 'libnyadesk_net.so', 'libnyadesk_jni.so') {
                 if ($null -eq $archive.GetEntry("lib/$abi/$library")) { throw "APK missing $abi/$library." }
             }
-        }
-    } finally { $archive.Dispose() }
+        } finally { $archive.Dispose() }
 
-    $name = "NyaDesk-Android-$versionName-debug.apk"
-    $null = New-Item -Path dist -ItemType Directory -Force
-    $target = Join-Path dist $name
-    $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ((Test-Path -LiteralPath $target) -and ((Get-FileHash -LiteralPath $target).Hash -ne $hash)) {
-        throw "A different APK already exists at $target. Preserve it and verify which build is intended."
+        & $apksigner verify $source | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "The $abi APK signature could not be verified." }
+        $name = "NyaDesk-Android-$versionName-$abi-debug-signed.apk"
+        $target = Join-Path $dist $name
+        $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ((Test-Path -LiteralPath $target) -and ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $hash)) {
+            throw "A different APK already exists at $target. Preserve it and verify which build is intended."
+        }
+
+        [pscustomobject]@{ Source = $source; Target = $target; Name = $name; Hash = $hash; Package = $package }
     }
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    "$hash *$name" | Set-Content -LiteralPath "$target.sha256" -Encoding ascii
-    Write-Host "Packaged $target"
-    Write-Host $package
+
+    $null = New-Item -Path $dist -ItemType Directory -Force
+    foreach ($apk in $apks) {
+        if (-not (Test-Path -LiteralPath $apk.Target -PathType Leaf)) {
+            $temporary = "$($apk.Target).$([guid]::NewGuid()).tmp"
+            try {
+                [IO.File]::Copy($apk.Source, $temporary)
+                if ((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -ne $apk.Hash) {
+                    throw "The APK changed during packaging: $($apk.Source)"
+                }
+                [IO.File]::Move($temporary, $apk.Target)
+            } finally {
+                if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+            }
+        }
+        if ((Get-FileHash -LiteralPath $apk.Target -Algorithm SHA256).Hash -ne $apk.Hash) {
+            throw "The APK at $($apk.Target) does not match this build."
+        }
+        "$($apk.Hash) *$($apk.Name)" | Set-Content -LiteralPath "$($apk.Target).sha256" -Encoding ascii
+        Write-Host "Packaged $($apk.Target) ($((Get-Item -LiteralPath $apk.Target).Length) bytes)"
+        Write-Host $apk.Package
+    }
 } finally { Pop-Location }
