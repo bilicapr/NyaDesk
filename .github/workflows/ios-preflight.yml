@@ -95,17 +95,17 @@ jobs:
         working-directory: flutter
         shell: bash
         run: |
+          sdk_version=$(xcrun --sdk iphonesimulator --show-sdk-version)
           simulator=$(xcrun simctl list devices available --json | python3 -c '
           import json, sys
-          runtimes = json.load(sys.stdin)["devices"]
-          for runtime, devices in reversed(runtimes.items()):
-              if ".iOS-" in runtime:
-                  for device in devices:
-                      if device["isAvailable"] and device["name"].startswith("iPhone"):
-                          print(device["udid"])
-                          sys.exit(0)
-          sys.exit("No available iPhone simulator")
-          ')
+          runtime = "com.apple.CoreSimulator.SimRuntime.iOS-" + sys.argv[1].replace(".", "-")
+          devices = json.load(sys.stdin)["devices"].get(runtime, [])
+          for device in devices:
+              if device["isAvailable"] and device["name"].startswith("iPhone"):
+                  print(device["udid"])
+                  sys.exit(0)
+          sys.exit(f"No available iPhone simulator for SDK {sys.argv[1]}")
+          ' "$sdk_version")
           xcrun simctl bootstatus "$simulator" -b
           xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
             -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO test
