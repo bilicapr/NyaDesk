@@ -1,5 +1,6 @@
 package com.nyadesk.android.controller
 
+import android.graphics.SurfaceTexture
 import android.view.Surface
 import com.nyadesk.android.core.ConnectRequest
 import com.nyadesk.android.core.ControlAction
@@ -130,13 +131,16 @@ class DefaultControllerSessionManagerTest {
         }
 
         override fun attachSurface(surface: Surface) {}
-        override fun detachSurface() {}
+        override fun detachSurface() {
+            mutableStats.value = VideoDecoderStats()
+        }
         override fun enqueueFrame(frame: VideoFrame) {
             enqueuedFrames.add(frame)
         }
 
         override fun resetSession() {
             resetCount++
+            mutableStats.value = VideoDecoderStats()
         }
 
         override fun release() {
@@ -199,17 +203,25 @@ class DefaultControllerSessionManagerTest {
         transport.sessionStatsFlow.emit(
             SessionStatsEvent(sessionId = "123456789", rttMs = 18.5),
         )
+        managerScope.advanceUntilIdle()
+        manager.attachSurface(Surface(SurfaceTexture(0)), expectedSessionId = "123456789")
+
         fakeDecoder.mutableStats.value = VideoDecoderStats(
             videoWidth = 1920,
             videoHeight = 1080,
-            decodeFps = 59.8f,
             codecName = "H.265",
             currentScreen = 1,
         )
         managerScope.advanceUntilIdle()
+        assertFalse(manager.state.value.videoReady)
+
+        fakeDecoder.mutableStats.value = fakeDecoder.mutableStats.value.copy(videoReady = true)
+        managerScope.advanceUntilIdle()
 
         val st = manager.state.value
         assertTrue(st.isConnected)
+        assertTrue(st.videoReady)
+        assertEquals(0f, st.decodeFps, 0f)
         assertEquals(18.5, st.rttMs, 0.01)
         assertEquals(1920, st.videoWidth)
         assertEquals(1080, st.videoHeight)
@@ -236,6 +248,10 @@ class DefaultControllerSessionManagerTest {
         managerScope.advanceUntilIdle()
         assertEquals(ControlAction.ACTION_FORCE_IDR, transport.sentControls.last().second.action)
 
+        manager.sendText("old session", expectedSessionId = "999999999")
+        manager.sendKeyCombo(listOf(HidKeyMap.HID_A), expectedSessionId = "999999999")
+        assertTrue(transport.sentInputs.isEmpty())
+
         // Hold down a key and left mouse button, then revoke control permission -> must auto-release!
         manager.sendInput(InputEvent.Key(HidKeyMap.HID_LEFT_SHIFT, down = true))
         manager.sendInput(InputEvent.MouseButton(InputEvent.BUTTON_LEFT, down = true))
@@ -260,6 +276,11 @@ class DefaultControllerSessionManagerTest {
         manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
         assertTrue(transport.sentInputs.isEmpty())
 
+        manager.detachSurface(expectedSessionId = "999999999")
+        assertTrue(manager.state.value.videoReady)
+        manager.detachSurface(expectedSessionId = "123456789")
+        assertFalse(manager.state.value.videoReady)
+
         // Disconnect closes session and resets state
         manager.disconnect()
         assertEquals(listOf("123456789"), transport.closedSessions)
@@ -279,9 +300,12 @@ class DefaultControllerSessionManagerTest {
             scope = managerScope,
             decoderFactory = { onIdr -> FakeDecoderPort(onIdr) },
         )
+        managerScope.advanceUntilIdle()
 
         val res = manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL))
         assertTrue(res.isSuccess)
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
+        assertTrue(transport.sentInputs.isEmpty())
         transport.sessionStatesFlow.emit(
             SessionStateEvent(
                 sessionId = "123456789",

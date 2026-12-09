@@ -22,6 +22,7 @@ internal fun encodeState(s: NyaDeskUiState, context: Context, version: String, t
             "state" to c.connectionState, "transport" to c.transport, "rtt" to c.rttMs,
             "view" to c.permission.view, "control" to c.permission.control,
             "width" to c.videoWidth, "height" to c.videoHeight, "codec" to c.codecName,
+            "videoReady" to c.videoReady, "decodeFps" to c.decodeFps,
             "touchMode" to if (c.touchMode.name == "TOUCHPAD") "trackpad" else "direct",
             "error" to c.errorMessage,
         ),

@@ -27,6 +27,7 @@ data class ControllerSessionState(
     val touchMode: TouchInputMode = TouchInputMode.DIRECT_TOUCH,
     val errorMessage: String? = null,
     val recoverable: Boolean = false,
+    val videoReady: Boolean = false,
 ) {
     val isActive: Boolean
         get() = sessionId != null &&
@@ -36,6 +37,12 @@ data class ControllerSessionState(
 
     val isConnected: Boolean
         get() = connectionState == SessionStateEvent.STATE_CONNECTED
+
+    val canView: Boolean
+        get() = isConnected && permission.view
+
+    val canControl: Boolean
+        get() = canView && permission.control
 
     companion object {
         const val STATE_IDLE = "idle"
@@ -61,21 +68,22 @@ interface ControllerSessionManager {
 
     suspend fun disconnect()
 
-    fun attachSurface(surface: Surface)
-    fun detachSurface()
-    fun setTouchMode(mode: TouchInputMode)
+    fun attachSurface(surface: Surface, expectedSessionId: String? = null): Boolean
+    fun detachSurface(expectedSessionId: String? = null)
+    fun setTouchMode(mode: TouchInputMode, expectedSessionId: String? = null)
 
-    fun sendInput(event: InputEvent)
-    fun sendText(text: String)
-    fun sendKeyCombo(hidCodes: List<Int>)
-    fun releaseAllInputs()
+    fun sendInput(event: InputEvent, expectedSessionId: String? = null)
+    fun sendText(text: String, expectedSessionId: String? = null)
+    fun sendKeyCombo(hidCodes: List<Int>, expectedSessionId: String? = null)
+    fun releaseAllInputs(expectedSessionId: String? = null)
 
-    suspend fun requestForceIdr()
+    suspend fun requestForceIdr(expectedSessionId: String? = null)
     suspend fun requestQuality(
         resolution: String? = null,
         codec: String? = null,
         fps: Int? = null,
         bitrateKbps: Int? = null,
+        expectedSessionId: String? = null,
     )
 
     fun close()
@@ -133,18 +141,24 @@ class StubControllerSessionManager : ControllerSessionManager {
         _state.value = ControllerSessionState()
     }
 
-    override fun attachSurface(surface: Surface) {}
-    override fun detachSurface() {}
-    override fun setTouchMode(mode: TouchInputMode) {
+    override fun attachSurface(surface: Surface, expectedSessionId: String?): Boolean = false
+    override fun detachSurface(expectedSessionId: String?) {}
+    override fun setTouchMode(mode: TouchInputMode, expectedSessionId: String?) {
         _state.value = _state.value.copy(touchMode = mode)
     }
 
-    override fun sendInput(event: InputEvent) {}
-    override fun sendText(text: String) {}
-    override fun sendKeyCombo(hidCodes: List<Int>) {}
-    override fun releaseAllInputs() {}
-    override suspend fun requestForceIdr() {}
-    override suspend fun requestQuality(resolution: String?, codec: String?, fps: Int?, bitrateKbps: Int?) {}
+    override fun sendInput(event: InputEvent, expectedSessionId: String?) {}
+    override fun sendText(text: String, expectedSessionId: String?) {}
+    override fun sendKeyCombo(hidCodes: List<Int>, expectedSessionId: String?) {}
+    override fun releaseAllInputs(expectedSessionId: String?) {}
+    override suspend fun requestForceIdr(expectedSessionId: String?) {}
+    override suspend fun requestQuality(
+        resolution: String?,
+        codec: String?,
+        fps: Int?,
+        bitrateKbps: Int?,
+        expectedSessionId: String?,
+    ) {}
     override fun close() {}
 }
 

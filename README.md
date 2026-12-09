@@ -8,9 +8,9 @@ NyaDesk 的 Android 和 iOS 应用共用 Flutter 界面与 Go 网络引擎。And
 
 ## 安装 Android
 
-Android 8.0（API 26）及以上可安装。调试包包含 `arm64-v8a`、`armeabi-v7a` 和 `x86_64`。在对应版本的 **Assets** 中下载 `NyaDesk-Android-<版本>-debug.apk` 和同名 `.sha256` 文件。调试签名版本标为 Pre-release。 [GitHub Releases][releases]
+Android 8.0（API 26）及以上可安装。从对应版本的 **Assets** 下载与你设备匹配的 `NyaDesk-Android-<版本>-<架构>-debug-signed.apk` 和同名 `.sha256` 文件。多数手机用 `arm64-v8a`，32 位 ARM 设备用 `armeabi-v7a`，Intel 或 AMD 设备及对应模拟器用 `x86_64`。已连接 ADB 时可运行 `adb shell getprop ro.product.cpu.abilist` 确认设备支持的架构。 [GitHub Releases][releases]
 
-在 PowerShell 中可用 `Get-FileHash -Algorithm SHA256 .\NyaDesk-Android-<版本>-debug.apk` 计算安装包的 SHA-256，并和校验文件中的哈希对比。
+APK 使用 Flutter AOT 构建，沿用调试证书签名并标为 Pre-release。可以覆盖安装证书相同的旧版本。用 PowerShell 的 `Get-FileHash -Algorithm SHA256 <APK 文件路径>` 计算安装包哈希，并和校验文件中的哈希对比。
 
 ## 发起远程协助
 
@@ -42,9 +42,9 @@ Windows PowerShell 在仓库根目录运行以下命令。Flutter 未加入 `PAT
 .\scripts\package-debug.ps1
 ~~~
 
-第一个脚本构建三个架构的 Go 网络库。第二个脚本运行 Kotlin 单元测试、Flutter 分析及测试，从 Flutter 宿主生成 APK，检查实际清单和原生库后，将安装包及 SHA-256 文件写入 `dist/`。依赖已有缓存时可用 `-Offline` 构建。
+第一个脚本构建三个架构的 Go 网络库。第二个脚本运行 Kotlin 单元测试、Flutter 分析及测试，检查每个架构的 AOT 安装包清单、签名和原生库，将 APK 及 SHA-256 文件写入 `dist/`。覆盖升级需要使用上个版本的 Android 调试签名密钥。Flutter Release 引擎和其他 Gradle、Pub 依赖均已缓存时，可用 `-Offline` 构建。
 
-Linux 或 macOS 上可运行下列命令。Flutter 的通用架构调试包位于 `flutter/build/app/outputs/flutter-apk/app-debug.apk`。
+Linux 或 macOS 上可运行下列命令。三个架构的 APK 位于 `flutter/build/app/outputs/flutter-apk/app-<架构>-release.apk`。
 
 ~~~bash
 bash scripts/build-go-net.sh
@@ -53,7 +53,7 @@ cd flutter
 flutter pub get
 flutter analyze --no-pub
 flutter test --no-pub
-flutter build apk --debug --no-pub
+flutter build apk --release --split-per-abi --no-pub
 ~~~
 
 ### iOS

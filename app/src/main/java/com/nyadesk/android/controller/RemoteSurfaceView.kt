@@ -5,11 +5,13 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.text.InputType
 import android.util.AttributeSet
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -19,13 +21,14 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import com.nyadesk.android.core.ControllerSessionManager
+import com.nyadesk.android.core.ControllerSessionState
 import com.nyadesk.android.core.HidKeyMap
 import com.nyadesk.android.core.InputEvent
 import com.nyadesk.android.core.TouchInputMode
 import kotlin.math.roundToInt
 
 /**
- * Custom remote desktop video & input surface designed for Jetpack Compose `AndroidView`.
+ * Remote desktop video and input for the Android platform view.
  *
  * Embeds a hardware-composited [SurfaceView] (sized to aspect-ratio FitCenter and transformed
  * via hardware `scaleX/scaleY/translationX/translationY` for pinch-to-zoom & pan) plus a
@@ -44,7 +47,8 @@ class RemoteSurfaceView @JvmOverloads constructor(
     private val touchController: TouchInputController
 
     private var boundController: ControllerSessionManager? = null
-    private var surfaceReady: Boolean = false
+    private var boundSessionId: String? = null
+    private var attachedSurface: Surface? = null
     private var lastReportedZoom: Float = 1f
 
     /**
@@ -57,18 +61,16 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
     private val surfaceCallback = object : SurfaceHolder.Callback {
         override fun surfaceCreated(holder: SurfaceHolder) {
-            surfaceReady = true
-            boundController?.attachSurface(holder.surface)
+            attachSurface(holder.surface)
         }
 
         override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-            surfaceReady = true
-            boundController?.attachSurface(holder.surface)
+            attachSurface(holder.surface)
         }
 
         override fun surfaceDestroyed(holder: SurfaceHolder) {
-            surfaceReady = false
-            boundController?.detachSurface()
+            setControlEnabled(false)
+            detachSurface()
         }
     }
 
@@ -101,36 +103,57 @@ class RemoteSurfaceView @JvmOverloads constructor(
             screenProvider = {
                 (boundController as? DefaultControllerSessionManager)?.currentScreen ?: 0
             },
-        )
+        ).apply { controlEnabled = false }
     }
 
     /**
      * Binds this view to [controller], wiring Surface lifecycle, video size, touch mode,
      * and input forwarding. Rebinding the same controller keeps the current surface.
      */
-    fun bind(controller: ControllerSessionManager) {
-        if (boundController === controller) return
+    fun bind(controller: ControllerSessionManager, sessionId: String) {
+        if (boundController === controller && boundSessionId == sessionId) return
         unbind()
         boundController = controller
+        boundSessionId = sessionId
         keepScreenOn = true
 
-        val state = controller.state.value
-        setVideoSize(state.videoWidth, state.videoHeight)
-        setTouchMode(state.touchMode)
-        setControlEnabled(state.isConnected && state.permission.view && state.permission.control)
-
-        if (surfaceReady && surfaceView.holder.surface?.isValid == true) {
-            controller.attachSurface(surfaceView.holder.surface)
-        }
+        updateSession(controller.state.value)
     }
 
     fun unbind() {
-        val previous = boundController ?: return
-        previous.releaseAllInputs()
-        previous.detachSurface()
+        if (boundController == null) return
+        setControlEnabled(false)
+        detachSurface()
         boundController = null
+        boundSessionId = null
         keepScreenOn = false
-        touchController.resetState()
+    }
+
+    fun updateSession(state: ControllerSessionState) {
+        if (state.sessionId != boundSessionId || !state.canView) {
+            setControlEnabled(false)
+            detachSurface()
+            return
+        }
+        setVideoSize(state.videoWidth, state.videoHeight)
+        setTouchMode(state.touchMode)
+        setControlEnabled(state.canControl && state.videoReady)
+        if (isAttachedToWindow) attachSurface(surfaceView.holder.surface)
+    }
+
+    private fun attachSurface(surface: Surface?) {
+        val controller = boundController ?: return
+        val sessionId = boundSessionId ?: return
+        val state = controller.state.value
+        if (state.sessionId != sessionId || !state.canView) return
+        if (surface == null || !surface.isValid || attachedSurface === surface) return
+        if (controller.attachSurface(surface, sessionId)) attachedSurface = surface
+    }
+
+    private fun detachSurface() {
+        if (attachedSurface == null) return
+        attachedSurface = null
+        boundController?.detachSurface(boundSessionId)
     }
 
     fun setVideoSize(width: Int, height: Int) {
@@ -148,10 +171,17 @@ class RemoteSurfaceView @JvmOverloads constructor(
     fun setControlEnabled(enabled: Boolean) {
         if (touchController.controlEnabled == enabled) return
         touchController.controlEnabled = enabled
-        if (!enabled) {
-            boundController?.releaseAllInputs()
-            keyboardMapper.drainReleaseEvents()
-        }
+        if (!enabled) releaseInputs()
+    }
+
+    fun clickMouse(button: Int): Boolean = canSendInput() && touchController.clickMouse(button)
+
+    fun scrollMouse(direction: Int): Boolean = canSendInput() && touchController.scrollMouse(direction)
+
+    fun releaseInputs() {
+        touchController.resetState()
+        keyboardMapper.drainReleaseEvents()
+        boundController?.releaseAllInputs(boundSessionId)
     }
 
     fun resetZoom() {
@@ -186,7 +216,7 @@ class RemoteSurfaceView @JvmOverloads constructor(
      * Public hook allowing `MainActivity` or Compose key handlers to forward hardware [KeyEvent]s.
      */
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        if (!touchController.controlEnabled) return false
+        if (!canSendInput()) return false
         return keyboardMapper.handleAndroidKeyEvent(event) { ev -> dispatchInput(ev) }
     }
 
@@ -239,25 +269,28 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) {
-            touchController.resetState()
-            boundController?.releaseAllInputs()
-            keyboardMapper.drainReleaseEvents()
-        }
+        if (!hasWindowFocus) releaseInputs()
+    }
+
+    override fun onFocusChanged(gainFocus: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect)
+        if (!gainFocus) releaseInputs()
     }
 
     override fun onDetachedFromWindow() {
-        unbind()
+        setControlEnabled(false)
+        detachSurface()
         super.onDetachedFromWindow()
     }
 
+    private fun canSendInput(): Boolean {
+        val state = boundController?.state?.value ?: return false
+        return touchController.controlEnabled && attachedSurface != null &&
+            state.sessionId == boundSessionId && state.canControl && state.videoReady
+    }
+
     private fun dispatchInput(event: InputEvent) {
-        if (!touchController.controlEnabled) return
-        val controller = boundController ?: return
-        when (event) {
-            is InputEvent.KeyText -> controller.sendText(event.text)
-            else -> controller.sendInput(event)
-        }
+        if (canSendInput()) boundController?.sendInput(event, boundSessionId)
     }
 
     private fun layoutInnerSurface() {
@@ -302,14 +335,14 @@ class RemoteSurfaceView @JvmOverloads constructor(
      */
     private inner class RemoteImeInputConnection(targetView: View) : BaseInputConnection(targetView, false) {
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-            if (!text.isNullOrEmpty() && touchController.controlEnabled) {
-                boundController?.sendText(text.toString())
+            if (!text.isNullOrEmpty()) {
+                dispatchInput(InputEvent.KeyText(text.toString()))
             }
             return true
         }
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-            if (!touchController.controlEnabled) return true
+            if (!canSendInput()) return true
             repeat(beforeLength.coerceIn(0, 32)) {
                 sendSingleHidKey(HidKeyMap.HID_BACKSPACE)
             }
@@ -325,15 +358,15 @@ class RemoteSurfaceView @JvmOverloads constructor(
         }
 
         override fun performEditorAction(editorAction: Int): Boolean {
-            if (touchController.controlEnabled) {
+            if (canSendInput()) {
                 sendSingleHidKey(HidKeyMap.HID_ENTER)
             }
             return true
         }
 
         private fun sendSingleHidKey(hidCode: Int) {
-            boundController?.sendInput(InputEvent.Key(code = hidCode, down = true))
-            boundController?.sendInput(InputEvent.Key(code = hidCode, down = false))
+            dispatchInput(InputEvent.Key(code = hidCode, down = true))
+            dispatchInput(InputEvent.Key(code = hidCode, down = false))
         }
     }
 

@@ -53,7 +53,6 @@ final class IOSVideoSurface: UIView {
         if window != nil { client?.video.attach(self) }
         else {
             client?.video.detach(self)
-            client?.releaseFromView()
         }
     }
 
@@ -68,7 +67,7 @@ final class IOSVideoSurface: UIView {
 
     func recover() {
         waitingForIDR = true
-        if presentedSession != nil { client?.releaseFromView() }
+        if let presentedSession { client?.videoSurfaceReset(sessionID: presentedSession) }
         presentedSession = nil
         lastPoint = nil
         finger = nil
@@ -118,6 +117,7 @@ final class IOSVideoSurface: UIView {
         if format == nil, let sps, let pps { format = Self.makeFormat(sps: sps, pps: pps) }
         guard let format, let sample = Self.makeSample(AnnexB.lengthPrefixed(accessUnit), format: format, pts: header.pts) else { return false }
         display.enqueue(sample)
+        if presentedSession != header.session { client?.firstVideoFrame(header) }
         presentedSession = header.session
         waitingForIDR = false
         return true

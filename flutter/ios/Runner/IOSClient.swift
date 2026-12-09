@@ -30,6 +30,7 @@ final class IOSClient {
     private var control = false
     private var transport = "quic"
     private var rtt = 0.0
+    private var videoSize: (width: Int, height: Int)?
     private var sessionError: String?
     private var lastIDR: TimeInterval = -.infinity
     private var last: (target: String, password: String, viewOnly: Bool)?
@@ -99,6 +100,7 @@ final class IOSClient {
     }
 
     private func handle(_ action: String, _ args: Fields) throws -> ActionResult {
+        if let expected = args["sessionId"] as? String, expected != session { return .value(false) }
         switch action {
         case "getState": return .value(snapshot())
         case "refreshStatus":
@@ -191,6 +193,7 @@ final class IOSClient {
         sessionError = nil
         transport = "quic"
         rtt = 0
+        videoSize = nil
         lastIDR = -.infinity
         requestedH264 = false
         if clearRetry { last = nil }
@@ -248,6 +251,7 @@ final class IOSClient {
                 releaseInputs()
                 view = false
                 control = false
+                videoSize = nil
                 if phase == "connected" { requestedH264 = false }
             }
             phase = next
@@ -258,6 +262,7 @@ final class IOSClient {
             let nextView = fields["view"] as? Bool == true
             let nextControl = nextView && last?.viewOnly == false && fields["control"] as? Bool == true
             if !nextControl { releaseInputs() }
+            if !nextView { videoSize = nil }
             view = nextView
             control = nextControl
         case "session.control":
@@ -336,6 +341,24 @@ final class IOSClient {
 
     func recoverVideo() { queue.async { self.requestIDR() } }
 
+    func firstVideoFrame(_ header: IOSFrameHeader) {
+        queue.async {
+            guard self.phase == "connected", self.view, String(header.session) == self.session else { return }
+            self.videoSize = (header.width, header.height)
+            self.publish()
+        }
+    }
+
+    func videoSurfaceReset(sessionID: UInt64) {
+        queue.async {
+            guard String(sessionID) == self.session else { return }
+            self.releaseInputs()
+            guard self.videoSize != nil else { return }
+            self.videoSize = nil
+            self.publish()
+        }
+    }
+
     func pointer(_ point: CGPoint, screen: Int, button: Bool?, sessionID: UInt64) {
         queue.async {
             guard self.canControl, String(sessionID) == self.session else { return }
@@ -386,6 +409,9 @@ final class IOSClient {
         var controller: Fields = ["sessionId": session, "deviceId": peer, "label": peer, "state": phase,
                                   "view": view, "control": control, "rtt": rtt, "transport": transport, "codec": "H.264"]
         controller["error"] = sessionError
+        controller["videoReady"] = videoSize != nil
+        controller["width"] = videoSize?.width
+        controller["height"] = videoSize?.height
         result["controller"] = controller
         return result
     }
