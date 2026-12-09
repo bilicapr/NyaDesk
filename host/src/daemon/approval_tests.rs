@@ -270,6 +270,132 @@ async fn input_burst_requires_effective_control_and_stops_at_control_frame() {
 }
 
 #[tokio::test]
+async fn control_actions_respect_effective_permission_and_clipboard_setting() {
+    let view_cli = Cli::try_parse_from(["nyadesk-host", "--mode", "view"]).unwrap();
+    let mut view_host = test_host(&view_cli);
+    let (mut view_writer, _view_reader) = tokio::io::duplex(4096);
+    view_host
+        .control_message(&mut view_writer, &offer_event("700", true, false))
+        .await
+        .unwrap();
+
+    let view_session = view_host.session.as_mut().unwrap();
+    view_session.state.accept_reply(true);
+    view_session.state.state(RemoteState::Connected);
+    view_session.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(!view_session.state.effective().control);
+
+    view_host
+        .handle_remote_control(
+            &mut view_writer,
+            &json!({
+                "session_id": "700",
+                "action": "lock_on_disconnect",
+                "enabled": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !view_host.session.as_ref().unwrap().lock_on_disconnect,
+        "view-only control cannot enable the disconnect lock"
+    );
+    view_host.session.as_mut().unwrap().lock_on_disconnect = true;
+    view_host
+        .handle_remote_control(
+            &mut view_writer,
+            &json!({
+                "session_id": "700",
+                "action": "lock_on_disconnect",
+                "enabled": false,
+            }),
+        )
+        .await
+        .unwrap();
+    view_host
+        .handle_remote_control(
+            &mut view_writer,
+            &json!({
+                "session_id": "700",
+                "action": "clipboard_sync",
+                "enabled": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let view_session = view_host.session.as_ref().unwrap();
+    assert!(
+        view_session.lock_on_disconnect,
+        "view-only control cannot enable or clear the disconnect lock"
+    );
+    assert!(view_session.clipboard_sync.enabled());
+
+    let control_cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut control_host = test_host(&control_cli);
+    let (mut control_writer, _control_reader) = tokio::io::duplex(4096);
+    control_host
+        .control_message(&mut control_writer, &offer_event("701", true, false))
+        .await
+        .unwrap();
+    let control_session = control_host.session.as_mut().unwrap();
+    control_session.state.accept_reply(true);
+    control_session.state.state(RemoteState::Connected);
+    control_session.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(control_session.state.effective().control);
+
+    control_host
+        .handle_remote_control(
+            &mut control_writer,
+            &json!({
+                "session_id": "701",
+                "action": "lock_on_disconnect",
+                "enabled": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(control_host.session.as_ref().unwrap().lock_on_disconnect);
+    control_host
+        .handle_remote_control(
+            &mut control_writer,
+            &json!({
+                "session_id": "701",
+                "action": "lock_on_disconnect",
+                "enabled": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!control_host.session.as_ref().unwrap().lock_on_disconnect);
+
+    control_host
+        .handle_remote_control(
+            &mut control_writer,
+            &json!({
+                "session_id": "701",
+                "action": "clipboard_sync",
+                "enabled": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !control_host
+            .session
+            .as_ref()
+            .unwrap()
+            .clipboard_sync
+            .enabled()
+    );
+}
+
+#[tokio::test]
 async fn relay_session_caps_initial_capture_quality_only_once() {
     let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
     let mut host = test_host(&cli);

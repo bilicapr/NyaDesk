@@ -24,7 +24,8 @@ struct ControlCenterState {
     QString resolution = QStringLiteral("auto");    // auto, 1080p, 720p, 540p
     int fps = 60;                                   // 30, 60, 90, 144
     int bitrateKbps = 8000;
-    QString codec = QStringLiteral("h264");         // h264, hevc
+    int videoCodec = 0;
+    bool hevcAvailable = false;
 
     // Window
     RemoteView::ScaleMode scaleMode = RemoteView::ScaleMode::Fit;
@@ -51,6 +52,7 @@ struct ControlCenterState {
     bool viewOnly = false;
     bool showStats = true;
     bool hideFloatBallInFullscreen = false;
+    bool hostControlAllowed = false;
 };
 
 // UU-style cascading Control Center popup menu for RemoteViewWindow.
@@ -67,7 +69,8 @@ signals:
     void screenSelected(int index);
     void nextScreenRequested();
     void qualityChanged(const QString &preset, const QString &resolution,
-                        int fps, int bitrateKbps, const QString &codec);
+                        int fps, int bitrateKbps);
+    void videoCodecRequested(int codecId);
     void scaleModeChanged(RemoteView::ScaleMode mode);
     void vsyncToggled(bool enabled);
     void miniWindowToggled(bool enabled);

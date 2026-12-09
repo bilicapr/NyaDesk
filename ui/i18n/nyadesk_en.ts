@@ -1405,5 +1405,49 @@ Start a remote session now?</translation>
             <source>开启后，新建 P2P 连接可能绕过 TUN，并向对端公开实际出口 IP。</source>
             <translation>New P2P connections may bypass the TUN interface and reveal your public IP to the other device.</translation>
         </message>
+        <message>
+            <source>客户端已锁定</source>
+            <translation>Client locked</translation>
+        </message>
+        <message>
+            <source>输入安全密码</source>
+            <translation>Enter security password</translation>
+        </message>
+        <message>
+            <source>解锁</source>
+            <translation>Unlock</translation>
+        </message>
+        <message>
+            <source>远程协助结束后，仍需输入安全密码解锁客户端</source>
+            <translation>When remote assistance ends, enter the security password to unlock the client.</translation>
+        </message>
+        <message>
+            <source>远程协助期间，客户端已锁定，会话结束后自动解锁</source>
+            <translation>The client is locked during remote assistance and unlocks automatically when the session ends.</translation>
+        </message>
+        <message>
+            <source>输入安全密码以解锁客户端</source>
+            <translation>Enter the security password to unlock the client.</translation>
+        </message>
+        <message>
+            <source>安全密码不正确</source>
+            <translation>Incorrect security password.</translation>
+        </message>
+        <message>
+            <source>验证安全密码</source>
+            <translation>Verify security password</translation>
+        </message>
+        <message>
+            <source>输入当前安全密码</source>
+            <translation>Enter current security password</translation>
+        </message>
+        <message>
+            <source>确认</source>
+            <translation>Confirm</translation>
+        </message>
+        <message>
+            <source>移除安全密码</source>
+            <translation>Remove security password</translation>
+        </message>
     </context>
 </TS>

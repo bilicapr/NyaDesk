@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
+	"slices"
 
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
@@ -17,6 +19,24 @@ type StartOption struct {
 	RequestID    string
 	RelayEnabled bool
 	RelayURL     string
+	VideoCodecs  []string // codecs the controller can decode
+}
+
+const (
+	codecH264 = "h264"
+	codecHEVC = "hevc"
+)
+
+// A missing list uses the legacy H.264 baseline. An explicit list must
+// include H.264 so an encoder can fall back to it when HEVC cannot start.
+func intersectVideoCodecs(peer []string, allowHEVC bool) []string {
+	if peer != nil && !slices.Contains(peer, codecH264) {
+		return nil
+	}
+	if allowHEVC && slices.Contains(peer, codecHEVC) {
+		return []string{codecH264, codecHEVC}
+	}
+	return []string{codecH264}
 }
 
 func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, fromName, fromPlatform string, stun []string, opts ...StartOption) (string, error) {
@@ -26,10 +46,16 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, from
 	relayEnabled := true
 	relayURL := ""
 	requestID := ""
+	var decoderCodecs []string
 	if len(opts) > 0 {
 		requestID = opts[0].RequestID
 		relayEnabled = opts[0].RelayEnabled
 		relayURL = opts[0].RelayURL
+		decoderCodecs = opts[0].VideoCodecs
+	}
+	codecs := intersectVideoCodecs(decoderCodecs, true)
+	if codecs == nil {
+		return "", errors.New("controller must support H.264 video")
 	}
 	e := &entry{
 		id:           id,
@@ -42,6 +68,7 @@ func (m *Manager) Start(s Signaler, peer, pin, password, mode, pairingCode, from
 		pairingCode:  pairingCode,
 		fromName:     fromName,
 		fromPlatform: fromPlatform,
+		videoCodecs:  codecs,
 		viewOnly:     mode == "view",
 		relayEnabled: relayEnabled,
 		relayURL:     relayURL,
@@ -157,6 +184,16 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			}
 			autoAccept, requiresApproval = false, true
 		}
+		// Windows can try a hardware HEVC encoder. H.264 remains available
+		// if the hardware initialization fails at the actual capture size.
+		codecs := intersectVideoCodecs(p.VideoCodecs, runtime.GOOS == "windows")
+		if codecs == nil {
+			return "对方不支持 H.264 视频编码"
+		}
+		codec := codecH264
+		if policy.Codec == codecHEVC && slices.Contains(codecs, codecHEVC) {
+			codec = codecHEVC
+		}
 		m.log.Info("offer accepted for negotiation", "session_id", p.SessionID, "peer", from,
 			"from_name", p.FromName, "from_platform", p.FromPlatform,
 			"from_public_ip", p.FromPublicIP, "auto_accept", autoAccept,
@@ -170,6 +207,7 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			devicePin:      knownPin,
 			certPin:        p.CertFingerprint,
 			initial:        p.Candidates,
+			videoCodecs:    codecs,
 			signaler:       s,
 			stun:           stun,
 			uiNotified:     requiresApproval,
@@ -195,7 +233,8 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			"fps":               policy.FPS,
 			"bitrate_kbps":      policy.BitrateKbps,
 			"resolution":        policy.Resolution,
-			"codec":             policy.Codec,
+			"codec":             codec,
+			"video_codecs":      codecs,
 		})
 		if requiresApproval {
 			m.sink.Event(ipc.UI, "session.incoming", map[string]any{

@@ -22,6 +22,13 @@ class QTimer;
 class QVBoxLayout;
 class SwitchButton;
 
+namespace ClientLock {
+enum class Trigger { Minimize, Assistance };
+bool enabledFor(Trigger trigger);
+bool matchesPassword(const QString &password);
+bool authorizeSettings(QWidget *parent);
+}
+
 // 「远程协助」页：本设备卡片（策略开关、设备 ID、配对码）+ 伙伴连接卡片。
 class AssistPage : public QWidget {
     Q_OBJECT
@@ -145,6 +152,8 @@ private:
     void selectTab(int index);
     void openCustomCodeDialog();
     void openLockPasswordDialog();
+    void setLockOption(SwitchButton *control, const QString &key, bool checked);
+    void refreshLockControls();
 
     QStackedWidget *m_tabs = nullptr;
     QList<QPushButton *> m_tabButtons;

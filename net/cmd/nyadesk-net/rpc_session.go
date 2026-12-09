@@ -16,10 +16,11 @@ import (
 const sessionStarting = "session manager is starting"
 
 type sessionConnectParams struct {
-	DeviceID    string `json:"device_id"`
-	Password    string `json:"password"`
-	Mode        string `json:"mode"`
-	PairingCode string `json:"pairing_code"`
+	DeviceID    string   `json:"device_id"`
+	Password    string   `json:"password"`
+	Mode        string   `json:"mode"`
+	PairingCode string   `json:"pairing_code"`
+	VideoCodecs []string `json:"video_codecs"`
 }
 
 type sessionRef struct {
@@ -67,6 +68,7 @@ func (a *daemon) rpcConnectSession(_ context.Context, _ string, req ipc.Request)
 		RequestID:    req.ID,
 		RelayEnabled: cfg.RelayEnabled(),
 		RelayURL:     cfg.EffectiveRelayURL(),
+		VideoCodecs:  p.VideoCodecs,
 	})
 	if err != nil {
 		return rpcFailure("SIGNAL_REJECTED", err.Error())

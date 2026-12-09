@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
 use anyhow::Result;
+#[cfg(windows)]
+use nyadesk_core::encode::h264::Codec;
 use serde_json::Value;
 #[cfg(windows)]
 use serde_json::json;
@@ -13,11 +15,15 @@ use crate::input::{Event, InputFrame};
 #[cfg(windows)]
 use crate::ipc;
 use crate::ipc::{CONTROL, INPUT};
-use crate::session::parse_id;
+use crate::session::{Session, parse_id};
 
 use super::Host;
 #[cfg(windows)]
 use super::desktop::{lock_workstation, set_monitor_power, update_input_monitors};
+
+pub(super) fn has_effective_control(session: &Session) -> bool {
+    session.effective().control
+}
 
 impl Host<'_> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -163,11 +169,13 @@ impl Host<'_> {
                         next.max_width = w;
                         next.max_height = h;
                     }
-                    if let Some(codec) = data.get("codec").and_then(Value::as_str) {
-                        next.codec = match codec {
-                            "hevc" => nyadesk_core::encode::h264::Codec::Hevc,
-                            _ => nyadesk_core::encode::h264::Codec::H264,
-                        };
+                    let requested_codec = match data.get("codec").and_then(Value::as_str) {
+                        Some("hevc") => Some(Codec::Hevc),
+                        Some("h264") => Some(Codec::H264),
+                        _ => None,
+                    };
+                    if let Some(codec) = requested_codec {
+                        next.codec = session.state.select_video_codec(codec);
                     }
                     session.options = next;
                     session.live_options.send_replace(next);
@@ -238,27 +246,44 @@ impl Host<'_> {
                 }
             }
             "lock_on_disconnect" => {
-                session.lock_on_disconnect = data
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                if has_effective_control(&session.state)
+                    && let Some(enabled) = data.get("enabled").and_then(Value::as_bool)
+                {
+                    session.lock_on_disconnect = enabled;
+                }
+            }
+            "clipboard_sync" => {
+                if has_effective_control(&session.state)
+                    && let Some(enabled) = data.get("enabled").and_then(Value::as_bool)
+                {
+                    #[cfg(windows)]
+                    if enabled && !session.clipboard_sync.enabled() {
+                        session.clipboard = super::clipboard::ClipboardState::new();
+                    }
+                    session.clipboard_sync.set_enabled(enabled);
+                }
             }
             "lock_screen" => {
                 #[cfg(windows)]
                 {
-                    lock_workstation();
+                    if has_effective_control(&session.state) {
+                        lock_workstation();
+                    }
                 }
             }
             "monitor_power" => {
                 #[cfg(windows)]
                 {
-                    let off = data.get("off").and_then(Value::as_bool).unwrap_or(false);
-                    set_monitor_power(off);
+                    if has_effective_control(&session.state) {
+                        let off = data.get("off").and_then(Value::as_bool).unwrap_or(false);
+                        set_monitor_power(off);
+                    }
                 }
             }
             "clipboard" => {
                 #[cfg(windows)]
-                if session.state.effective().control
+                if has_effective_control(&session.state)
+                    && session.clipboard_sync.enabled()
                     && let Some(text) = data.get("text").and_then(Value::as_str)
                 {
                     session.clipboard.write_remote_text(text);
@@ -268,5 +293,25 @@ impl Host<'_> {
         }
         let _ = writer;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::session::{Permission, RemoteState, Session};
+
+    use super::has_effective_control;
+
+    #[test]
+    fn view_only_session_has_no_control_authority() {
+        let mut session = Session::new(42, false);
+        session.accept_reply(true);
+        session.state(RemoteState::Connected);
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+
+        assert!(!has_effective_control(&session));
     }
 }

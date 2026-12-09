@@ -203,6 +203,7 @@ struct ActiveSession {
     #[cfg(windows)]
     relay_quality_applied: bool,
     lock_on_disconnect: bool,
+    clipboard_sync: clipboard::ClipboardSync,
     #[cfg(windows)]
     clipboard: clipboard::ClipboardState,
 }
@@ -252,7 +253,7 @@ impl Host<'_> {
                 && self
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.state.effective().control);
+                    .is_some_and(|s| s.state.effective().control && s.clipboard_sync.enabled());
             tokio::select! {
                 biased;
                 result = &mut shutdown => {

@@ -80,6 +80,20 @@ target_link_libraries(nyadesk-ui PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGL Q
 
 add_dependencies(nyadesk-ui nyadesk_core)
 
+if (BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+    add_executable(nyadesk-screenshot-path-test
+        tests/screenshot_path_test.cpp
+        src/screenshot_path.h
+    )
+    target_include_directories(nyadesk-screenshot-path-test PRIVATE src)
+    target_link_libraries(nyadesk-screenshot-path-test PRIVATE Qt6::Gui Qt6::Test)
+    add_test(NAME screenshot-path-concurrent-allocation
+        COMMAND nyadesk-screenshot-path-test)
+    set_tests_properties(screenshot-path-concurrent-allocation PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>")
+endif()
+
 if (WIN32)
     # remoteview.cpp calls wglGetProcAddress directly for the WGL_NV_DX_interop2
     # zero-copy path, so the system OpenGL import library has to be linked

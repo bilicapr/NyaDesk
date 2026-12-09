@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,21 +66,9 @@ func ValidFingerprint(fp string) bool {
 
 func Load(dir string) (*Identity, error) {
 	d := &Identity{path: filepath.Join(dir, "device.json")}
-	b, err := os.ReadFile(d.path)
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(b, &d.state); err != nil {
-			return nil, err
-		}
-	case errors.Is(err, os.ErrNotExist):
-		d.state.Seed = make([]byte, ed25519.SeedSize)
-		if _, err := rand.Read(d.state.Seed); err != nil {
-			return nil, err
-		}
-		if err := config.WriteJSON(d.path, d.state); err != nil {
-			return nil, err
-		}
-	default:
+	var err error
+	d.state, err = loadOrCreate(d.path)
+	if err != nil {
 		return nil, err
 	}
 	if len(d.state.Seed) != ed25519.SeedSize {
@@ -89,6 +78,101 @@ func Load(dir string) (*Identity, error) {
 	d.Public = d.Private.Public().(ed25519.PublicKey)
 	d.ID, d.Fingerprint = ID(d.Public), Fingerprint(d.Public)
 	return d, nil
+}
+
+func loadOrCreate(path string) (state, error) {
+	current, err := readState(path)
+	if err == nil {
+		return current, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return state{}, err
+	}
+
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return state{}, fmt.Errorf("create device identity directory: %w", err)
+	}
+
+	// Another process may have created the identity while this process made
+	// the directory. Prefer that persisted identity before generating a seed.
+	current, err = readState(path)
+	if err == nil {
+		return current, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return state{}, err
+	}
+
+	candidate := state{Seed: make([]byte, ed25519.SeedSize)}
+	if _, err := rand.Read(candidate.Seed); err != nil {
+		return state{}, fmt.Errorf("generate device identity: %w", err)
+	}
+	published, err := publishIdentityIfAbsent(path, candidate)
+	if err != nil {
+		return state{}, err
+	}
+	if published {
+		return candidate, nil
+	}
+
+	// A competing process published first. The file is complete because the
+	// hard link is created only after the candidate has been synced and closed.
+	current, err = readState(path)
+	if err != nil {
+		return state{}, fmt.Errorf("read concurrently published device identity: %w", err)
+	}
+	return current, nil
+}
+
+func readState(path string) (state, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return state{}, err
+	}
+	var current state
+	if err := json.Unmarshal(b, &current); err != nil {
+		return state{}, err
+	}
+	return current, nil
+}
+
+// publishIdentityIfAbsent stages a complete identity beside its destination,
+// then uses an atomic no-replace hard link as the cross-process winner check.
+// This works on local NTFS, APFS and common Linux filesystems without relying
+// on platform-specific advisory locks.
+func publishIdentityIfAbsent(path string, candidate state) (bool, error) {
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".device-*.tmp")
+	if err != nil {
+		return false, fmt.Errorf("stage device identity: %w", err)
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+
+	data, err := json.MarshalIndent(candidate, "", "  ")
+	if err == nil {
+		data = append(data, '\n')
+		_, err = temp.Write(data)
+	}
+	if err == nil {
+		err = temp.Sync()
+	}
+	closeErr := temp.Close()
+	if err != nil {
+		return false, fmt.Errorf("write staged device identity: %w", err)
+	}
+	if closeErr != nil {
+		return false, fmt.Errorf("close staged device identity: %w", closeErr)
+	}
+
+	if err := os.Link(tempPath, path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("publish device identity: %w", err)
+	}
+	return true, nil
 }
 
 func (d *Identity) Token(server string) string {

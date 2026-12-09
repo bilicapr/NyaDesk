@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/ipc"
@@ -50,6 +51,9 @@ func (a *daemon) rpcCreatePairing(ctx context.Context, _ string, req ipc.Request
 	result, err := client.CreatePairingOpts(ctx, opts)
 	if err != nil {
 		return rpcFailure(signal.ErrorCode(err), err.Error())
+	}
+	if result.CodeAt(time.Now()) == "" {
+		return rpcFailure("PAIR_CODE_INVALID", "signaling returned an expired or empty pairing code")
 	}
 	if !a.storePairing(client, revision, result) {
 		return rpcFailure("SIGNAL_REJECTED", errPairingServerChanged.Error())

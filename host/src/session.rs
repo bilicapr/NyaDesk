@@ -1,5 +1,7 @@
 use serde::Deserialize;
 
+use nyadesk_core::encode::h264::Codec;
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 pub struct Permission {
     pub view: bool,
@@ -34,6 +36,7 @@ pub fn parse_id(value: &str) -> Option<u64> {
 /// offer can create it. Other IPC events can only advance that same session.
 pub struct Session {
     pub id: u64,
+    allow_hevc: bool,
     allow_control: bool,
     accepted: bool,
     connected: bool,
@@ -44,10 +47,23 @@ impl Session {
     pub fn new(id: u64, allow_control: bool) -> Self {
         Self {
             id,
+            allow_hevc: false,
             allow_control,
             accepted: false,
             connected: false,
             permission: None,
+        }
+    }
+
+    pub fn with_video_codecs(mut self, codecs: &[String]) -> Self {
+        self.allow_hevc = cfg!(windows) && codecs.iter().any(|codec| codec == "hevc");
+        self
+    }
+
+    pub fn select_video_codec(&self, requested: Codec) -> Codec {
+        match requested {
+            Codec::Hevc if self.allow_hevc => Codec::Hevc,
+            _ => Codec::H264,
         }
     }
 
@@ -106,6 +122,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_codec_is_limited_to_the_current_session() {
+        let h264_only = Session::new(41, false).with_video_codecs(&["h264".into()]);
+        assert_eq!(h264_only.select_video_codec(Codec::Hevc), Codec::H264);
+        let both = Session::new(42, false).with_video_codecs(&["h264".into(), "hevc".into()]);
+        assert_eq!(both.select_video_codec(Codec::H264), Codec::H264);
+        assert_eq!(
+            both.select_video_codec(Codec::Hevc),
+            if cfg!(windows) {
+                Codec::Hevc
+            } else {
+                Codec::H264
+            }
+        );
+        let legacy = Session::new(43, false);
+        assert_eq!(legacy.select_video_codec(Codec::Hevc), Codec::H264);
+    }
 
     #[test]
     fn accept_and_connect_gate_stream_and_input() {

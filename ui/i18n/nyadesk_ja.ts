@@ -1405,5 +1405,49 @@
             <source>开启后，新建 P2P 连接可能绕过 TUN，并向对端公开实际出口 IP。</source>
             <translation>新規 P2P 接続が TUN を経由せず、公開 IP が相手に伝わることがあります。</translation>
         </message>
+        <message>
+            <source>客户端已锁定</source>
+            <translation>クライアントはロックされています</translation>
+        </message>
+        <message>
+            <source>输入安全密码</source>
+            <translation>セキュリティパスワードを入力</translation>
+        </message>
+        <message>
+            <source>解锁</source>
+            <translation>ロック解除</translation>
+        </message>
+        <message>
+            <source>远程协助结束后，仍需输入安全密码解锁客户端</source>
+            <translation>リモートサポート終了後、クライアントのロック解除にはセキュリティパスワードが必要です。</translation>
+        </message>
+        <message>
+            <source>远程协助期间，客户端已锁定，会话结束后自动解锁</source>
+            <translation>リモートサポート中はクライアントがロックされ、セッション終了後に自動で解除されます。</translation>
+        </message>
+        <message>
+            <source>输入安全密码以解锁客户端</source>
+            <translation>セキュリティパスワードを入力してクライアントのロックを解除</translation>
+        </message>
+        <message>
+            <source>安全密码不正确</source>
+            <translation>セキュリティパスワードが正しくありません。</translation>
+        </message>
+        <message>
+            <source>验证安全密码</source>
+            <translation>セキュリティパスワードの確認</translation>
+        </message>
+        <message>
+            <source>输入当前安全密码</source>
+            <translation>現在のセキュリティパスワードを入力</translation>
+        </message>
+        <message>
+            <source>确认</source>
+            <translation>確認</translation>
+        </message>
+        <message>
+            <source>移除安全密码</source>
+            <translation>セキュリティパスワードを削除</translation>
+        </message>
     </context>
 </TS>

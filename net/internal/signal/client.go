@@ -43,6 +43,7 @@ type Payload struct {
 	FromName         string      `json:"from_name,omitempty"`
 	FromPlatform     string      `json:"from_platform,omitempty"`
 	FromPublicIP     string      `json:"from_public_ip,omitempty"`
+	VideoCodecs      []string    `json:"video_codecs,omitempty"` // controller decoders in offer; common codecs in answer
 }
 
 type Message struct {

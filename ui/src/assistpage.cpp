@@ -1,6 +1,7 @@
-#include "pages.h"
+#include "assistpage.h"
 
 #include "pagewidgets.h"
+#include "pages.h"
 #include "preferences.h"
 #include "appstyle.h"
 #include "devicestore.h"
@@ -11,6 +12,7 @@
 #include <QActionGroup>
 #include <QColor>
 #include <QClipboard>
+#include <QDateTime>
 #include <QFont>
 #include <QFrame>
 #include <QGuiApplication>
@@ -27,9 +29,55 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <limits>
+
 using namespace PageWidgets;
 
 using namespace DeviceStore;
+
+namespace {
+const QString kPairingExpiryTimerName = QStringLiteral("pairingExpiryTimer");
+
+class PairingExpiryTimer final : public QTimer {
+public:
+    explicit PairingExpiryTimer(AssistPage *page) : QTimer(page) {
+        setObjectName(kPairingExpiryTimerName);
+        setSingleShot(true);
+        setTimerType(Qt::PreciseTimer);
+    }
+
+    qint64 remainingMs() const {
+        return expiresAtMs > 0 ? expiresAtMs - QDateTime::currentMSecsSinceEpoch() : 0;
+    }
+
+    void schedule(qint64 remaining) {
+        start(static_cast<int>(qMin<qint64>(remaining, std::numeric_limits<int>::max())));
+    }
+
+    qint64 expiresAtMs = 0;
+};
+
+PairingExpiryTimer &pairingExpiryTimer(AssistPage &page) {
+    return *static_cast<PairingExpiryTimer *>(
+        page.findChild<QTimer *>(kPairingExpiryTimerName, Qt::FindDirectChildrenOnly));
+}
+} // namespace
+
+QString AssistPairing::setCode(AssistPage &page, const QString &code, qint64 expiresAtMs) {
+    auto &expiry = pairingExpiryTimer(page);
+    expiry.expiresAtMs = expiresAtMs;
+    page.setPairingCode(code);
+    return expiry.expiresAtMs > 0 ? code.trimmed() : QString();
+}
+
+bool AssistPairing::clearIfExpired(AssistPage &page) {
+    const auto &expiry = pairingExpiryTimer(page);
+    if (expiry.remainingMs() > 0)
+        return false;
+    if (expiry.expiresAtMs != 0)
+        page.setPairingCode({});
+    return true;
+}
 
 class AssistPage::PairCodeLabel final : public QLabel {
 public:
@@ -202,6 +250,14 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     codeRow->setContentsMargins(0, 0, 0, 0);
     codeRow->setSpacing(8);
     m_pairCode = new PairCodeLabel(selfBody);
+    auto *expiry = new PairingExpiryTimer(this);
+    connect(expiry, &QTimer::timeout, this, [this, expiry] {
+        const qint64 remaining = expiry->remainingMs();
+        if (remaining > 0)
+            expiry->schedule(remaining);
+        else
+            setPairingCode({});
+    });
     QFont codeFont = m_pairCode->font();
     codeFont.setPointSize(16);
     codeFont.setBold(true);
@@ -220,6 +276,8 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
     m_pairToggleButton->setFixedSize(28, 28);
     m_pairToggleButton->setCursor(Qt::PointingHandCursor);
     connect(m_pairToggleButton, &QPushButton::clicked, this, [this] {
+        if (AssistPairing::clearIfExpired(*this))
+            return;
         m_pairVisible = !m_pairVisible;
         updatePairDisplay();
     });
@@ -288,7 +346,7 @@ AssistPage::AssistPage(QWidget *parent) : QWidget(parent) {
         QStringList parts;
         if (!m_deviceIdRaw.isEmpty())
             parts << QStringLiteral("设备 ID：%1").arg(m_deviceIdRaw);
-        if (!m_pairCodeRaw.isEmpty())
+        if (!AssistPairing::clearIfExpired(*this) && !m_pairCodeRaw.isEmpty())
             parts << QStringLiteral("配对码：%1").arg(m_pairCodeRaw);
         if (parts.isEmpty())
             return;
@@ -432,7 +490,15 @@ void AssistPage::setPolicy(bool autoAccept) {
 }
 
 void AssistPage::setPairingCode(const QString &code) {
-    m_pairCodeRaw = code.trimmed();
+    auto &expiry = pairingExpiryTimer(*this);
+    const qint64 remaining = expiry.remainingMs();
+    m_pairCodeRaw = remaining > 0 ? code.trimmed() : QString();
+    if (m_pairCodeRaw.isEmpty()) {
+        expiry.stop();
+        expiry.expiresAtMs = 0;
+    } else {
+        expiry.schedule(remaining);
+    }
     updatePairHint();
     updatePairDisplay();
 }

@@ -1,5 +1,8 @@
 #include "mainwindow.h"
 
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QLineEdit>
 #include <QTimer>
 
 #include "debuglog.h"
@@ -36,7 +39,7 @@ bool MainWindow::connectToTarget(const QString &deviceId, const QString &pairing
     if (!m_connectRequestId.isEmpty())
         return false;
 
-    m_connectingTarget = {deviceId, pairingCode};
+    m_connectingTarget = {deviceId, {}};
     m_connectRequestId = m_net->connectSession(deviceId, QString(), QStringLiteral("control"),
                                                 pairingCode);
     m_pending.insert(m_connectRequestId, QStringLiteral("session.connect"));
@@ -179,11 +182,13 @@ void MainWindow::handleSessionState(const QJsonObject &data) {
     const QString address = data.value(QStringLiteral("addr")).toString();
     if (data.value(QStringLiteral("role")).toString() == QLatin1String("host")) {
         if (connected) {
+            setClientLockSession(sessionId, true);
             closeApprovalPopup(sessionId);
             showControlledBanner(sessionId);
             appendLog(I18n::tr("本机开始共享桌面：%1（%2 %3）")
                           .arg(m_incomingPeers.value(sessionId, sessionId), transport, address));
         } else if (ended) {
+            setClientLockSession(sessionId, false);
             closeApprovalPopup(sessionId);
             if (sessionId == m_controlledSessionId)
                 hideControlledBanner();
@@ -205,8 +210,10 @@ void MainWindow::handleSessionState(const QJsonObject &data) {
             finishConnectAttempt();
             appendLog(I18n::tr("会话 %1 已连接（%2 %3）").arg(sessionId, transport, address));
             openRemoteWindow(sessionId, target);
-            if (auto *window = m_remoteWindows.value(sessionId).window.data())
+            if (auto *window = m_remoteWindows.value(sessionId).window.data()) {
+                window->setVideoCodecs(data.value(QStringLiteral("video_codecs")).toArray());
                 window->setStatus(-1.0, address, transport);
+            }
         }
     } else if (ended) {
         if (dialing) {
@@ -259,11 +266,21 @@ void MainWindow::openRemoteWindow(const QString &sessionId, const RemoteTarget &
         m_remoteWindows.remove(id);
         DebugLog::instance()->removeSessionPerf(id);
     });
-    connect(window, &RemoteViewWindow::reconnectRequested, this, [this, window, target] {
-        if (connectToTarget(target.deviceId, target.pairingCode))
-            window->close();
-        else
-            activateMainWindow();
+    connect(window, &RemoteViewWindow::reconnectRequested, this, [this, window, deviceId = target.deviceId] {
+        auto *dialog = new QInputDialog(window);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(I18n::tr("重新连接"));
+        dialog->setLabelText(I18n::tr("设备验证码（选填，填写后可一键免确认直连）"));
+        dialog->setTextEchoMode(QLineEdit::Password);
+        dialog->setOkButtonText(I18n::tr("连接"));
+        dialog->setCancelButtonText(I18n::tr("取消"));
+        connect(dialog, &QInputDialog::textValueSelected, this, [this, window, deviceId](const QString &code) {
+            if (connectToTarget(deviceId, code.trimmed()))
+                window->close();
+            else
+                activateMainWindow();
+        });
+        dialog->open();
     });
     window->show();
 

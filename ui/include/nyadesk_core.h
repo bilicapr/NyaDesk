@@ -80,6 +80,8 @@ typedef struct NyadeskYuvFrameEx {
 
 /* Returns NULL on error. Serialize calls that use the same decoder. */
 NyadeskDecoder *nyadesk_decoder_create(void);
+/* 1 when the local decoder can open HEVC, 0 for H.264-only clients. */
+int nyadesk_decoder_supports_hevc(void);
 /* Flushes internal decoder DPB/buffers (call on IDR recovery or clear). */
 void nyadesk_decoder_flush(NyadeskDecoder *dec);
 /* Supply a complete Annex-B access unit or parameter-set packet.

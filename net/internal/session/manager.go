@@ -99,6 +99,7 @@ type entry struct {
 	peer, role                          string
 	devicePin, certPin, password        string
 	pairingCode, fromName, fromPlatform string
+	videoCodecs                         []string
 	viewOnly                            bool
 	relayEnabled                        bool
 	relayURL                            string
@@ -143,6 +144,7 @@ type stateEvent struct {
 	State       State      `json:"state"`
 	Transport   string     `json:"transport"`
 	Addr        string     `json:"addr,omitempty"`
+	VideoCodecs []string   `json:"video_codecs,omitempty"`
 	Error       *ipc.Fault `json:"error,omitempty"`
 	Recoverable bool       `json:"recoverable,omitempty"`
 }
@@ -260,6 +262,9 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault, reasons ...string
 	m.log.Info("session state", attrs...)
 	recoverable := failure != nil && (failure.Code == NetworkLost || failure.Code == WriteTimeout || failure.Code == ProbeTimeout)
 	ev := stateEvent{SessionID: e.id, RequestID: e.requestID, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
+	if to == Connected && e.role == ipc.UI {
+		ev.VideoCodecs = e.videoCodecs
+	}
 	m.sink.Event(e.role, "session.state", ev)
 	// A controlled machine must see every session that actually comes up,
 	// whether the user approved it by hand or auto_accept waved it through.

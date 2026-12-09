@@ -30,6 +30,7 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	sendStart := time.Now()
 	if err := e.signaler.Send(e.ctx, e.peer, signal.Payload{
 		Kind: "answer", SessionID: e.id, CertFingerprint: device.CertFingerprint(m.id.Public), Candidates: local,
+		VideoCodecs: e.videoCodecs,
 	}); err != nil {
 		m.log.Warn("answer send failed", "session_id", e.id, "role", e.role,
 			"elapsed_ms", time.Since(sendStart).Milliseconds(), "error", err)
@@ -94,7 +95,7 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	m.log.Info("session established", "session_id", e.id, "role", e.role,
 		"transport", e.transport, "remote", h.RemoteAddr().String(),
 		"total_elapsed_ms", time.Since(start).Milliseconds())
-	m.connected(e, link)
+	m.connected(e, link, e.videoCodecs)
 }
 
 func (m *Manager) acceptDirectOrRelay(

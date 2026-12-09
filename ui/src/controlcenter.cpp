@@ -13,6 +13,7 @@
 #include <QWidgetAction>
 
 #include "icons.h"
+#include "nyadesk_core.h"
 
 namespace {
 
@@ -210,7 +211,7 @@ void ControlCenterMenu::rebuild() {
         const QString res = QString::fromLatin1(p.res);
         const int kbps = p.kbps;
         connect(a, &QAction::triggered, this, [this, id, res, kbps] {
-            emit qualityChanged(id, res, m_state.fps, kbps, m_state.codec);
+            emit qualityChanged(id, res, m_state.fps, kbps);
         });
     }
 
@@ -231,7 +232,7 @@ void ControlCenterMenu::rebuild() {
         const QString resVal = r.first;
         connect(a, &QAction::triggered, this, [this, resVal] {
             emit qualityChanged(QStringLiteral("custom"), resVal, m_state.fps,
-                                m_state.bitrateKbps, m_state.codec);
+                                m_state.bitrateKbps);
         });
     }
 
@@ -242,23 +243,23 @@ void ControlCenterMenu::rebuild() {
                               I18n::tr("%1 帧").arg(fps), QString(), QString(), sel);
         connect(a, &QAction::triggered, this, [this, fps] {
             emit qualityChanged(m_state.qualityPreset, m_state.resolution, fps,
-                                m_state.bitrateKbps, m_state.codec);
+                                m_state.bitrateKbps);
         });
     }
 
     qualityMenu->addSeparator();
-    const QPair<QString, QString> codecs[] = {
-        {QStringLiteral("hevc"), I18n::tr("H.265 (HEVC · 高画质省带宽)")},
-        {QStringLiteral("h264"), I18n::tr("H.264 (低延迟通用)")},
+    const QPair<int, QString> codecs[] = {
+        {NYADESK_CODEC_HEVC, I18n::tr("H.265 (HEVC · 高画质省带宽)")},
+        {NYADESK_CODEC_H264, I18n::tr("H.264 (低延迟通用)")},
     };
-    for (const auto &c : codecs) {
-        const bool sel = (m_state.codec == c.first);
+    for (const auto &[codecId, label] : codecs) {
+        if (codecId == NYADESK_CODEC_HEVC && !m_state.hevcAvailable)
+            continue;
+        const bool sel = m_state.videoCodec == codecId;
         auto *a = addRichItem(qualityMenu, sel ? QStringLiteral("dot") : QString(),
-                              c.second, QString(), QString(), sel);
-        const QString codecVal = c.first;
-        connect(a, &QAction::triggered, this, [this, codecVal] {
-            emit qualityChanged(m_state.qualityPreset, m_state.resolution, m_state.fps,
-                                m_state.bitrateKbps, codecVal);
+                              label, QString(), QString(), sel);
+        connect(a, &QAction::triggered, this, [this, codecId] {
+            emit videoCodecRequested(codecId);
         });
     }
 
@@ -370,10 +371,12 @@ void ControlCenterMenu::rebuild() {
         connect(aLockAfter, &QAction::triggered, this, [this] {
             emit lockOnDisconnectToggled(!m_state.lockOnDisconnect);
         });
+        aLockAfter->setEnabled(m_state.hostControlAllowed);
 
         auto *aLockNow = addRichItem(secMenu, QStringLiteral("lock"),
                                      I18n::tr("立即锁定被控端屏幕"), QString());
         connect(aLockNow, &QAction::triggered, this, &ControlCenterMenu::lockScreenNowRequested);
+        aLockNow->setEnabled(m_state.hostControlAllowed);
 
         auto *aMuteHost = addRichItem(
             secMenu, m_state.muteHost ? QStringLiteral("check") : QString(),
@@ -386,12 +389,14 @@ void ControlCenterMenu::rebuild() {
 
         QMenu *privacyMenu =
             createStyledSubmenu(QStringLiteral("eye-off"), I18n::tr("被控端防窥模式"), secMenu);
+        privacyMenu->menuAction()->setEnabled(m_state.hostControlAllowed);
         const bool pOff = (m_state.privacyMode == QLatin1String("off"));
         auto *aPOff = addRichItem(privacyMenu, pOff ? QStringLiteral("dot") : QString(),
                                   I18n::tr("不启用"), QString(), QString(), pOff);
         connect(aPOff, &QAction::triggered, this, [this] {
             emit privacyModeChanged(QStringLiteral("off"));
         });
+        aPOff->setEnabled(m_state.hostControlAllowed);
         auto *aPMon = addRichItem(privacyMenu, !pOff ? QStringLiteral("dot") : QString(),
                                   I18n::tr("关闭显示屏"),
                                   I18n::tr("向被控端发送关闭物理显示器指令以防止旁观。"),
@@ -399,6 +404,7 @@ void ControlCenterMenu::rebuild() {
         connect(aPMon, &QAction::triggered, this, [this] {
             emit privacyModeChanged(QStringLiteral("monitor_off"));
         });
+        aPMon->setEnabled(m_state.hostControlAllowed);
     }
 
     // 7. 外设 submenu

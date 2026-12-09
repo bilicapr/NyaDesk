@@ -3,6 +3,7 @@
 #include "pagewidgets.h"
 #include "preferences.h"
 #include "appstyle.h"
+#include "nyadesk_core.h"
 #include "switchbutton.h"
 
 #include <iterator>
@@ -159,7 +160,8 @@ void SettingsPage::buildQualityTab() {
         cl->addWidget(makeSeparator(card));
         m_codec = new QComboBox(card);
         m_codec->addItem(QStringLiteral("H.264"), QStringLiteral("h264"));
-        m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
+        if (nyadesk_decoder_supports_hevc())
+            m_codec->addItem(QStringLiteral("H.265 (HEVC)"), QStringLiteral("hevc"));
         m_codec->setFixedWidth(164);
         cl->addWidget(makeSettingsRow(card, QStringLiteral("sliders"),
                                       QT_TRANSLATE_NOOP("NyaDesk", "视频编码"),

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
@@ -116,7 +117,8 @@ func TestRPCRolePolicy(t *testing.T) {
 func TestRPCDeviceInfoAndHelloResults(t *testing.T) {
 	a := newRPCTestDaemon(t)
 	a.cfg.PairingCustomCode = "009988"
-	a.pairingCode, a.pairingExpires = "010203", 123456789
+	expiresAt := time.Now().Add(time.Hour).UnixMilli()
+	a.pairingCode, a.pairingExpires = "010203", expiresAt
 	identity := map[string]any{
 		"device_id": a.id.ID, "name": a.name, "platform": runtime.GOOS,
 		"version": version, "server_connected": false,
@@ -136,7 +138,7 @@ func TestRPCDeviceInfoAndHelloResults(t *testing.T) {
 				t.Errorf("device.info[%q] = %#v; want %#v", k, info[k], want)
 			}
 		}
-		if info["pairing_code"] != "010203" || info["pairing_expires_at"] != int64(123456789) ||
+		if info["pairing_code"] != "010203" || info["pairing_expires_at"] != expiresAt ||
 			info["pairing_custom_code"] != "009988" || info["enable_relay"] != true || info["codec"] != a.cfg.Codec {
 			t.Errorf("device.info did not preserve settings and pairing fields: %#v", info)
 		}
@@ -262,5 +264,26 @@ func TestSettingsRPCRejectsPartialAndUnauthorizedWrites(t *testing.T) {
 	if saved.AllowControl || saved.RelayEnabled() || saved.STUN == nil || len(saved.STUN) != 0 ||
 		saved.RelayURL != "https://relay.example" || saved.PairingCustomCode != "aBc123" || saved.FPS != before.FPS {
 		t.Fatalf("settings patch did not preserve explicit false/empty values or omitted defaults: %+v", saved)
+	}
+}
+
+func TestSettingsRPCAutoAcceptPatchPreservesDisabledControl(t *testing.T) {
+	a := newRPCTestDaemon(t)
+	for _, params := range []string{
+		`{"allow_control":false}`,
+		`{"auto_accept":true}`,
+	} {
+		result, fault := callTestRPC(t, a, ipc.UI, "settings.update", params)
+		if result != (struct{}{}) || fault != nil {
+			t.Fatalf("settings.update(%s) = %#v, %v; want success", params, result, fault)
+		}
+	}
+
+	saved, err := config.Load(a.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !saved.AutoAccept || saved.AllowControl {
+		t.Fatalf("auto-accept patch changed disabled control permission: auto_accept=%t allow_control=%t", saved.AutoAccept, saved.AllowControl)
 	}
 }
