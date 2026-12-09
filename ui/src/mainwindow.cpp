@@ -275,10 +275,14 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
 
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
         m_quitting = true;
+        DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                     QStringLiteral("aboutToQuit: stopping helpers"));
         closeRemoteWindows();
         if (m_tray)
             m_tray->hide();
         stopDaemonProcesses();
+        DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                     QStringLiteral("aboutToQuit: helpers stopped"));
     });
     // 远程协助剪贴板识别：自动检测形如「设备 ID：xxx / 配对码：xxx」的分享文案。
     if (QClipboard *clip = QGuiApplication::clipboard()) {
@@ -333,6 +337,19 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     if (!mainShot.isEmpty()) {
         QTimer::singleShot(3000, this, [this, mainShot] { grab().save(mainShot); });
     }
+
+    // Test hook: drive the tray/shortcut quit path without a physical click.
+    // NYADESK_TEST_QUIT_MS=<ms>[,<ms>...] fires quitAfterSavingSettings once
+    // per comma-separated delay, which also covers the "clicked twice" case.
+    const QString quitPlan = qEnvironmentVariable("NYADESK_TEST_QUIT_MS");
+    if (!quitPlan.isEmpty()) {
+        for (const QString &part : quitPlan.split(QLatin1Char(','))) {
+            bool ok = false;
+            const int delay = part.trimmed().toInt(&ok);
+            if (ok && delay >= 0)
+                QTimer::singleShot(delay, this, &MainWindow::quitAfterSavingSettings);
+        }
+    }
 }
 
 void MainWindow::setupTrayIcon() {
@@ -360,7 +377,13 @@ void MainWindow::setupTrayIcon() {
         Icons::icon(QStringLiteral("log-out"), QColor(0xe5, 0x39, 0x35), 15),
         I18n::tr("退出 NyaDesk"));
     I18n::bind(actQuit, &QAction::setText, QT_TRANSLATE_NOOP("NyaDesk", "退出 NyaDesk"));
-    connect(actQuit, &QAction::triggered, this, &MainWindow::quitAfterSavingSettings);
+    connect(actQuit, &QAction::triggered, this, [this] {
+        // Leave a trace before touching any quit state: a missing line here
+        // means the menu never reached the app, not that quitting stalled.
+        DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
+                                     QStringLiteral("tray quit action triggered"));
+        quitAfterSavingSettings();
+    });
 
     m_tray->setContextMenu(trayMenu);
     connect(m_tray, &QSystemTrayIcon::activated, this,
@@ -395,6 +418,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         QSettings().value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
     if (!m_quitting && minimizeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
+        appendLog(QStringLiteral("close requested: hiding to tray"));
         lockClientOnMinimize();
         hide();
         // Without a hint the window simply vanishes and the process keeps
@@ -409,6 +433,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         return;
     }
     event->ignore();
+    appendLog(QStringLiteral("close requested: quitting"));
     quitAfterSavingSettings();
 }
 
