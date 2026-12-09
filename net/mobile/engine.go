@@ -35,7 +35,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.57"
+	Version = "0.2.58"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI

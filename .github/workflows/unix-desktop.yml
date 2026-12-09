@@ -33,6 +33,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends ninja-build nasm libgl-dev libegl-dev \
             qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev \
             libpipewire-0.3-dev libclang-dev xvfb xauth
+      - name: Select Xcode 26 for the macOS host
+        if: runner.os == 'macOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          # The ScreenCaptureKit dependency builds a Swift bridge against Metal APIs in SDK 26.
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install Qt and build tools (macOS)
         if: runner.os == 'macOS'
         run: |

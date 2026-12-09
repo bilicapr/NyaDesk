@@ -7,7 +7,7 @@ Linux / macOS 提供主控和被控的源码开发预览。Qt 桌面程序通过
 需要 Go（见 [`net/go.mod`](../net/go.mod)）、稳定版 Rust、CMake 3.24+、C++20 编译器、Ninja，以及 Qt 6 的 Widgets、Network、OpenGL / OpenGLWidgets、Svg、LinguistTools。
 
 - Debian / Ubuntu 安装 `build-essential cmake ninja-build nasm pkg-config libgl-dev libegl-dev qt6-base-dev libqt6opengl6-dev qt6-tools-dev qt6-svg-dev libpipewire-0.3-dev libclang-dev`。运行隔离 X11 测试时另需 `xvfb xauth`。
-- macOS 使用包含 Swift 和 macOS SDK 的 Xcode 工具链。Homebrew 可安装 `qtbase qtsvg qttools ninja cmake`。将各个 Qt 组件的安装前缀加入 CMake 搜索路径。
+- macOS 使用完整版 Xcode 26 或更新版本。ScreenCaptureKit 的 Swift 依赖需要 macOS 26 SDK，可运行 `xcrun --sdk macosx --show-sdk-version` 核对当前选择的 SDK。Homebrew 可安装 `qtbase qtsvg qttools ninja cmake`。将各个 Qt 组件的安装前缀加入 CMake 搜索路径。
 
   ```sh
   export CMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
