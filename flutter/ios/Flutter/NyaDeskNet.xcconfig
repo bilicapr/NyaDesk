@@ -1,0 +1,4 @@
+NYADESK_NET_ROOT = $(PROJECT_DIR)/../../dist/ios/NyaDeskNet.xcframework
+NYADESK_NET_SLICE[sdk=iphoneos*] = ios-arm64
+NYADESK_NET_SLICE[sdk=iphonesimulator*] = ios-arm64-simulator
+OTHER_LDFLAGS = $(inherited) "$(NYADESK_NET_ROOT)/$(NYADESK_NET_SLICE)/libnyadesk_net.a"

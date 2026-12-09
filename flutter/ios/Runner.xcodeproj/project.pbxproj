@@ -22,7 +22,6 @@
 		C72B78AB0000000000000104 /* IOSPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000004 /* IOSPreferences.swift */; };
 		C72B78AB0000000000000105 /* IOSRemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000005 /* IOSRemoteView.swift */; };
 		C72B78AB0000000000000106 /* IOSVideoInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000006 /* IOSVideoInbox.swift */; };
-		C72B78AB0000000000000107 /* NyaDeskNet.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000007 /* NyaDeskNet.xcframework */; };
 		C72B78AB0000000000000108 /* CoreFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000008 /* CoreFoundation.framework */; };
 		C72B78AB0000000000000109 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C72B78AB0000000000000009 /* Security.framework */; };
 		C72B78AB000000000000010A /* libresolv.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = C72B78AB000000000000000A /* libresolv.tbd */; };
@@ -94,7 +93,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
-				C72B78AB0000000000000107 /* NyaDeskNet.xcframework in Frameworks */,
 				C72B78AB0000000000000108 /* CoreFoundation.framework in Frameworks */,
 				C72B78AB0000000000000109 /* Security.framework in Frameworks */,
 				C72B78AB000000000000010A /* libresolv.tbd in Frameworks */,
