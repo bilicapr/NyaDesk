@@ -23,6 +23,7 @@ data class VideoDecoderStats(
     val codecName: String = "H.264",
     val currentScreen: Int = 0,
     val isHardwareAccelerated: Boolean = false,
+    val videoReady: Boolean = false,
 )
 
 /**
@@ -43,6 +44,7 @@ class VideoDecoder(
         val csd: AnnexBParser.ExtractedCsd?,
         val needsReconfigure: Boolean,
         val enqueuedAtMs: Long,
+        val streamGeneration: Long,
     )
 
     private val _stats = MutableStateFlow(VideoDecoderStats())
@@ -52,6 +54,8 @@ class VideoDecoder(
     private val queueNotEmpty = queueLock.newCondition()
     private val queue = ArrayDeque<QueuedDecodeItem>(16)
     private val gate = VideoFrameGate()
+    // Writers hold both locks so an item dequeued before a reset cannot reach the new surface.
+    private var streamGeneration = 0L
 
     // Guards MediaCodec lifecycle and Surface attachment so detachSurface() synchronously stops
     // rendering before SurfaceHolder.Callback.surfaceDestroyed() returns.
@@ -72,83 +76,73 @@ class VideoDecoder(
     private var activeCodecIsHardware: Boolean = false
     private var consecutiveDecodeErrors: Int = 0
 
-    // Rolling 1-second FPS counter (touched only on decode thread).
+    // Rolling stats, guarded by codecLock.
     private var fpsWindowStartMs: Long = 0L
     private var fpsWindowFrames: Int = 0
     private var reportedWidth: Int = 0
     private var reportedHeight: Int = 0
     private var reportedScreen: Int = 0
+    private var inputScreen: Int = 0
     private var reportedCodecName: String = "H.264"
+    private var videoReady = false
 
     fun setExpectedSessionId(sessionId: ULong?) {
-        queueLock.withLock {
-            gate.setExpectedSessionId(sessionId)
-            queue.clear()
+        codecLock.withLock {
+            val sessionChanged = queueLock.withLock {
+                val changed = gate.expectedSessionId != sessionId
+                gate.setExpectedSessionId(sessionId)
+                queue.clear()
+                streamGeneration++
+                changed
+            }
+            if (sessionChanged) resetCodecStatsLocked()
         }
     }
 
     fun attachSurface(surface: Surface) {
         if (released || !surface.isValid) return
-        var shouldRequestIdr = false
-        codecLock.withLock {
-            if (outputSurface === surface && codec != null) {
-                return
-            }
+        val requestIdr = codecLock.withLock {
+            if (outputSurface === surface) return
             outputSurface = surface
+            resetRenderStatsLocked()
             val existing = codec
-            if (existing != null) {
-                val switched = runCatching {
-                    existing.setOutputSurface(surface)
-                    true
-                }.getOrDefault(false)
-                if (!switched) {
-                    releaseCodecLocked()
-                    shouldRequestIdr = true
-                }
+            if (existing != null && runCatching { existing.setOutputSurface(surface) }.isSuccess) {
+                false
             } else {
-                shouldRequestIdr = true
+                releaseCodecLocked()
+                queueLock.withLock {
+                    queue.clear()
+                    streamGeneration++
+                    gate.requireIdr(nowMs())
+                }
             }
         }
-
         ensureDecodeThreadStarted()
-
-        if (shouldRequestIdr) {
-            val trigger = queueLock.withLock {
-                queue.clear()
-                gate.requireIdr(nowMs())
-            }
-            if (trigger) {
-                onForceIdrNeeded()
-            }
-        }
+        if (requestIdr) onForceIdrNeeded()
     }
 
     fun detachSurface() {
         // Synchronously stop rendering to the Surface before returning to surfaceDestroyed().
         codecLock.withLock {
             outputSurface = null
-            releaseCodecLocked()
-        }
-        queueLock.withLock {
-            queue.clear()
-            gate.requireIdr(nowMs())
+            resetCodecStatsLocked()
+            queueLock.withLock {
+                queue.clear()
+                streamGeneration++
+                gate.requireIdr(nowMs())
+            }
         }
     }
 
     fun resetSession() {
-        queueLock.withLock {
-            queue.clear()
-            gate.resetStreamState()
-        }
         codecLock.withLock {
-            releaseCodecLocked()
+            queueLock.withLock {
+                queue.clear()
+                streamGeneration++
+                gate.resetStreamState()
+            }
+            resetCodecStatsLocked()
         }
-        fpsWindowStartMs = 0L
-        fpsWindowFrames = 0
-        reportedWidth = 0
-        reportedHeight = 0
-        reportedScreen = 0
-        _stats.value = VideoDecoderStats()
     }
 
     /**
@@ -187,6 +181,7 @@ class VideoDecoder(
                             csd = decision.csd,
                             needsReconfigure = decision.needsReconfigure,
                             enqueuedAtMs = now,
+                            streamGeneration = streamGeneration,
                         ),
                     )
                     queueNotEmpty.signal()
@@ -223,7 +218,7 @@ class VideoDecoder(
         }
         codecLock.withLock {
             outputSurface = null
-            releaseCodecLocked()
+            resetCodecStatsLocked()
         }
     }
 
@@ -261,7 +256,7 @@ class VideoDecoder(
             var triggerIdr = false
             codecLock.withLock {
                 val surface = outputSurface
-                if (surface == null || !surface.isValid) {
+                if (item.streamGeneration != streamGeneration || surface == null || !surface.isValid) {
                     return@withLock
                 }
 
@@ -280,7 +275,7 @@ class VideoDecoder(
                 val activeCodec = codec ?: return@withLock
                 try {
                     val fed = feedInputLocked(activeCodec, item, bufferInfo)
-                    drainOutputsLocked(activeCodec, bufferInfo, timeoutUs = 0L, fallbackScreen = item.screen)
+                    drainOutputsLocked(activeCodec, bufferInfo, timeoutUs = 0L)
                     if (!fed && item.isKeyframe) {
                         triggerIdr = queueLock.withLock { gate.requireIdr(nowMs()) }
                     } else if (fed) {
@@ -418,7 +413,7 @@ class VideoDecoder(
         var inputIndex = activeCodec.dequeueInputBuffer(INPUT_TIMEOUT_US)
         if (inputIndex < 0) {
             // Drain pending output buffers once in case full output buffers are stalling input acquisition.
-            drainOutputsLocked(activeCodec, bufferInfo, timeoutUs = 0L, fallbackScreen = item.screen)
+            drainOutputsLocked(activeCodec, bufferInfo, timeoutUs = 0L)
             inputIndex = activeCodec.dequeueInputBuffer(INPUT_TIMEOUT_US)
             if (inputIndex < 0) return false
         }
@@ -433,6 +428,7 @@ class VideoDecoder(
         inputBuffer.put(item.payload)
         val flags = if (item.isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
         activeCodec.queueInputBuffer(inputIndex, 0, item.payload.size, item.ptsUs, flags)
+        inputScreen = item.screen
         return true
     }
 
@@ -441,7 +437,7 @@ class VideoDecoder(
             val activeCodec = codec ?: return
             if (outputSurface == null) return
             runCatching {
-                drainOutputsLocked(activeCodec, bufferInfo, timeoutUs, reportedScreen)
+                drainOutputsLocked(activeCodec, bufferInfo, timeoutUs)
             }
         }
     }
@@ -450,18 +446,16 @@ class VideoDecoder(
         activeCodec: MediaCodec,
         bufferInfo: MediaCodec.BufferInfo,
         timeoutUs: Long,
-        fallbackScreen: Int,
     ) {
-        var rendered = 0
-        while (rendered < MAX_DRAIN_PER_CYCLE) {
+        var drained = 0
+        while (drained < MAX_DRAIN_PER_CYCLE) {
             val outIndex = activeCodec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
                 outIndex >= 0 -> {
-                    // Render immediately to Surface (zero-copy) without extra timestamp pacing delay.
-                    activeCodec.releaseOutputBuffer(outIndex, true)
-                    rendered++
-                    reportedScreen = fallbackScreen
-                    recordDecodedFrame()
+                    val render = bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0
+                    activeCodec.releaseOutputBuffer(outIndex, render)
+                    drained++
+                    if (render) recordDecodedFrame()
                 }
 
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -481,6 +475,9 @@ class VideoDecoder(
     }
 
     private fun recordDecodedFrame() {
+        val publishReady = !videoReady || reportedScreen != inputScreen
+        videoReady = true
+        reportedScreen = inputScreen
         val now = nowMs()
         if (fpsWindowStartMs == 0L) {
             fpsWindowStartMs = now
@@ -492,6 +489,8 @@ class VideoDecoder(
             fpsWindowFrames = 0
             fpsWindowStartMs = now
             publishStats(fps = fps)
+        } else if (publishReady) {
+            publishStats(fps = _stats.value.decodeFps)
         }
     }
 
@@ -503,16 +502,36 @@ class VideoDecoder(
             codecName = reportedCodecName,
             currentScreen = reportedScreen,
             isHardwareAccelerated = activeCodecIsHardware,
+            videoReady = videoReady,
         )
+    }
+
+    private fun resetRenderStatsLocked() {
+        videoReady = false
+        fpsWindowStartMs = 0L
+        fpsWindowFrames = 0
+        publishStats(fps = 0f)
+    }
+
+    private fun resetCodecStatsLocked() {
+        releaseCodecLocked()
+        reportedWidth = 0
+        reportedHeight = 0
+        reportedScreen = 0
+        inputScreen = 0
+        reportedCodecName = "H.264"
+        resetRenderStatsLocked()
     }
 
     private fun releaseCodecLocked() {
         val active = codec
         codec = null
         activeCodecConfig = null
+        activeCodecIsHardware = false
         if (active != null) {
             runCatching { active.stop() }
             runCatching { active.release() }
+            resetRenderStatsLocked()
         }
     }
 

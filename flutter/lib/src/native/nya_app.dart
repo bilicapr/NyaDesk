@@ -80,6 +80,7 @@ class NyaApp extends ChangeNotifier {
       const {'connecting', 'authorizing', 'connected'}.contains(phase);
   bool get canView => connected && controller['view'] == true;
   bool get hasControl => canView && controller['control'] == true;
+  bool get videoReady => canView && controller['videoReady'] == true;
   bool get connecting => _starting || _state['connecting'] == true;
   bool get captureGranted => host['capture'] == true;
   bool get accessibilityEnabled => host['accessibility'] == true;
@@ -165,8 +166,7 @@ class NyaApp extends ChangeNotifier {
   Future<bool> _action(String method, [Object? arguments]) async {
     if (_disposed) return false;
     try {
-      await _port.invoke(method, arguments);
-      return true;
+      return await _port.invoke(method, arguments) != false;
     } on Exception catch (error) {
       _showError(error);
       return false;
@@ -220,32 +220,60 @@ class NyaApp extends ChangeNotifier {
       _action('approve', {'sessionId': id, 'control': control});
   Future<bool> reject(String id) => _action('reject', {'sessionId': id});
   Future<bool> kick(String id) => _action('kickViewer', {'sessionId': id});
-  Future<bool> setTouchMode(bool trackpad) => !isIOS && hasControl
-      ? _action('touchMode', {'value': trackpad ? 'trackpad' : 'direct'})
+  Future<bool> setTouchMode(bool trackpad) => !isIOS && videoReady && hasControl
+      ? _action('touchMode', {
+          'value': trackpad ? 'trackpad' : 'direct',
+          'sessionId': sessionId,
+        })
       : Future.value(false);
-  Future<bool> sendText(String value) =>
-      hasControl ? _action('keyboard', {'text': value}) : Future.value(false);
+  Future<bool> sendText(String value) => hasControl
+      ? _action('keyboard', {'text': value, 'sessionId': sessionId})
+      : Future.value(false);
+  Future<bool> mouseClick(int button) => !isIOS && videoReady && hasControl
+      ? _action('mouseClick', {'button': button, 'sessionId': sessionId})
+      : Future.value(false);
+  Future<bool> mouseScroll(int direction) => !isIOS && videoReady && hasControl
+      ? _action('mouseScroll', {'direction': direction, 'sessionId': sessionId})
+      : Future.value(false);
   Future<bool> key(int code) => combo([code]);
-  Future<bool> combo(List<int> codes) =>
-      hasControl ? _action('keyCombo', {'codes': codes}) : Future.value(false);
-  Future<bool> releaseInputs() => _action('releaseInputs');
-  Future<bool> resetZoom() => _action('resetZoom');
-  Future<bool> disconnect() => _action('disconnect');
-  Future<bool> retry() => sessionEnded && !connecting && online
-      ? _action('retry')
+  Future<bool> combo(List<int> codes) => hasControl
+      ? _action('keyCombo', {'codes': codes, 'sessionId': sessionId})
       : Future.value(false);
-  Future<bool> keyframe() => _action('forceIdr');
+  Future<bool> releaseInputs() =>
+      _action('releaseInputs', {'sessionId': sessionId});
+  Future<bool> resetZoom() => canView && !isIOS
+      ? _action('resetZoom', {'sessionId': sessionId})
+      : Future.value(false);
+  Future<bool> disconnect() => _action('disconnect');
+  Future<bool> retry() async {
+    if (!sessionEnded || connecting || !online) return false;
+    _starting = true;
+    notifyListeners();
+    try {
+      return await _action('retry');
+    } finally {
+      _starting = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<bool> keyframe() => canView
+      ? _action('forceIdr', {'sessionId': sessionId})
+      : Future.value(false);
   Future<bool> quality({
     String? resolution,
     String? codec,
     int? fps,
     int? bitrateKbps,
-  }) => _action('quality', {
-    'resolution': ?resolution,
-    if (codec != null && (!isIOS || codec == 'h264')) 'codec': codec,
-    'fps': ?fps,
-    'bitrateKbps': ?bitrateKbps,
-  });
+  }) => canView
+      ? _action('quality', {
+          'sessionId': sessionId,
+          'resolution': ?resolution,
+          if (codec != null && (!isIOS || codec == 'h264')) 'codec': codec,
+          'fps': ?fps,
+          'bitrateKbps': ?bitrateKbps,
+        })
+      : Future.value(false);
 
   Future<void> update(String key, Object value) async {
     if (isIOS && const {'serverUrl', 'relayUrl', 'stun'}.contains(key)) {

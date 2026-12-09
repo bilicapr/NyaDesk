@@ -8,6 +8,7 @@ import 'package:nyadesk_phone/src/domain/connection_target.dart';
 import 'package:nyadesk_phone/src/native/channel_port.dart';
 import 'package:nyadesk_phone/src/native/nya_app.dart';
 import 'package:nyadesk_phone/src/screens/remote_session.dart';
+import 'package:nyadesk_phone/src/screens/session/remote_viewport.dart';
 import 'package:nyadesk_phone/src/strings.dart';
 
 class FakeNativePort implements NativePort {
@@ -51,6 +52,13 @@ class FakeNativePort implements NativePort {
       case 'disconnect':
         publish({
           'controller': const {'state': 'idle'},
+        });
+      case 'touchMode':
+        publish({
+          'controller': {
+            ...readMap(state['controller']),
+            'touchMode': readMap(arguments)['value'],
+          },
         });
     }
     return null;
@@ -116,7 +124,7 @@ void main() {
       });
       expect(await app.sendText('hello'), isTrue);
       expect(port.calls.last.$1, 'keyboard');
-      expect(port.calls.last.$2, {'text': 'hello'});
+      expect(port.calls.last.$2, {'text': 'hello', 'sessionId': '12'});
     },
   );
 
@@ -198,6 +206,116 @@ void main() {
     expect(find.text('Ab1234'), findsNothing);
     expect(find.text('Bc1234'), findsNothing);
   });
+
+  testWidgets('waits for a video frame and exposes live connection details', (
+    tester,
+  ) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform_views,
+      (_) async => null,
+    );
+    final port = FakeNativePort();
+    await start(tester, port);
+    const connected = {
+      'sessionId': '42',
+      'state': 'connected',
+      'label': 'Demo PC',
+      'view': true,
+      'control': false,
+      'transport': 'quic',
+      'rtt': 24.0,
+    };
+    port.publish({'controller': connected});
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    final view = find.byType(RemoteViewport);
+    final viewport = tester.element(view);
+    expect(find.text('Waiting for remote video…'), findsWidgets);
+    expect(find.byTooltip('Keyboard'), findsNothing);
+
+    port.publish({
+      'controller': {
+        ...connected,
+        'videoReady': true,
+        'width': 1280,
+        'height': 720,
+        'decodeFps': 29.5,
+      },
+    });
+    await tester.pumpAndSettle();
+    expect(tester.element(view), same(viewport));
+    expect(find.text('View only'), findsOneWidget);
+    expect(find.text('Waiting for remote video…'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('remote-connection-details')));
+    await tester.pumpAndSettle();
+    expect(find.text('Direct (QUIC)'), findsOneWidget);
+    expect(find.text('1280 × 720'), findsOneWidget);
+    expect(find.text('30 fps'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'remote toolbar works on a compact canvas and respects revocation',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      final port = FakeNativePort();
+      await start(tester, port);
+      const connected = {
+        'sessionId': '44',
+        'state': 'connected',
+        'view': true,
+        'control': true,
+        'videoReady': true,
+        'touchMode': 'direct',
+      };
+      port.publish({'controller': connected});
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Hide toolbar'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Keyboard'), findsNothing);
+      await tester.tap(find.byTooltip('Show remote toolbar'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Direct touch'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Trackpad'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(TextButton, 'Right click'));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$1, 'mouseClick');
+      expect(port.calls.last.$2, {'sessionId': '44', 'button': 2});
+      await tester.tap(find.byTooltip('Scroll up'));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$1, 'mouseScroll');
+      expect(port.calls.last.$2, {'sessionId': '44', 'direction': 1});
+
+      await tester.tap(find.byTooltip('Quick keys'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, 'Ctrl'));
+      await tester.tap(find.widgetWithText(ActionChip, 'Tab'));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$1, 'keyCombo');
+      expect(port.calls.last.$2, {
+        'sessionId': '44',
+        'codes': [0xe0, 0x2b],
+      });
+      port.publish({
+        'controller': {...connected, 'control': false},
+      });
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Keyboard'), findsNothing);
+      expect(find.widgetWithText(FilterChip, 'Ctrl'), findsNothing);
+      expect(find.text('View only'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'iOS settings have controller controls and update stored appearance and locale',

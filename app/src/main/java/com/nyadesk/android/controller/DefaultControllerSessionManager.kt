@@ -81,16 +81,17 @@ class DefaultControllerSessionManager internal constructor(
 
     private val keyboardMapper = KeyboardInputMapper()
     private val decoder: VideoDecoderPort = decoderFactory {
-        scope.launch { requestForceIdr() }
+        activeSessionId?.let { sid -> scope.launch { requestForceIdr(sid) } }
     }
 
     private val collectorJobs = ArrayList<Job>(5)
+    private val sessionLock = Any()
 
     @Volatile
     private var activeSessionId: String? = null
 
     @Volatile
-    private var surfaceAttached: Boolean = false
+    private var surfaceSessionId: String? = null
 
     @Volatile
     var currentScreen: Int = 0
@@ -123,14 +124,10 @@ class DefaultControllerSessionManager internal constructor(
 
         val result = transport.connect(request)
         result.onSuccess { sid ->
-            activeSessionId = sid
-            decoder.setExpectedSessionId(SessionIdCodec.parseU64(sid))
-            _state.update { curr ->
-                curr.copy(
-                    sessionId = sid,
-                    errorMessage = null,
-                    recoverable = false,
-                )
+            synchronized(sessionLock) {
+                activeSessionId = sid
+                decoder.setExpectedSessionId(SessionIdCodec.parseU64(sid))
+                _state.update { it.copy(sessionId = sid, errorMessage = null, recoverable = false) }
             }
         }.onFailure { err ->
             activeSessionId = null
@@ -191,84 +188,104 @@ class DefaultControllerSessionManager internal constructor(
     }
 
     override suspend fun disconnect() {
-        val sid = activeSessionId
-        // Always release all held keys & mouse buttons before closing the session.
-        releaseAllInputs()
-        activeSessionId = null
-        decoder.setExpectedSessionId(null)
-        decoder.resetSession()
-
-        val preservedTouchMode = _state.value.touchMode
-        _state.value = ControllerSessionState(touchMode = preservedTouchMode)
+        val sid = synchronized(sessionLock) {
+            val sessionId = activeSessionId
+            releaseAllInputs()
+            activeSessionId = null
+            detachSurface()
+            decoder.setExpectedSessionId(null)
+            decoder.resetSession()
+            _state.value = ControllerSessionState(touchMode = _state.value.touchMode)
+            sessionId
+        }
 
         if (sid != null) {
             runCatching { transport.closeSession(sid) }
         }
     }
 
-    override fun attachSurface(surface: Surface) {
-        surfaceAttached = true
-        decoder.attachSurface(surface)
-        if (_state.value.isConnected) {
-            scope.launch { requestForceIdr() }
+    override fun attachSurface(surface: Surface, expectedSessionId: String?): Boolean {
+        val sid = synchronized(sessionLock) {
+            val sessionId = permittedSession(expectedSessionId) ?: return false
+            surfaceSessionId = sessionId
+            decoder.attachSurface(surface)
+            sessionId
+        }
+        scope.launch { requestForceIdr(sid) }
+        return true
+    }
+
+    override fun detachSurface(expectedSessionId: String?) {
+        synchronized(sessionLock) {
+            val sid = surfaceSessionId ?: return
+            if (expectedSessionId != null && expectedSessionId != sid) return
+            surfaceSessionId = null
+            decoder.detachSurface()
+            _state.update {
+                if (it.sessionId == sid) it.copy(videoReady = false, decodeFps = 0f) else it
+            }
         }
     }
 
-    override fun detachSurface() {
-        surfaceAttached = false
-        decoder.detachSurface()
-    }
-
-    override fun setTouchMode(mode: TouchInputMode) {
-        _state.update { it.copy(touchMode = mode) }
-    }
-
-    override fun sendInput(event: InputEvent) {
-        val sid = activeSessionId ?: return
-        val current = _state.value
-        if (!current.permission.control) return
-        if (current.connectionState == SessionStateEvent.STATE_CLOSED ||
-            current.connectionState == SessionStateEvent.STATE_FAILED
-        ) {
-            return
+    override fun setTouchMode(mode: TouchInputMode, expectedSessionId: String?) {
+        synchronized(sessionLock) {
+            if (expectedSessionId != null && permittedSession(expectedSessionId, control = true) == null) return
+            _state.update { it.copy(touchMode = mode) }
         }
-        keyboardMapper.recordOutgoingEvent(event)
-        transport.sendInput(sid, event)
     }
 
-    override fun sendText(text: String) {
+    override fun sendInput(event: InputEvent, expectedSessionId: String?) {
+        synchronized(sessionLock) {
+            val sid = permittedSession(expectedSessionId, control = true) ?: return
+            keyboardMapper.recordOutgoingEvent(event)
+            transport.sendInput(sid, event)
+        }
+    }
+
+    override fun sendText(text: String, expectedSessionId: String?) {
         if (text.isEmpty()) return
-        sendInput(InputEvent.KeyText(text))
+        sendInput(InputEvent.KeyText(text), expectedSessionId)
     }
 
-    override fun sendKeyCombo(hidCodes: List<Int>) {
-        val sid = activeSessionId ?: return
-        val current = _state.value
-        if (!current.permission.control || !current.isActive) return
-        keyboardMapper.emitKeyCombo(hidCodes) { ev ->
-            transport.sendInput(sid, ev)
+    override fun sendKeyCombo(hidCodes: List<Int>, expectedSessionId: String?) {
+        synchronized(sessionLock) {
+            val sid = permittedSession(expectedSessionId, control = true) ?: return
+            keyboardMapper.emitKeyCombo(hidCodes) { ev ->
+                transport.sendInput(sid, ev)
+            }
         }
     }
 
-    override fun releaseAllInputs() {
-        val sid = activeSessionId
-        val releases = keyboardMapper.drainReleaseEvents()
-        if (sid == null || releases.isEmpty()) return
-        for (ev in releases) {
-            transport.sendInput(sid, ev)
+    override fun releaseAllInputs(expectedSessionId: String?) {
+        synchronized(sessionLock) {
+            val sid = activeSessionId
+            if (expectedSessionId != null && expectedSessionId != sid) return
+            val releases = keyboardMapper.drainReleaseEvents()
+            if (sid == null) return
+            for (ev in releases) {
+                transport.sendInput(sid, ev)
+            }
         }
+    }
+
+    private fun permittedSession(expectedSessionId: String?, control: Boolean = false): String? {
+        val state = _state.value
+        val allowed = if (control) state.canControl else state.canView
+        return state.sessionId?.takeIf { allowed && it == activeSessionId && (expectedSessionId == null || expectedSessionId == it) }
     }
 
     /**
      * Convenience hook allowing Activities or Compose views to forward hardware [KeyEvent]s directly.
      */
     fun handleAndroidKeyEvent(event: KeyEvent): Boolean {
-        if (!_state.value.permission.control || activeSessionId == null) return false
-        return keyboardMapper.handleAndroidKeyEvent(event) { ev -> sendInput(ev) }
+        synchronized(sessionLock) {
+            val sid = permittedSession(null, control = true) ?: return false
+            return keyboardMapper.handleAndroidKeyEvent(event) { ev -> sendInput(ev, sid) }
+        }
     }
 
-    override suspend fun requestForceIdr() {
-        val sid = activeSessionId ?: return
+    override suspend fun requestForceIdr(expectedSessionId: String?) {
+        val sid = permittedSession(expectedSessionId) ?: return
         runCatching { transport.sendControl(sid, ControlAction.forceIdr()) }
     }
 
@@ -277,8 +294,9 @@ class DefaultControllerSessionManager internal constructor(
         codec: String?,
         fps: Int?,
         bitrateKbps: Int?,
+        expectedSessionId: String?,
     ) {
-        val sid = activeSessionId ?: return
+        val sid = permittedSession(expectedSessionId) ?: return
         val action = ControlAction(
             action = ControlAction.ACTION_QUALITY,
             resolution = resolution,
@@ -290,8 +308,10 @@ class DefaultControllerSessionManager internal constructor(
     }
 
     override fun close() {
-        releaseAllInputs()
-        activeSessionId = null
+        synchronized(sessionLock) {
+            releaseAllInputs()
+            activeSessionId = null
+        }
         collectorJobs.forEach { it.cancel() }
         collectorJobs.clear()
         decoder.release()
@@ -300,64 +320,53 @@ class DefaultControllerSessionManager internal constructor(
     private fun startEventCollectors() {
         collectorJobs += scope.launch {
             transport.sessionStates.collect { event ->
-                val sid = activeSessionId ?: return@collect
-                if (event.sessionId != sid) return@collect
                 if (event.role.isNotEmpty() && event.role != SessionStateEvent.ROLE_UI) return@collect
 
-                if (event.isTerminal) {
-                    // Release all pressed keys/buttons before transitioning to terminal state.
-                    releaseAllInputs()
-                    decoder.resetSession()
+                val errorText = event.error?.let {
+                    listOf(it.code, it.message).filter(String::isNotBlank).joinToString(": ").ifEmpty { null }
+                }
+                synchronized(sessionLock) {
+                    if (event.sessionId != activeSessionId) return@collect
+                    _state.update { curr ->
+                        curr.copy(
+                            connectionState = event.state,
+                            transport = event.transport.ifBlank { curr.transport },
+                            remoteAddr = event.addr ?: curr.remoteAddr,
+                            errorMessage = errorText ?: curr.errorMessage.takeUnless {
+                                event.state == SessionStateEvent.STATE_CONNECTED
+                            },
+                            recoverable = event.recoverable,
+                            videoReady = curr.videoReady && !event.isTerminal,
+                        )
+                    }
+                    if (event.isTerminal) {
+                        releaseAllInputs(event.sessionId)
+                        decoder.resetSession()
+                    }
                 }
 
-                _state.update { curr ->
-                    val errMsg = event.error?.let { e ->
-                        when {
-                            e.message.isNotBlank() && e.code.isNotBlank() -> "${e.code}: ${e.message}"
-                            e.message.isNotBlank() -> e.message
-                            e.code.isNotBlank() -> e.code
-                            else -> null
-                        }
-                    } ?: if (event.state == SessionStateEvent.STATE_CONNECTED) null else curr.errorMessage
-
-                    curr.copy(
-                        connectionState = event.state,
-                        transport = event.transport.ifBlank { curr.transport },
-                        remoteAddr = event.addr ?: curr.remoteAddr,
-                        errorMessage = errMsg,
-                        recoverable = event.recoverable,
-                    )
-                }
-
-                if (event.state == SessionStateEvent.STATE_CONNECTED && surfaceAttached) {
-                    requestForceIdr()
+                if (event.state == SessionStateEvent.STATE_CONNECTED && surfaceSessionId == event.sessionId) {
+                    requestForceIdr(event.sessionId)
                 }
             }
         }
 
         collectorJobs += scope.launch {
             transport.sessionPermissions.collect { event ->
-                val sid = activeSessionId ?: return@collect
-                if (event.sessionId != sid) return@collect
-
-                val nextPerm = event.toPermission()
-                if (!nextPerm.control) {
-                    // Permission revoked: release any held remote keys/mouse buttons immediately.
-                    releaseAllInputs()
+                synchronized(sessionLock) {
+                    if (event.sessionId != activeSessionId) return@collect
+                    val nextPerm = event.toPermission()
+                    _state.update { it.copy(permission = nextPerm, videoReady = it.videoReady && nextPerm.view) }
+                    if (!nextPerm.view || !nextPerm.control) releaseAllInputs(event.sessionId)
+                    if (!nextPerm.view) decoder.resetSession()
                 }
-                if (!nextPerm.view) {
-                    decoder.resetSession()
-                }
-                _state.update { curr -> curr.copy(permission = nextPerm) }
             }
         }
 
         collectorJobs += scope.launch {
             transport.sessionStats.collect { stats ->
-                val sid = activeSessionId ?: return@collect
-                if (stats.sessionId != sid) return@collect
-
                 _state.update { curr ->
+                    if (curr.sessionId != stats.sessionId) return@update curr
                     curr.copy(
                         rttMs = stats.rttMs,
                         remoteAddr = stats.addr ?: curr.remoteAddr,
@@ -369,21 +378,28 @@ class DefaultControllerSessionManager internal constructor(
 
         collectorJobs += scope.launch {
             transport.inboundVideoFrames.collect { frame ->
-                if (activeSessionId == null) return@collect
-                decoder.enqueueFrame(frame)
+                synchronized(sessionLock) {
+                    if (activeSessionId != null && _state.value.canView) decoder.enqueueFrame(frame)
+                }
             }
         }
 
         collectorJobs += scope.launch {
             decoder.stats.collect { decStats ->
-                currentScreen = decStats.currentScreen
-                _state.update { curr ->
-                    curr.copy(
-                        videoWidth = decStats.videoWidth,
-                        videoHeight = decStats.videoHeight,
-                        decodeFps = decStats.decodeFps,
-                        codecName = decStats.codecName,
-                    )
+                synchronized(sessionLock) {
+                    val sid = surfaceSessionId ?: return@collect
+                    if (sid != activeSessionId || decoder.stats.value != decStats) return@collect
+                    currentScreen = decStats.currentScreen
+                    _state.update { curr ->
+                        if (!curr.canView) return@update curr
+                        curr.copy(
+                            videoWidth = decStats.videoWidth,
+                            videoHeight = decStats.videoHeight,
+                            decodeFps = decStats.decodeFps,
+                            codecName = decStats.codecName,
+                            videoReady = decStats.videoReady,
+                        )
+                    }
                 }
             }
         }
