@@ -1,0 +1,265 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nyadesk_phone/main.dart';
+import 'package:nyadesk_phone/src/domain/connection_target.dart';
+import 'package:nyadesk_phone/src/native/channel_port.dart';
+import 'package:nyadesk_phone/src/native/nya_app.dart';
+import 'package:nyadesk_phone/src/screens/remote_session.dart';
+import 'package:nyadesk_phone/src/strings.dart';
+
+class FakeNativePort implements NativePort {
+  FakeNativePort({String platform = 'android'})
+    : state = {
+        'platform': platform,
+        'canShare': platform == 'android',
+        'serverOnline': true,
+        'engineRunning': true,
+      };
+
+  final calls = <(String, Object?)>[];
+  final changes = StreamController<Object?>.broadcast(sync: true);
+  final Snapshot state;
+  Completer<Object?>? pendingGet;
+  PlatformException? connectFailure;
+
+  @override
+  Stream<Object?> get events => changes.stream;
+
+  void publish(Snapshot updates) {
+    state.addAll(updates);
+    changes.add({
+      'type': 'state',
+      'state': {...state},
+    });
+  }
+
+  @override
+  Future<Object?> invoke(String method, [Object? arguments]) async {
+    calls.add((method, arguments));
+    switch (method) {
+      case 'getState':
+        return pendingGet?.future ?? {...state};
+      case 'theme':
+      case 'language':
+        publish({method: readMap(arguments)['value']});
+      case 'connect':
+        final failure = connectFailure;
+        if (failure != null) throw failure;
+      case 'disconnect':
+        publish({
+          'controller': const {'state': 'idle'},
+        });
+    }
+    return null;
+  }
+}
+
+Future<NyaApp> start(WidgetTester tester, FakeNativePort port) async {
+  final app = NyaApp(port: port);
+  addTearDown(() async {
+    await tester.pumpWidget(const SizedBox());
+    app.dispose();
+    await port.changes.close();
+  });
+  await tester.pumpWidget(NyaDeskPhone(app: app));
+  await tester.pumpAndSettle();
+  return app;
+}
+
+void main() {
+  test('preserves case-sensitive codes and normalizes grouped device IDs', () {
+    expect(ConnectionTarget.parse('  aB1234  ')?.value, 'aB1234');
+    expect(ConnectionTarget.parse('123-456')?.value, '123456');
+    expect(ConnectionTarget.parse('abc def ghJ')?.value, 'ABCDEFGHJ');
+    expect(ConnectionTarget.parse('ABC DEF GHJ')?.isPairingCode, isFalse);
+    expect(ConnectionTarget.parse('aB1-234'), isNull);
+  });
+
+  test(
+    'uses the latest native event and enforces remote input permission',
+    () async {
+      final port = FakeNativePort()..pendingGet = Completer<Object?>();
+      final app = NyaApp(port: port);
+      addTearDown(() async {
+        app.dispose();
+        await port.changes.close();
+      });
+      final initialized = app.init();
+      port.publish({
+        'controller': {
+          'sessionId': '12',
+          'state': 'connected',
+          'view': true,
+          'control': false,
+        },
+      });
+      port.pendingGet!.complete({
+        'controller': {'state': 'idle'},
+      });
+      await initialized;
+      expect(app.sessionId, '12');
+      expect(app.canView, isTrue);
+      expect(app.hasControl, isFalse);
+      expect(await app.sendText('hello'), isFalse);
+      expect(await app.combo([4]), isFalse);
+      expect(port.calls.map((call) => call.$1), ['getState']);
+      port.publish({
+        'controller': {
+          'sessionId': '12',
+          'state': 'connected',
+          'view': true,
+          'control': true,
+        },
+      });
+      expect(await app.sendText('hello'), isTrue);
+      expect(port.calls.last.$1, 'keyboard');
+      expect(port.calls.last.$2, {'text': 'hello'});
+    },
+  );
+
+  testWidgets(
+    'failed lookup stays on Assist and passes the pairing code unchanged',
+    (tester) async {
+      final port = FakeNativePort()
+        ..connectFailure = PlatformException(code: 'peerOffline');
+      final app = await start(tester, port);
+      await app.connect('aB1234', '', true);
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteSessionPage), findsNothing);
+      expect(find.text('The remote device is unavailable'), findsOneWidget);
+      expect(port.calls.last.$1, 'connect');
+      expect(port.calls.last.$2, {
+        'target': 'aB1234',
+        'password': '',
+        'viewOnly': true,
+      });
+    },
+  );
+
+  testWidgets(
+    'opens one remote route for native authorization and retains terminal retry',
+    (tester) async {
+      final port = FakeNativePort();
+      await start(tester, port);
+      port.publish({
+        'connecting': true,
+        'controller': {'state': 'connecting'},
+      });
+      await tester.pump();
+      expect(find.byType(RemoteSessionPage), findsNothing);
+      const authorization = {'sessionId': '1', 'state': 'authorizing'};
+      port.publish({'controller': authorization});
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+        find.text('The remote device must approve this session.'),
+        findsOneWidget,
+      );
+      port.publish({'controller': authorization});
+      await tester.pump();
+      expect(
+        find.byType(RemoteSessionPage, skipOffstage: false),
+        findsOneWidget,
+      );
+      port.publish({
+        'connecting': false,
+        'controller': {'sessionId': '1', 'state': 'closed'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.widgetWithText(FilledButton, 'Reconnect'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteSessionPage, skipOffstage: false), findsNothing);
+      expect(find.text('Remote assistance'), findsOneWidget);
+    },
+  );
+
+  testWidgets('Android keeps the current pairing code hidden until revealed', (
+    tester,
+  ) async {
+    final port = FakeNativePort();
+    await start(tester, port);
+    port.publish({
+      'pairingCode': 'Ab1234',
+      'host': {'enabled': true, 'capture': true},
+    });
+    await tester.tap(find.text('Share'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ab1234'), findsNothing);
+    await tester.tap(find.byTooltip('Show pairing code'));
+    await tester.pumpAndSettle();
+    expect(find.text('Ab1234'), findsOneWidget);
+    port.publish({'pairingCode': 'Bc1234'});
+    await tester.pumpAndSettle();
+    expect(find.text('Ab1234'), findsNothing);
+    expect(find.text('Bc1234'), findsNothing);
+  });
+
+  testWidgets(
+    'iOS settings have controller controls and update stored appearance and locale',
+    (tester) async {
+      final port = FakeNativePort(platform: 'ios');
+      final app = await start(tester, port);
+      expect(find.text('Share'), findsNothing);
+      expect(
+        tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+        ThemeMode.system,
+      );
+      await tester.tap(find.text('Me'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('Signaling & network'), findsOneWidget);
+      expect(
+        find.text('Privacy & permissions', skipOffstage: false),
+        findsNothing,
+      );
+      expect(
+        find.text('Host video quality', skipOffstage: false),
+        findsNothing,
+      );
+      await app.setTheme('dark');
+      await app.setLanguage('ja');
+      await tester.pumpAndSettle();
+      expect(find.text('設定'), findsOneWidget);
+      expect(port.state['theme'], 'dark');
+      expect(port.state['language'], 'ja');
+      expect(
+        tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+        ThemeMode.dark,
+      );
+      final restarted = NyaApp(port: port);
+      addTearDown(restarted.dispose);
+      await restarted.init();
+      expect(restarted.theme, 'dark');
+      expect(restarted.language, 'ja');
+    },
+  );
+
+  test('resolves the four supported locales', () {
+    for (final (preference, label) in [
+      ('en', 'Settings'),
+      ('zh-Hans', '设置'),
+      ('zh-Hant', '設定'),
+      ('ja', '設定'),
+    ]) {
+      final locale = NyaStrings.localeFor(preference)!;
+      expect(NyaStrings(locale).language, preference);
+      expect(NyaStrings(locale).text('settings'), label);
+      expect(
+        NyaStrings(locale).text('captureExplanation'),
+        isNot('captureExplanation'),
+      );
+    }
+    expect(
+      NyaStrings.resolveLocales([
+        const Locale('zh', 'HK'),
+      ], NyaStrings.supported),
+      NyaStrings.localeFor('zh-Hant'),
+    );
+  });
+}

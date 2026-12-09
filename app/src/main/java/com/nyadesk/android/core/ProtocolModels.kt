@@ -222,6 +222,7 @@ data class ControlAction(
 ) {
     companion object {
         const val ACTION_FORCE_IDR = "force_idr"
+        const val ACTION_QUALITY = "quality"
         const val ACTION_SET_QUALITY = "set_quality"
         const val ACTION_SWITCH_SCREEN = "switch_screen"
         const val ACTION_LOCK_SCREEN = "lock_screen"

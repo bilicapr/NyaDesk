@@ -280,7 +280,7 @@ class DefaultControllerSessionManager internal constructor(
     ) {
         val sid = activeSessionId ?: return
         val action = ControlAction(
-            action = ControlAction.ACTION_SET_QUALITY,
+            action = ControlAction.ACTION_QUALITY,
             resolution = resolution,
             codec = codec,
             fps = fps,

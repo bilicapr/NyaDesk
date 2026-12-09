@@ -1,6 +1,5 @@
 package com.nyadesk.android.ui.viewmodel
 
-import androidx.compose.runtime.Immutable
 import com.nyadesk.android.core.ControllerSessionState
 import com.nyadesk.android.core.DeviceInfo
 import com.nyadesk.android.core.HostSessionState
@@ -11,7 +10,6 @@ import com.nyadesk.android.domain.devices.TargetInputKind
 import com.nyadesk.android.domain.devices.classifyTargetInput
 import com.nyadesk.android.domain.devices.formatDeviceId
 
-@Immutable
 data class SettingsFormState(
     val serverUrl: String = "",
     val stunServersText: String = "",
@@ -44,7 +42,6 @@ data class SettingsFormState(
     }
 }
 
-@Immutable
 data class NyaDeskUiState(
     val engineRunning: Boolean = false,
     val serverOnline: Boolean = false,

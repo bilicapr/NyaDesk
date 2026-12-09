@@ -106,7 +106,7 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
     /**
      * Binds this view to [controller], wiring Surface lifecycle, video size, touch mode,
-     * and input forwarding. Safe to call repeatedly from Compose `AndroidView.update`.
+     * and input forwarding. Rebinding the same controller keeps the current surface.
      */
     fun bind(controller: ControllerSessionManager) {
         if (boundController === controller) return
@@ -117,7 +117,7 @@ class RemoteSurfaceView @JvmOverloads constructor(
         val state = controller.state.value
         setVideoSize(state.videoWidth, state.videoHeight)
         setTouchMode(state.touchMode)
-        setControlEnabled(state.permission.control)
+        setControlEnabled(state.isConnected && state.permission.view && state.permission.control)
 
         if (surfaceReady && surfaceView.holder.surface?.isValid == true) {
             controller.attachSurface(surfaceView.holder.surface)

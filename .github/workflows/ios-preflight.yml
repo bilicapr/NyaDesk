@@ -1,10 +1,18 @@
-name: iOS bridge preflight
+name: iOS Flutter build
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
+      - 'flutter/**'
+      - 'ios/**'
+      - 'scripts/build-ios-net.sh'
+      - 'app/src/main/cpp/include/nyadesk_net.h'
+      - '.github/workflows/ios-preflight.yml'
+  pull_request:
+    paths:
+      - 'flutter/**'
       - 'ios/**'
       - 'scripts/build-ios-net.sh'
       - 'app/src/main/cpp/include/nyadesk_net.h'
@@ -16,7 +24,7 @@ permissions:
 jobs:
   ios-bridge:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - name: Check out integration files
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -48,12 +56,64 @@ jobs:
       - name: Build device and simulator archives; link Swift smoke probe
         shell: bash
         env:
-          DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
           GO_NET_DIR: ${{ github.workspace }}/engine-source/net
         run: |
           xcodebuild -version
           go version
           bash scripts/build-ios-net.sh
+
+      - name: Check out Flutter 3.44.4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: flutter/flutter
+          ref: refs/tags/3.44.4
+          path: flutter-sdk
+          persist-credentials: false
+
+      - name: Set up Flutter
+        shell: bash
+        run: |
+          test "$(git -C flutter-sdk rev-parse HEAD)" = ad70ec4617166f1c38e5d2bfd388af71fda14f06
+          echo "$GITHUB_WORKSPACE/flutter-sdk/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/flutter-sdk/bin/flutter" precache --ios
+
+      - name: Analyze and test the shared interface
+        working-directory: flutter
+        shell: bash
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Build the simulator app
+        working-directory: flutter
+        shell: bash
+        run: |
+          flutter build ios --simulator --debug --no-pub
+
+      - name: Run the native iOS tests
+        working-directory: flutter
+        shell: bash
+        run: |
+          simulator=$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          runtimes = json.load(sys.stdin)["devices"]
+          for runtime, devices in reversed(runtimes.items()):
+              if ".iOS-" in runtime:
+                  for device in devices:
+                      if device["isAvailable"] and device["name"].startswith("iPhone"):
+                          print(device["udid"])
+                          sys.exit(0)
+          sys.exit("No available iPhone simulator")
+          ')
+          xcrun simctl bootstatus "$simulator" -b
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Debug \
+            -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO test
+
+      - name: Build the unsigned device app
+        working-directory: flutter
+        shell: bash
+        run: flutter build ios --debug --no-codesign --no-pub
 
       - name: Upload unsigned XCFramework for development
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
