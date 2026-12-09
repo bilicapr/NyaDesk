@@ -19,7 +19,146 @@
 #include <QStackedWidget>
 #include <QVBoxLayout>
 
+#include <optional>
+
 using namespace PageWidgets;
+
+namespace {
+const auto kClientLock = QStringLiteral("security/client_lock");
+const auto kLockHash = QStringLiteral("security/lock_hash");
+const auto kLockOnAssist = QStringLiteral("security/lock_on_assist");
+const auto kLockOnMinimize = QStringLiteral("security/lock_on_minimize");
+
+QString hashPassword(const QString &password) {
+    return QString::fromLatin1(
+        QCryptographicHash::hash(password.toUtf8(), QCryptographicHash::Sha256).toHex());
+}
+
+QLineEdit *addPasswordField(FramelessDialog &dialog, const char *placeholder) {
+    auto *field = new QLineEdit(&dialog);
+    I18n::bind(field, &QLineEdit::setPlaceholderText, placeholder);
+    I18n::bind(field, &QWidget::setAccessibleName, placeholder);
+    field->setEchoMode(QLineEdit::Password);
+    field->setFixedHeight(34);
+    dialog.bodyLayout()->addWidget(field);
+    return field;
+}
+
+QLabel *addPasswordError(FramelessDialog &dialog) {
+    auto *error = new QLabel(&dialog);
+    error->setObjectName(QStringLiteral("errorLabel"));
+    error->setWordWrap(true);
+    error->hide();
+    dialog.bodyLayout()->addWidget(error);
+    return error;
+}
+
+QHBoxLayout *addPasswordButtons(FramelessDialog &dialog, const char *action) {
+    auto *buttons = new QHBoxLayout();
+    buttons->addStretch();
+    auto *cancel = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "取消"), &dialog);
+    cancel->setObjectName(QStringLiteral("outlineBtn"));
+    cancel->setMinimumSize(76, 32);
+    QObject::connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+    buttons->addWidget(cancel);
+    auto *submit = I18n::make<QPushButton>(action, &dialog);
+    submit->setObjectName(QStringLiteral("primary"));
+    submit->setMinimumSize(76, 32);
+    submit->setDefault(true);
+    buttons->addWidget(submit);
+    dialog.bodyLayout()->addLayout(buttons);
+    return buttons;
+}
+
+bool verifyExistingPassword(QWidget *parent, const QString &expectedHash) {
+    if (expectedHash.isEmpty())
+        return true;
+
+    FramelessDialog dialog(parent);
+    I18n::bind(&dialog, &QWidget::setWindowTitle, QT_TRANSLATE_NOOP("NyaDesk", "验证安全密码"));
+    dialog.setFixedWidth(360);
+    dialog.bodyLayout()->setContentsMargins(24, 20, 24, 20);
+    dialog.bodyLayout()->setSpacing(10);
+    auto *password = addPasswordField(dialog, QT_TRANSLATE_NOOP("NyaDesk", "输入当前安全密码"));
+    auto *error = addPasswordError(dialog);
+    addPasswordButtons(dialog, QT_TRANSLATE_NOOP("NyaDesk", "确认"));
+    auto *submit = dialog.findChild<QPushButton *>(QStringLiteral("primary"));
+    QObject::connect(submit, &QPushButton::clicked, &dialog, [&] {
+        if (hashPassword(password->text()) == expectedHash) {
+            dialog.accept();
+            return;
+        }
+        error->setText(I18n::tr("安全密码不正确"));
+        error->show();
+        password->selectAll();
+        password->setFocus();
+    });
+    password->setFocus();
+    return dialog.exec() == QDialog::Accepted;
+}
+
+std::optional<QString> promptLockPassword(QWidget *parent, bool hasPassword) {
+    FramelessDialog dialog(parent);
+    I18n::bind(&dialog, &QWidget::setWindowTitle, QT_TRANSLATE_NOOP("NyaDesk", "设置安全密码"));
+    dialog.setFixedWidth(360);
+    auto *layout = dialog.bodyLayout();
+    layout->setContentsMargins(24, 20, 24, 20);
+    layout->setSpacing(10);
+    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "用于锁定与解锁 NyaDesk 客户端设置"),
+                               &dialog));
+    auto *password = addPasswordField(
+        dialog, QT_TRANSLATE_NOOP("NyaDesk", "输入新安全密码（至少 4 位）"));
+    auto *confirmation = addPasswordField(dialog, QT_TRANSLATE_NOOP("NyaDesk", "再次确认安全密码"));
+    auto *error = addPasswordError(dialog);
+    auto *buttons = addPasswordButtons(dialog, QT_TRANSLATE_NOOP("NyaDesk", "保存"));
+    auto *submit = dialog.findChild<QPushButton *>(QStringLiteral("primary"));
+    std::optional<QString> newHash;
+    QObject::connect(submit, &QPushButton::clicked, &dialog, [&] {
+        const QString value = password->text();
+        if (value.size() < 4) {
+            error->setText(I18n::tr("安全密码至少需要 4 位字符"));
+        } else if (value != confirmation->text()) {
+            error->setText(I18n::tr("两次输入的密码不一致"));
+        } else {
+            newHash = hashPassword(value);
+            dialog.accept();
+            return;
+        }
+        error->show();
+    });
+    if (hasPassword) {
+        auto *remove = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "移除安全密码"), &dialog);
+        remove->setObjectName(QStringLiteral("outlineBtn"));
+        remove->setMinimumHeight(32);
+        buttons->insertWidget(0, remove);
+        QObject::connect(remove, &QPushButton::clicked, &dialog, [&] {
+            newHash = QString();
+            dialog.accept();
+        });
+    }
+    password->setFocus();
+    dialog.exec();
+    return newHash;
+}
+} // namespace
+
+bool ClientLock::enabledFor(Trigger trigger) {
+    const QSettings store;
+    const auto &key = trigger == Trigger::Minimize ? kLockOnMinimize : kLockOnAssist;
+    return store.value(kClientLock, false).toBool() && store.value(key, false).toBool() &&
+           !store.value(kLockHash).toString().isEmpty();
+}
+
+bool ClientLock::matchesPassword(const QString &password) {
+    const QString expected = QSettings().value(kLockHash).toString();
+    return !expected.isEmpty() && hashPassword(password) == expected;
+}
+
+bool ClientLock::authorizeSettings(QWidget *parent) {
+    const QSettings store;
+    return !store.value(kClientLock, false).toBool() ||
+           verifyExistingPassword(parent, store.value(kLockHash).toString());
+}
 
 void SettingsPage::buildSecurityTab() {
     QSettings store;
@@ -124,7 +263,7 @@ void SettingsPage::buildSecurityTab() {
         cl->setContentsMargins(0, 0, 0, 0);
         cl->setSpacing(0);
 
-        const bool lockOn = store.value(QStringLiteral("security/client_lock"), false).toBool();
+        const bool lockOn = store.value(kClientLock, false).toBool();
         auto *swCtrl = makeSwitchControl(card, &m_clientLock, lockOn);
         cl->addWidget(makeSettingsRow(
             card, QStringLiteral("lock"), QT_TRANSLATE_NOOP("NyaDesk", "客户端锁定"),
@@ -136,7 +275,7 @@ void SettingsPage::buildSecurityTab() {
         dl->setSpacing(0);
 
         dl->addWidget(makeSeparator(m_lockDetails));
-        const bool hasPwd = !store.value(QStringLiteral("security/lock_hash")).toString().isEmpty();
+        const bool hasPwd = !store.value(kLockHash).toString().isEmpty();
         m_lockPwdBtn = new QPushButton(
             hasPwd ? I18n::tr("修改") : I18n::tr("设置"), m_lockDetails);
         m_lockPwdBtn->setObjectName(QStringLiteral("outlineBtn"));
@@ -148,10 +287,9 @@ void SettingsPage::buildSecurityTab() {
 
         dl->addWidget(makeSeparator(m_lockDetails));
         auto *assistSw = makeSwitchControl(
-            m_lockDetails, &m_lockOnAssist,
-            store.value(QStringLiteral("security/lock_on_assist"), false).toBool());
-        connect(m_lockOnAssist, &QAbstractButton::toggled, this, [](bool checked) {
-            QSettings().setValue(QStringLiteral("security/lock_on_assist"), checked);
+            m_lockDetails, &m_lockOnAssist, store.value(kLockOnAssist, false).toBool());
+        connect(m_lockOnAssist, &QAbstractButton::toggled, this, [this](bool checked) {
+            setLockOption(m_lockOnAssist, kLockOnAssist, checked);
         });
         dl->addWidget(makeSettingsRow(
             m_lockDetails, {}, QT_TRANSLATE_NOOP("NyaDesk", "远程协助本设备期间，自动锁定客户端"),
@@ -159,10 +297,9 @@ void SettingsPage::buildSecurityTab() {
 
         dl->addWidget(makeSeparator(m_lockDetails));
         auto *minSw = makeSwitchControl(
-            m_lockDetails, &m_lockOnMinimize,
-            store.value(QStringLiteral("security/lock_on_minimize"), false).toBool());
-        connect(m_lockOnMinimize, &QAbstractButton::toggled, this, [](bool checked) {
-            QSettings().setValue(QStringLiteral("security/lock_on_minimize"), checked);
+            m_lockDetails, &m_lockOnMinimize, store.value(kLockOnMinimize, false).toBool());
+        connect(m_lockOnMinimize, &QAbstractButton::toggled, this, [this](bool checked) {
+            setLockOption(m_lockOnMinimize, kLockOnMinimize, checked);
         });
         dl->addWidget(makeSettingsRow(m_lockDetails, {}, QT_TRANSLATE_NOOP("NyaDesk", "最小化时自动锁定客户端"),
                                       {}, minSw, true));
@@ -171,8 +308,7 @@ void SettingsPage::buildSecurityTab() {
         cl->addWidget(m_lockDetails);
 
         connect(m_clientLock, &QAbstractButton::toggled, this, [this](bool checked) {
-            QSettings().setValue(QStringLiteral("security/client_lock"), checked);
-            m_lockDetails->setVisible(checked);
+            setLockOption(m_clientLock, kClientLock, checked);
         });
 
         secLayout->addWidget(card);
@@ -261,68 +397,54 @@ void SettingsPage::openCustomCodeDialog() {
         emit pairingPolicyChanged(m_refresh, m_mode, m_customCodeValue);
 }
 
+void SettingsPage::setLockOption(SwitchButton *control, const QString &key, bool checked) {
+    QSettings store;
+    const bool previous = store.value(key, false).toBool();
+    if (checked == previous)
+        return;
+    setSwitchCheckedSilent(control, previous);
+
+    const QString oldHash = store.value(kLockHash).toString();
+    if (!verifyExistingPassword(this, oldHash))
+        return;
+    std::optional<QString> newHash;
+    if (checked && oldHash.isEmpty()) {
+        newHash = promptLockPassword(this, false);
+        if (!newHash)
+            return;
+    }
+    if (store.value(kLockHash).toString() != oldHash)
+        return;
+    if (newHash)
+        store.setValue(kLockHash, *newHash);
+    store.setValue(key, checked);
+    refreshLockControls();
+}
+
+void SettingsPage::refreshLockControls() {
+    const QSettings store;
+    const bool enabled = store.value(kClientLock, false).toBool();
+    setSwitchCheckedSilent(m_clientLock, enabled);
+    setSwitchCheckedSilent(m_lockOnAssist, store.value(kLockOnAssist, false).toBool());
+    setSwitchCheckedSilent(m_lockOnMinimize, store.value(kLockOnMinimize, false).toBool());
+    m_lockDetails->setVisible(enabled);
+    m_lockPwdBtn->setText(store.value(kLockHash).toString().isEmpty() ? I18n::tr("设置")
+                                                                     : I18n::tr("修改"));
+}
+
 void SettingsPage::openLockPasswordDialog() {
-    FramelessDialog dialog(this);
-    I18n::bind(&dialog, &QWidget::setWindowTitle, QT_TRANSLATE_NOOP("NyaDesk", "设置安全密码"));
-    dialog.setModal(true);
-    dialog.setFixedWidth(360);
-
-    auto *layout = dialog.bodyLayout();
-    layout->setContentsMargins(24, 20, 24, 20);
-    layout->setSpacing(10);
-    layout->addWidget(makeHint(QT_TRANSLATE_NOOP("NyaDesk", "用于锁定与解锁 NyaDesk 客户端设置"), &dialog));
-
-    auto *pwd1 = new QLineEdit(&dialog);
-    I18n::bind(pwd1, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "输入新安全密码（至少 4 位）"));
-    pwd1->setEchoMode(QLineEdit::Password);
-    pwd1->setFixedHeight(34);
-    layout->addWidget(pwd1);
-
-    auto *pwd2 = new QLineEdit(&dialog);
-    I18n::bind(pwd2, &QLineEdit::setPlaceholderText, QT_TRANSLATE_NOOP("NyaDesk", "再次确认安全密码"));
-    pwd2->setEchoMode(QLineEdit::Password);
-    pwd2->setFixedHeight(34);
-    layout->addWidget(pwd2);
-
-    auto *errLbl = new QLabel(&dialog);
-    errLbl->setObjectName(QStringLiteral("errorLabel"));
-    errLbl->setWordWrap(true);
-    errLbl->hide();
-    layout->addWidget(errLbl);
-
-    layout->addSpacing(6);
-    auto *btnRow = new QHBoxLayout();
-    btnRow->addStretch();
-    auto *cancelBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "取消"), &dialog);
-    cancelBtn->setObjectName(QStringLiteral("outlineBtn"));
-    cancelBtn->setMinimumSize(76, 32);
-    connect(cancelBtn, &QPushButton::clicked, &dialog, &QDialog::reject);
-    btnRow->addWidget(cancelBtn);
-    auto *okBtn = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "保存"), &dialog);
-    okBtn->setObjectName(QStringLiteral("primary"));
-    okBtn->setMinimumSize(76, 32);
-    okBtn->setDefault(true);
-    connect(okBtn, &QPushButton::clicked, &dialog, [&] {
-        const QString a = pwd1->text();
-        const QString b = pwd2->text();
-        if (a.size() < 4) {
-            errLbl->setText(I18n::tr("安全密码至少需要 4 位字符"));
-            errLbl->show();
-            return;
-        }
-        if (a != b) {
-            errLbl->setText(I18n::tr("两次输入的密码不一致"));
-            errLbl->show();
-            return;
-        }
-        const QByteArray hash =
-            QCryptographicHash::hash(a.toUtf8(), QCryptographicHash::Sha256).toHex();
-        QSettings().setValue(QStringLiteral("security/lock_hash"), QString::fromLatin1(hash));
-        if (m_lockPwdBtn)
-            m_lockPwdBtn->setText(I18n::tr("修改"));
-        dialog.accept();
-    });
-    btnRow->addWidget(okBtn);
-    layout->addLayout(btnRow);
-    dialog.exec();
+    QSettings store;
+    const QString oldHash = store.value(kLockHash).toString();
+    if (!verifyExistingPassword(this, oldHash))
+        return;
+    const auto newHash = promptLockPassword(this, !oldHash.isEmpty());
+    if (!newHash || store.value(kLockHash).toString() != oldHash)
+        return;
+    if (newHash->isEmpty()) {
+        store.setValue(kClientLock, false);
+        store.remove(kLockHash);
+    } else {
+        store.setValue(kLockHash, *newHash);
+    }
+    refreshLockControls();
 }

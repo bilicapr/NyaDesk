@@ -1405,5 +1405,49 @@
             <source>开启后，新建 P2P 连接可能绕过 TUN，并向对端公开实际出口 IP。</source>
             <translation>開啟後，新的 P2P 連線可能繞過 TUN，並向對方公開實際對外 IP。</translation>
         </message>
+        <message>
+            <source>客户端已锁定</source>
+            <translation>客戶端已鎖定</translation>
+        </message>
+        <message>
+            <source>输入安全密码</source>
+            <translation>輸入安全密碼</translation>
+        </message>
+        <message>
+            <source>解锁</source>
+            <translation>解鎖</translation>
+        </message>
+        <message>
+            <source>远程协助结束后，仍需输入安全密码解锁客户端</source>
+            <translation>遠端協助結束後，仍須輸入安全密碼解鎖客戶端</translation>
+        </message>
+        <message>
+            <source>远程协助期间，客户端已锁定，会话结束后自动解锁</source>
+            <translation>遠端協助期間，客戶端已鎖定，連線結束後會自動解鎖</translation>
+        </message>
+        <message>
+            <source>输入安全密码以解锁客户端</source>
+            <translation>輸入安全密碼以解鎖客戶端</translation>
+        </message>
+        <message>
+            <source>安全密码不正确</source>
+            <translation>安全密碼不正確</translation>
+        </message>
+        <message>
+            <source>验证安全密码</source>
+            <translation>驗證安全密碼</translation>
+        </message>
+        <message>
+            <source>输入当前安全密码</source>
+            <translation>輸入目前的安全密碼</translation>
+        </message>
+        <message>
+            <source>确认</source>
+            <translation>確認</translation>
+        </message>
+        <message>
+            <source>移除安全密码</source>
+            <translation>移除安全密碼</translation>
+        </message>
     </context>
 </TS>

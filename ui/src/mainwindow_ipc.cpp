@@ -5,6 +5,7 @@
 #include <QStringList>
 #include <QTimer>
 
+#include "assistpage.h"
 #include "netclient.h"
 #include "pages.h"
 #include "preferences.h"
@@ -22,6 +23,8 @@ void MainWindow::setupDaemonConnection() {
 
     connect(m_assist, &AssistPage::pairingRequested, this, [this] {
         if (!m_net->isConnected()) {
+            if (AssistPairing::clearIfExpired(*m_assist))
+                m_pairCode.clear();
             appendLog(I18n::tr("守护进程未连接，操作已忽略。"));
             return;
         }
@@ -163,10 +166,7 @@ void MainWindow::onPolicyChanged(bool autoAccept) {
         appendLog(I18n::tr("守护进程未连接，策略未保存。"));
         return;
     }
-    // The assist page no longer offers a view-only mode, so control is always
-    // granted alongside an accepted session.
-    QJsonObject params{{QStringLiteral("auto_accept"), autoAccept},
-                       {QStringLiteral("allow_control"), true}};
+    QJsonObject params{{QStringLiteral("auto_accept"), autoAccept}};
     const QString id = m_net->sendRequest(QStringLiteral("settings.update"), params);
     m_pending.insert(id, QStringLiteral("policy.update"));
     appendLog(I18n::tr("本机被控策略已更新：%1")
@@ -192,6 +192,8 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         const QString message = logRequestError(error);
         if (kind == QLatin1String("quality.save"))
             m_settings->setSaveResult(false, message);
+        if (kind == QLatin1String("pairing.create") && AssistPairing::clearIfExpired(*m_assist))
+            m_pairCode.clear();
         return;
     }
 
@@ -203,19 +205,6 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         const bool online =
             result.value(QStringLiteral("server_connected")).toBool();
         const bool autoAccept = result.value(QStringLiteral("auto_accept")).toBool();
-        bool allowControl = result.value(QStringLiteral("allow_control")).toBool();
-        // The assist page dropped the view-only switch, so an older settings
-        // file that still says false would leave the daemon in a mode the UI
-        // can no longer change back.
-        if (!allowControl) {
-            allowControl = true;
-            if (m_net->isConnected()) {
-                const QString id = m_net->sendRequest(
-                    QStringLiteral("settings.update"),
-                    QJsonObject{{QStringLiteral("allow_control"), true}});
-                m_pending.insert(id, QStringLiteral("policy.update"));
-            }
-        }
         const QString pairRefresh = result.value(QStringLiteral("pairing_refresh")).toString();
         const QString pairMode = result.value(QStringLiteral("pairing_mode")).toString();
         const QString pairCustom = result.value(QStringLiteral("pairing_custom_code")).toString();
@@ -224,9 +213,9 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         m_assist->setPairingPolicy(pairRefresh, pairMode, pairCustom);
         m_settings->setPolicy(autoAccept);
         m_settings->setPairingPolicy(pairRefresh, pairMode, pairCustom);
-        const QString pairCode = result.value(QStringLiteral("pairing_code")).toString();
-        m_pairCode = pairCode;
-        m_assist->setPairingCode(pairCode);
+        m_pairCode = AssistPairing::setCode(*m_assist,
+            result.value(QStringLiteral("pairing_code")).toString(),
+            result.value(QStringLiteral("pairing_expires_at")).toInteger());
         setSignalingBadge(online, !online);
         QStringList stun;
         for (const auto &value : result.value(QStringLiteral("stun")).toArray())
@@ -242,9 +231,11 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
     }
 
     if (kind == QLatin1String("pairing.create")) {
-        m_pairCode = result.value(QStringLiteral("code")).toString();
-        m_assist->setPairingCode(m_pairCode);
-        appendLog(I18n::tr("已刷新配对码。"));
+        m_pairCode = AssistPairing::setCode(*m_assist,
+            result.value(QStringLiteral("code")).toString(),
+            result.value(QStringLiteral("expires_at")).toInteger());
+        if (!m_pairCode.isEmpty())
+            appendLog(I18n::tr("已刷新配对码。"));
         return;
     }
 
@@ -261,14 +252,13 @@ void MainWindow::onEvent(const QString &event, const QJsonObject &data) {
     }
 
     if (event == QLatin1String("pairing.updated")) {
-        const QString code = data.value(QStringLiteral("code")).toString();
-        // The daemon also sends this event when it renews the same code.
-        if (code != m_pairCode) {
-            m_pairCode = code;
-            m_assist->setPairingCode(code);
-            if (!code.isEmpty())
-                appendLog(I18n::tr("配对码已自动更新。"));
-        }
+        const QString previousCode = m_pairCode;
+        // A renewal can extend the deadline without changing the code.
+        m_pairCode = AssistPairing::setCode(*m_assist,
+            data.value(QStringLiteral("code")).toString(),
+            data.value(QStringLiteral("expires_at")).toInteger());
+        if (!m_pairCode.isEmpty() && m_pairCode != previousCode)
+            appendLog(I18n::tr("配对码已自动更新。"));
         return;
     }
 

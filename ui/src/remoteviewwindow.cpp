@@ -29,6 +29,8 @@
 #include "icons.h"
 #include "netclient.h"
 #include "remoteview.h"
+#include "remoteview_p.h"
+#include "screenshot_path.h"
 
 namespace {
 
@@ -222,28 +224,32 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     connect(m_menu, &ControlCenterMenu::screenSelected, this, &RemoteViewWindow::selectScreen);
     connect(m_menu, &ControlCenterMenu::nextScreenRequested, this, &RemoteViewWindow::selectNextScreen);
     connect(m_menu, &ControlCenterMenu::qualityChanged, this,
-            [this](const QString &preset, const QString &res, int fps, int kbps,
-                   const QString &codec) {
+            [this](const QString &preset, const QString &res, int fps, int kbps) {
                 m_state.qualityPreset = preset;
                 m_state.resolution = res;
                 m_state.fps = fps;
                 m_state.bitrateKbps = kbps;
-                m_state.codec = codec;
                 m_menu->setState(m_state);
                 m_view->setQualityTag(preset == QLatin1String("auto") ? QStringLiteral("auto")
                                                                       : preset);
                 sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("quality")},
                                         {QStringLiteral("resolution"), res},
                                         {QStringLiteral("fps"), fps},
-                                        {QStringLiteral("bitrate_kbps"), kbps},
-                                        {QStringLiteral("codec"), codec}});
+                                        {QStringLiteral("bitrate_kbps"), kbps}});
                 showToast(I18n::tr("画质已切换：%1 · %2 fps · %3 Mbps · %4")
                               .arg(res.toUpper())
                               .arg(fps)
                               .arg(kbps / 1000)
-                              .arg(codec == QLatin1String("hevc") ? QStringLiteral("H.265")
-                                                                  : QStringLiteral("H.264")));
+                              .arg(RemoteViewDetail::codecLabel(m_view->decodedCodecId())));
             });
+    connect(m_menu, &ControlCenterMenu::videoCodecRequested, this, [this](int codecId) {
+        const bool hevc = codecId == NYADESK_CODEC_HEVC;
+        if (hevc && !m_state.hevcAvailable)
+            return;
+        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("quality")},
+                                {QStringLiteral("codec"),
+                                 hevc ? QStringLiteral("hevc") : QStringLiteral("h264")}});
+    });
     connect(m_menu, &ControlCenterMenu::scaleModeChanged, this,
             [this](RemoteView::ScaleMode mode) {
                 m_state.scaleMode = mode;
@@ -269,6 +275,10 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         updateMuteIcon();
     });
     connect(m_menu, &ControlCenterMenu::lockOnDisconnectToggled, this, [this](bool enabled) {
+        if (!hasEffectiveControl()) {
+            m_menu->setState(m_state);
+            return;
+        }
         m_state.lockOnDisconnect = enabled;
         m_menu->setState(m_state);
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_on_disconnect")},
@@ -277,6 +287,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                           : I18n::tr("已关闭：远程结束后自动锁屏"));
     });
     connect(m_menu, &ControlCenterMenu::lockScreenNowRequested, this, [this] {
+        if (!hasEffectiveControl())
+            return;
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_screen")}});
         showToast(I18n::tr("已向被控端发送锁屏指令"));
     });
@@ -287,6 +299,10 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                           : I18n::tr("已关闭被控端静音运行"));
     });
     connect(m_menu, &ControlCenterMenu::privacyModeChanged, this, [this](const QString &mode) {
+        if (!hasEffectiveControl()) {
+            m_menu->setState(m_state);
+            return;
+        }
         m_state.privacyMode = mode;
         m_menu->setState(m_state);
         const bool off = (mode == QLatin1String("monitor_off"));
@@ -304,6 +320,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
     connect(m_menu, &ControlCenterMenu::clipboardSyncToggled, this, [this](bool enabled) {
         m_state.clipboardSync = enabled;
+        sendClipboardSyncIntent();
         m_menu->setState(m_state);
         showToast(enabled ? I18n::tr("已开启双向剪贴板同步")
                           : I18n::tr("已关闭双向剪贴板同步"));
@@ -332,9 +349,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         if (dir.isEmpty())
             dir = QDir::homePath();
         QDir().mkpath(dir);
-        const QString file =
-            QDir(dir).filePath(QStringLiteral("NyaDesk_%1.png")
-                                   .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss"))));
+        const QString file = allocateScreenshotPath(dir);
         m_view->saveScreenshotAsync(file);
     });
     connect(m_view, &RemoteView::screenshotSaved, this,
@@ -343,11 +358,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
                              : I18n::tr("截屏失败"));
             });
     connect(m_menu, &ControlCenterMenu::viewOnlyToggled, this, [this](bool enabled) {
-        m_state.viewOnly = enabled;
-        m_view->setControlEnabled(!m_sessionEnded && m_viewAllowed && !enabled && m_controlAllowed);
-        m_menu->setState(m_state);
-        showToast(enabled ? I18n::tr("已进入观看模式（键鼠输入已暂停）")
-                          : I18n::tr("已恢复远程控制"));
+        setViewOnly(enabled);
     });
     connect(m_menu, &ControlCenterMenu::refreshFrameRequested, this, [this] {
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("force_idr")}});
@@ -498,11 +509,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         toggleMiniWindow(!m_state.miniWindow);
     });
     connect(m_view, &RemoteView::viewOnlyShortcut, this, [this] {
-        m_state.viewOnly = !m_state.viewOnly;
-        m_view->setControlEnabled(!m_sessionEnded && m_viewAllowed && !m_state.viewOnly && m_controlAllowed);
-        m_menu->setState(m_state);
-        showToast(m_state.viewOnly ? I18n::tr("已进入观看模式")
-                                   : I18n::tr("已恢复远程控制"));
+        setViewOnly(!m_state.viewOnly);
     });
     connect(m_view, &RemoteView::toggleFloatBallShortcut, this, [this] {
         m_state.hideFloatBallInFullscreen = !m_state.hideFloatBallInFullscreen;
@@ -579,6 +586,45 @@ void RemoteViewWindow::sendControl(const QJsonObject &params) {
         m_net->sendSessionControl(m_sessionId, params);
 }
 
+bool RemoteViewWindow::hasControlGrant() const {
+    return !m_sessionEnded && m_viewAllowed && m_controlAllowed;
+}
+
+bool RemoteViewWindow::hasEffectiveControl() const {
+    return hasControlGrant() && !m_state.viewOnly;
+}
+
+void RemoteViewWindow::sendClipboardSyncIntent() {
+    const bool enabled = m_state.clipboardSync && hasEffectiveControl();
+    sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("clipboard_sync")},
+                            {QStringLiteral("enabled"), enabled}});
+}
+
+void RemoteViewWindow::setViewOnly(bool enabled) {
+    if (m_state.viewOnly == enabled)
+        return;
+
+    if (enabled) {
+        // Queue revocations before changing local state or accepting further clipboard changes.
+        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("clipboard_sync")},
+                                {QStringLiteral("enabled"), false}});
+        if (hasControlGrant() && m_state.lockOnDisconnect) {
+            sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_on_disconnect")},
+                                    {QStringLiteral("enabled"), false}});
+        }
+        m_state.lockOnDisconnect = false;
+    }
+
+    m_state.viewOnly = enabled;
+    m_state.hostControlAllowed = hasEffectiveControl();
+    m_view->setControlEnabled(m_state.hostControlAllowed);
+    m_menu->setState(m_state);
+    if (!enabled)
+        sendClipboardSyncIntent();
+    showToast(enabled ? I18n::tr("已进入观看模式（键鼠输入已暂停）")
+                      : I18n::tr("已恢复远程控制"));
+}
+
 void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
     if (m_sessionEnded)
         return;
@@ -592,7 +638,7 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
         return;
     }
     if (action == QLatin1String("clipboard")) {
-        if (!isActiveWindow() || !m_state.clipboardSync || !m_controlAllowed || m_state.viewOnly)
+        if (!canSyncClipboard())
             return;
         const QString text = data.value(QStringLiteral("text")).toString();
         const QByteArray utf8 = text.toUtf8();
@@ -636,12 +682,22 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
 }
 
 void RemoteViewWindow::setPermission(bool view, bool control) {
+    const bool hadEffectiveControl = hasEffectiveControl();
+    const bool hasNewControlGrant = view && control && !m_sessionEnded;
+    if (hadEffectiveControl && !hasNewControlGrant) {
+        sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("clipboard_sync")},
+                                {QStringLiteral("enabled"), false}});
+    }
     m_viewAllowed = view;
     m_controlAllowed = control;
-    m_view->setControlEnabled(!m_sessionEnded && view && control && !m_state.viewOnly);
+    m_state.hostControlAllowed = hasEffectiveControl();
+    m_view->setControlEnabled(m_state.hostControlAllowed);
     m_screenTabs->setEnabled(!m_sessionEnded && view);
+    m_menu->setState(m_state);
     if (!view)
         m_view->clear();
+    if (!hadEffectiveControl && hasEffectiveControl())
+        sendClipboardSyncIntent();
 }
 
 void RemoteViewWindow::setStatus(double rttMs, const QString &addr, const QString &transport) {
@@ -659,6 +715,8 @@ void RemoteViewWindow::setStatus(double rttMs, const QString &addr, const QStrin
 
 void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     m_sessionEnded = true;
+    m_state.hostControlAllowed = false;
+    m_menu->setState(m_state);
     detachVideoSink();
     m_screenTabs->setEnabled(false);
     m_screenSwitchTimer.stop();
@@ -790,11 +848,14 @@ void RemoteViewWindow::updateMuteIcon() {
         QColor(0x4e, 0x59, 0x69), 15));
 }
 
+bool RemoteViewWindow::canSyncClipboard() const {
+    return !m_sessionEnded && m_state.clipboardSync && m_viewAllowed && m_controlAllowed &&
+           !m_state.viewOnly && isActiveWindow();
+}
+
 void RemoteViewWindow::onLocalClipboardChanged() {
-    if (m_sessionEnded || !m_state.clipboardSync || !m_controlAllowed || m_state.viewOnly ||
-        !isActiveWindow()) {
+    if (!canSyncClipboard())
         return;
-    }
     QClipboard *cb = QGuiApplication::clipboard();
     if (!cb)
         return;
@@ -806,7 +867,7 @@ void RemoteViewWindow::onLocalClipboardChanged() {
     if (utf8.isEmpty() || utf8.size() > 65536)
         return;
     const QByteArray hash = QCryptographicHash::hash(utf8, QCryptographicHash::Sha256);
-    if (hash == m_lastClipboardHash)
+    if (hash == m_lastClipboardHash || !canSyncClipboard())
         return;
     m_lastClipboardHash = hash;
     sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("clipboard")},
@@ -826,8 +887,15 @@ bool RemoteViewWindow::event(QEvent *e) {
     return FramelessWindow::event(e);
 }
 
+void RemoteViewWindow::setVideoCodecs(const QJsonArray &codecs) {
+    m_state.hevcAvailable = codecs.contains(QStringLiteral("hevc"))
+                            && nyadesk_decoder_supports_hevc();
+    m_menu->setState(m_state);
+}
+
 void RemoteViewWindow::openControlCenter(QWidget *anchor) {
     m_controlCenterButton->setChecked(anchor == m_controlCenterButton);
+    m_state.videoCodec = m_view->decodedCodecId();
     m_menu->setState(m_state);
     m_menu->popupBelow(anchor);
     requestMonitorList();

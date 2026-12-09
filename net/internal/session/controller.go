@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
@@ -36,6 +37,7 @@ func (m *Manager) offer(e *entry) {
 		FromName:         e.fromName,
 		FromPlatform:     e.fromPlatform,
 		FromPublicIP:     pickPublicIP(local),
+		VideoCodecs:      e.videoCodecs,
 	}); err != nil {
 		m.log.Warn("offer send failed", "session_id", e.id, "role", e.role,
 			"elapsed_ms", time.Since(sendStart).Milliseconds(), "error", err)
@@ -68,6 +70,17 @@ func (m *Manager) offer(e *entry) {
 		m.log.Warn("answer fingerprint invalid", "session_id", e.id, "role", e.role)
 		m.finish(e, fault(IdentityMismatch, quicx.ErrPeerIdentity))
 		return
+	}
+
+	legacyHost := reply.VideoCodecs == nil
+	decodeHEVC := slices.Contains(e.videoCodecs, codecHEVC)
+	codecs := e.videoCodecs
+	if !legacyHost {
+		codecs = intersectVideoCodecs(reply.VideoCodecs, decodeHEVC)
+		if codecs == nil {
+			m.finish(e, fault("SIGNAL_REJECTED", errors.New("peer did not offer the H.264 fallback codec")))
+			return
+		}
 	}
 
 	var (
@@ -152,13 +165,22 @@ func (m *Manager) offer(e *entry) {
 		m.finish(e, fault("AUTH_FAILED", err))
 		return
 	}
+	if legacyHost && !decodeHEVC {
+		// Older hosts ignore the offer's decoder list. Use their existing
+		// quality control to switch an incompatible initial stream to H.264.
+		if err := link.SendControl([]byte(`{"action":"quality","codec":"h264"}`)); err != nil {
+			m.log.Warn("legacy host H.264 request failed", "session_id", e.id, "error", err)
+			m.finish(e, networkFault(err))
+			return
+		}
+	}
 	if relayCleanup != nil {
 		link.SetCleanup(relayCleanup)
 	}
 	m.log.Info("session established", "session_id", e.id, "role", e.role,
 		"transport", e.transport, "remote", c.RemoteAddr().String(),
 		"total_elapsed_ms", time.Since(start).Milliseconds())
-	m.connected(e, link)
+	m.connected(e, link, codecs)
 }
 
 func (m *Manager) dialViaRelay(e *entry, rd RelayDialer, certPin string) (*quic.Conn, func(), error) {

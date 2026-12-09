@@ -98,6 +98,7 @@ public:
     double currentRttMs() const { return m_rttMs; }
     double currentFps() const { return m_fps; }
     double currentRenderFps() const { return m_renderFps; }
+    int decodedCodecId() const { return m_codecId.load(std::memory_order_relaxed); }
     QSize sourceSize() const { return m_sourceSize; }
 
 public slots:
@@ -231,7 +232,7 @@ private:
     // Decoder & render telemetry (updated atomically across Media IO / Decode / GUI threads)
     std::atomic<bool> m_updatePending{false};
     std::atomic<bool> m_hwDecode{false};
-    std::atomic<int> m_codecId{1}; // 1 = H.264, 2 = H.265, 3 = AV1
+    std::atomic<int> m_codecId{0}; // 0 = no decoded frame yet, 1 = H.264, 2 = H.265, 3 = AV1
     std::atomic<double> m_decodeMs{0.0};
     std::atomic<double> m_pipelineMs{0.0};
     std::atomic<quint64> m_decodeUsMaxWindow{0};

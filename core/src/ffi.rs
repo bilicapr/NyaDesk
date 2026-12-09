@@ -5,13 +5,15 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
 
+#[cfg(windows)]
+use crate::decode::ffmpeg::FfmpegDecoder;
 use crate::decode::h264::{
     CodecHint, DecodeError, DecodedFrame, DecodedYuvFrame, H264Decoder, release_frame_buffer,
 };
 
 enum DecoderImpl {
     #[cfg(windows)]
-    Ffmpeg(crate::decode::ffmpeg::FfmpegDecoder),
+    Ffmpeg(FfmpegDecoder),
     Software(H264Decoder),
 }
 
@@ -122,6 +124,15 @@ impl NyadeskDecoder {
         color_flags: u32,
         prefer_d3d11: bool,
     ) -> Result<Option<DecodedYuvFrame>, DecodeError> {
+        // H.264 can fall back to OpenH264. A later HEVC switch still needs FFmpeg.
+        #[cfg(windows)]
+        if matches!(&self.inner, DecoderImpl::Software(_))
+            && codec_hint == CodecHint::Hevc
+            && FfmpegDecoder::supports_hevc()
+        {
+            let decoder = FfmpegDecoder::new().map_err(DecodeError::InitFailed)?;
+            self.inner = DecoderImpl::Ffmpeg(decoder);
+        }
         let first = match &mut self.inner {
             #[cfg(windows)]
             DecoderImpl::Ffmpeg(decoder) => {
@@ -300,7 +311,7 @@ pub extern "C" fn nyadesk_decoder_create() -> *mut NyadeskDecoder {
     clear_error();
     #[cfg(windows)]
     {
-        if let Ok(decoder) = crate::decode::ffmpeg::FfmpegDecoder::new() {
+        if let Ok(decoder) = FfmpegDecoder::new() {
             // `hardware` starts false until a real GPU backend is opened and confirmed.
             return Box::into_raw(Box::new(NyadeskDecoder {
                 inner: DecoderImpl::Ffmpeg(decoder),
@@ -318,6 +329,15 @@ pub extern "C" fn nyadesk_decoder_create() -> *mut NyadeskDecoder {
             ptr::null_mut()
         }
     }
+}
+
+/// Returns 1 when the decoder can open HEVC, or 0 for an H.264-only build.
+#[unsafe(no_mangle)]
+pub extern "C" fn nyadesk_decoder_supports_hevc() -> c_int {
+    #[cfg(windows)]
+    return c_int::from(FfmpegDecoder::supports_hevc());
+    #[cfg(not(windows))]
+    0
 }
 
 /// Flushes buffered decoder state (call on stream reset, IDR recovery, or view clear).
@@ -687,6 +707,29 @@ mod tests {
             nyadesk_decoder_flush(dec);
             nyadesk_decoder_destroy(dec);
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn portable_decoder_only_advertises_h264() {
+        assert_eq!(nyadesk_decoder_supports_hevc(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decoder_can_switch_to_hevc_after_using_openh264() {
+        assert_eq!(nyadesk_decoder_supports_hevc(), 1);
+        let mut decoder = NyadeskDecoder {
+            inner: DecoderImpl::Software(H264Decoder::new().unwrap()),
+            hardware: false,
+        };
+        assert_eq!(decoder.codec_id(), CodecHint::H264 as c_int);
+        let corrupt = [0, 0, 0, 1, 0x41, 0xff, 0xee, 0xdd, 0xcc];
+        assert!(!matches!(
+            decoder.decode_yuv_ex(&corrupt, CodecHint::Hevc, 0, false),
+            Err(DecodeError::InitFailed(_))
+        ));
+        assert_eq!(decoder.codec_id(), CodecHint::Hevc as c_int);
     }
 
     #[test]

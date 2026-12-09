@@ -4,6 +4,7 @@
 #include <QHash>
 #include <QJsonObject>
 #include <QPointer>
+#include <QSet>
 #include <QString>
 
 #include "framelesswindow.h"
@@ -14,7 +15,9 @@ class FavoritesPage;
 class NetClient;
 class ProcessManager;
 class QCloseEvent;
+class QEvent;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QPushButton;
 class QStackedWidget;
@@ -32,6 +35,7 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *event) override;
+    void changeEvent(QEvent *event) override;
 
 private slots:
     void onDaemonConnected();
@@ -57,6 +61,11 @@ private:
     void showControlledBanner(const QString &sessionId, bool waitingForPermission = false);
     void hideControlledBanner();
     void updateControlledBanner();
+    bool clientLocked() const;
+    void lockClientOnMinimize();
+    void updateClientLockPage();
+    void setClientLockSession(const QString &sessionId, bool active);
+    void submitClientUnlock();
 
     void setupDaemonConnection();
     void startDaemonConnection();
@@ -92,6 +101,11 @@ private:
     QListWidget *m_nav = nullptr;
     QPushButton *m_debugButton = nullptr;
     QPushButton *m_settingsButton = nullptr;
+    QWidget *m_clientLockPage = nullptr;
+    QLabel *m_clientLockMessage = nullptr;
+    QLineEdit *m_clientLockPassword = nullptr;
+    QLabel *m_clientLockError = nullptr;
+    QPushButton *m_clientUnlockButton = nullptr;
     QWidget *m_signalRow = nullptr;
     QLabel *m_signalIcon = nullptr;
     QLabel *m_signalText = nullptr;
@@ -118,6 +132,9 @@ private:
     QString m_controlledSessionId;
     bool m_waitingForDesktopPermission = false;
     QHash<QString, QString> m_incomingPeers;
+    QSet<QString> m_assistedLockSessions;
+    bool m_minimizeLockActive = false;
+    int m_pageBeforeClientLock = 0;
     RemoteTarget m_connectingTarget;
     QString m_connectRequestId;
     QString m_networkSaveId;

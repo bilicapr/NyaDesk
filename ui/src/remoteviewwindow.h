@@ -30,6 +30,7 @@ public:
     ~RemoteViewWindow() override;
 
     QString sessionId() const { return m_sessionId; }
+    void setVideoCodecs(const QJsonArray &codecs);
     void setPermission(bool view, bool control);
     bool sessionEnded() const { return m_sessionEnded; }
     void handleControlEvent(const QJsonObject &data);
@@ -57,12 +58,17 @@ private:
     void selectNextScreen();
     void requestMonitorList();
     void detachVideoSink();
+    bool hasControlGrant() const;
+    bool hasEffectiveControl() const;
+    void sendClipboardSyncIntent();
+    void setViewOnly(bool enabled);
     void updateSignalIndicator();
     void updatePerfPill();
     void updateMuteIcon();
     void updateFloatingBarVisibility();
     void showToast(const QString &message);
     void sendControl(const QJsonObject &params);
+    bool canSyncClipboard() const;
     void onLocalClipboardChanged();
     void positionDisconnectBanner();
 
@@ -106,7 +112,7 @@ private:
     QRect m_normalGeometry;
     QByteArray m_lastClipboardHash;
     bool m_viewAllowed = true;
-    bool m_controlAllowed = true;
+    bool m_controlAllowed = false;
     bool m_userDisconnected = false;
     bool m_sessionEnded = false;
 };

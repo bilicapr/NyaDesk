@@ -1,8 +1,10 @@
 #include "netclient.h"
 #include "ipcwire.h"
 #include "localipc.h"
+#include "nyadesk_core.h"
 
 #include <QDebug>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QScopedValueRollback>
@@ -161,8 +163,12 @@ void NetClient::joinPairing(const QString &code, const QString &password) {
 
 QString NetClient::connectSession(const QString &deviceId, const QString &password,
                                   const QString &mode, const QString &pairingCode) {
+    QJsonArray codecs{QStringLiteral("h264")};
+    if (nyadesk_decoder_supports_hevc())
+        codecs.append(QStringLiteral("hevc"));
     QJsonObject params{{QStringLiteral("device_id"), deviceId},
-                       {QStringLiteral("mode"), mode}};
+                       {QStringLiteral("mode"), mode},
+                       {QStringLiteral("video_codecs"), codecs}};
     if (!password.isEmpty())
         params.insert(QStringLiteral("password"), password);
     if (!pairingCode.isEmpty())

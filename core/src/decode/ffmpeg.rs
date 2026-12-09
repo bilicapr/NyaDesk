@@ -455,6 +455,13 @@ impl FfmpegDecoder {
         })
     }
 
+    pub(crate) fn supports_hevc() -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            Self::new().is_ok_and(|mut decoder| decoder.open(CodecHint::Hevc, false).is_ok())
+        })
+    }
+
     pub fn is_hevc(&self) -> bool {
         self.codec == CodecHint::Hevc
     }

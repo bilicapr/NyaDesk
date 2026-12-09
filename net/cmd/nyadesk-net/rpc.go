@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"runtime"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/ipc"
 	"nyadesk/net/internal/pairing"
+	"nyadesk/net/internal/signal"
 )
 
 type rpcRoles uint8
@@ -162,8 +164,12 @@ func (a *daemon) rpcDeviceInfo(_ context.Context, _ string, req ipc.Request) (an
 		return rpcFailure("NOT_SUPPORTED", "invalid device.info parameters")
 	}
 	a.mu.Lock()
-	client, cfg, pairCode, pairExp := a.client, a.cfg, a.pairingCode, a.pairingExpires
+	client, cfg := a.client, a.cfg
+	pair := signal.Pairing{Code: a.pairingCode, ExpiresAt: a.pairingExpires}
 	a.mu.Unlock()
+	if pair.CodeAt(time.Now()) == "" {
+		pair = signal.Pairing{}
+	}
 	result := a.identityInfo(client != nil && client.Connected())
 	result["server_url"] = cfg.ServerURL
 	result["stun"] = cfg.STUN
@@ -177,8 +183,8 @@ func (a *daemon) rpcDeviceInfo(_ context.Context, _ string, req ipc.Request) (an
 	result["prefer_physical_udp"] = cfg.PreferPhysicalUDP
 	result["enable_relay"] = cfg.RelayEnabled()
 	result["relay_url"] = cfg.RelayURL
-	result["pairing_code"] = pairCode
-	result["pairing_expires_at"] = pairExp
+	result["pairing_code"] = pair.Code
+	result["pairing_expires_at"] = pair.ExpiresAt
 	result["pairing_refresh"] = cfg.PairingRefresh
 	result["pairing_mode"] = cfg.PairingMode
 	result["pairing_custom_code"] = cfg.PairingCustomCode

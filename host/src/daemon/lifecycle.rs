@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+use nyadesk_core::encode::h264::Codec;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWrite;
@@ -20,6 +22,7 @@ use crate::session::{Permission, RemoteState, Session, parse_id};
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::capture_worker::CaptureWorker;
+use super::remote_control::has_effective_control;
 use super::{ActiveSession, Host};
 #[cfg(windows)]
 use super::{clipboard::ClipboardState, desktop::lock_workstation};
@@ -46,10 +49,11 @@ pub(super) struct Incoming {
     /// "auto" | "1080p" | "720p" | "540p".
     #[serde(default)]
     resolution: Option<String>,
-    /// "h264" | "hevc". Only Windows negotiates hardware HEVC.
-    #[cfg(windows)]
+    /// The host preference constrained by the negotiated codec list.
     #[serde(default)]
     codec: Option<String>,
+    #[serde(default)]
+    video_codecs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +227,7 @@ impl Host<'_> {
     }
 
     fn build_active_session(&self, id: u64, offer: &Incoming, control: bool) -> ActiveSession {
+        let state = Session::new(id, control).with_video_codecs(&offer.video_codecs);
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let (cap_w, cap_h) = match offer.resolution.as_deref() {
             Some("native") => (
@@ -253,13 +258,11 @@ impl Host<'_> {
                 * 1000,
             max_width: cap_w,
             max_height: cap_h,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            codec: nyadesk_core::encode::h264::Codec::H264,
-            #[cfg(windows)]
-            codec: match offer.codec.as_deref() {
-                Some("hevc") => nyadesk_core::encode::h264::Codec::Hevc,
+            codec: state.select_video_codec(match offer.codec.as_deref() {
+                Some("hevc") => Codec::Hevc,
+                Some("h264") => Codec::H264,
                 _ => self.options.codec,
-            },
+            }),
             screen: 0,
         };
         tracing::info!(session_id = id, from_device_id = ?offer.from_device_id, control, "authorizing incoming session");
@@ -268,6 +271,7 @@ impl Host<'_> {
             session_id = id,
             fps = options.fps,
             bitrate_bps = options.bitrate_bps,
+            codec = ?options.codec,
             "session capture quality"
         );
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -275,7 +279,7 @@ impl Host<'_> {
         #[cfg(windows)]
         let (net_feedback, _) = watch::channel(crate::capture::NetFeedback::default());
         ActiveSession {
-            state: Session::new(id, control),
+            state,
             deadline: Instant::now() + Duration::from_secs(60),
             #[cfg(windows)]
             clock: Arc::new(crate::capture::Clock::default()),
@@ -290,6 +294,7 @@ impl Host<'_> {
             #[cfg(windows)]
             relay_quality_applied: false,
             lock_on_disconnect: false,
+            clipboard_sync: super::clipboard::ClipboardSync::default(),
             #[cfg(windows)]
             clipboard: ClipboardState::new(),
         }
@@ -340,6 +345,7 @@ impl Host<'_> {
         if let Ok(update) = serde_json::from_value::<SessionPermission>(data)
             && let Some(session) = self.matching_session(&update.session_id)
         {
+            let had_control = has_effective_control(&session.state);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 if !update.permission.view {
@@ -350,6 +356,9 @@ impl Host<'_> {
                 }
             }
             session.state.update_permission(update.permission);
+            if had_control && !has_effective_control(&session.state) {
+                session.clipboard_sync.invalidate_pending();
+            }
             self.apply_permission().await;
         }
         let _ = writer;
@@ -442,7 +451,12 @@ impl Host<'_> {
         }
         let prev = self.session.take();
         #[cfg(windows)]
-        let lock_after = prev.as_ref().is_some_and(|s| s.lock_on_disconnect);
+        let lock_after = prev.as_ref().is_some_and(|session| {
+            should_lock_after_disconnect(
+                session.lock_on_disconnect,
+                has_effective_control(&session.state),
+            )
+        });
         let id = prev.map(|s| s.state.id).or(pending);
         // Stop publishing immediately, even if releasing input or joining a
         // native capture worker takes time.
@@ -473,5 +487,112 @@ impl Host<'_> {
             ipc::send_json(writer, json!({"id":format!("close-{id}"),"method":"session.close","params":{"session_id":id.to_string()}})).await?;
         }
         Ok(())
+    }
+}
+
+fn should_lock_after_disconnect(lock_enabled: bool, control_authorized: bool) -> bool {
+    lock_enabled && control_authorized
+}
+
+#[cfg(all(test, windows))]
+mod video_tests {
+    use clap::Parser;
+    use tokio::io::sink;
+    use tokio::sync::mpsc;
+
+    use super::{CaptureOptions, Codec, Host, Incoming, json, watch};
+    use crate::Cli;
+
+    #[tokio::test]
+    async fn initial_and_live_capture_use_the_session_codec_limit() {
+        let cli = Cli::parse_from(["nyadesk-host"]);
+        let (active_queue, _) = watch::channel(None);
+        let (stats_tx, _) = mpsc::channel(1);
+        let mut host = Host {
+            cli: &cli,
+            options: CaptureOptions {
+                fps: 60,
+                bitrate_bps: 8_000_000,
+                max_width: 1920,
+                max_height: 1080,
+                codec: Codec::H264,
+                screen: 0,
+            },
+            session: None,
+            pending_offer: None,
+            capture: None,
+            inputs: Default::default(),
+            active_queue,
+            stats_tx,
+        };
+
+        for (id, codecs, expected) in [
+            (41, &["h264"][..], Codec::H264),
+            (42, &["h264", "hevc"][..], Codec::Hevc),
+        ] {
+            let session_id = id.to_string();
+            let offer: Incoming = serde_json::from_value(json!({
+                "session_id": session_id,
+                "from_device_id": "CONTROLLER",
+                "fingerprint": "a".repeat(64),
+                "codec": "hevc",
+                "video_codecs": codecs,
+            }))
+            .unwrap();
+            let active = host.build_active_session(id, &offer, false);
+            assert_eq!(active.live_options.borrow().codec, expected);
+            host.session = Some(active);
+
+            for (request, want) in [("h264", Codec::H264), ("hevc", expected)] {
+                let quality = json!({
+                    "session_id": session_id, "action": "quality", "codec": request,
+                });
+                host.handle_remote_control(&mut sink(), &quality)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    host.session.as_ref().unwrap().live_options.borrow().codec,
+                    want
+                );
+            }
+            let fps = json!({"session_id": session_id, "action": "quality", "fps": 30});
+            host.handle_remote_control(&mut sink(), &fps).await.unwrap();
+            let options = host.session.as_ref().unwrap().live_options.borrow();
+            assert_eq!((options.fps, options.codec), (30, expected));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_lock_after_disconnect;
+    use crate::session::{Permission, RemoteState, Session};
+
+    #[test]
+    fn disconnect_lock_requires_current_effective_control() {
+        let mut session = Session::new(42, true);
+        session.accept_reply(true);
+        session.state(RemoteState::Connected);
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        assert!(should_lock_after_disconnect(
+            true,
+            session.effective().control
+        ));
+
+        session.update_permission(Permission {
+            view: true,
+            control: false,
+        });
+        assert!(
+            !should_lock_after_disconnect(true, session.effective().control),
+            "revoked control must prevent automatic lock on disconnect"
+        );
+        assert!(!should_lock_after_disconnect(
+            false,
+            session.effective().control
+        ));
     }
 }

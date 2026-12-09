@@ -6,10 +6,12 @@
 #include <QCloseEvent>
 #include <QColor>
 #include <QCoreApplication>
+#include <QEvent>
 #include <QFrame>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QLineEdit>
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
@@ -27,6 +29,7 @@
 #include "framelessdialog.h"
 #include "icons.h"
 #include "netclient.h"
+#include "pagewidgets.h"
 #include "pages.h"
 
 MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
@@ -155,6 +158,39 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     m_pages->addWidget(m_assist);    // 0
     m_pages->addWidget(m_favorites); // 1
     m_pages->addWidget(m_settings);  // 2
+
+    m_clientLockPage = new QWidget(m_pages);
+    auto *lockPageLayout = new QVBoxLayout(m_clientLockPage);
+    lockPageLayout->addStretch();
+    auto *lockCard = PageWidgets::makeCard(m_clientLockPage);
+    lockCard->setMaximumWidth(440);
+    auto *lockCardLayout = new QVBoxLayout(lockCard);
+    lockCardLayout->setContentsMargins(28, 26, 28, 26);
+    lockCardLayout->setSpacing(14);
+    auto *lockTitle = PageWidgets::makePageTitle(QT_TRANSLATE_NOOP("NyaDesk", "客户端已锁定"), lockCard);
+    lockCardLayout->addWidget(lockTitle);
+    m_clientLockMessage = PageWidgets::makeHint(QString(), lockCard);
+    lockCardLayout->addWidget(m_clientLockMessage);
+    m_clientLockPassword = new QLineEdit(lockCard);
+    I18n::bind(m_clientLockPassword, &QLineEdit::setPlaceholderText,
+               QT_TRANSLATE_NOOP("NyaDesk", "输入安全密码"));
+    m_clientLockPassword->setEchoMode(QLineEdit::Password);
+    m_clientLockPassword->setFixedHeight(36);
+    lockCardLayout->addWidget(m_clientLockPassword);
+    m_clientLockError = new QLabel(lockCard);
+    m_clientLockError->setObjectName(QStringLiteral("errorLabel"));
+    m_clientLockError->hide();
+    lockCardLayout->addWidget(m_clientLockError);
+    m_clientUnlockButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "解锁"), lockCard);
+    m_clientUnlockButton->setObjectName(QStringLiteral("primary"));
+    m_clientUnlockButton->setMinimumHeight(36);
+    lockCardLayout->addWidget(m_clientUnlockButton);
+    lockPageLayout->addWidget(lockCard, 0, Qt::AlignHCenter);
+    lockPageLayout->addStretch();
+    m_pages->addWidget(m_clientLockPage); // 3
+    connect(m_clientUnlockButton, &QPushButton::clicked, this, &MainWindow::submitClientUnlock);
+    connect(m_clientLockPassword, &QLineEdit::returnPressed,
+            this, &MainWindow::submitClientUnlock);
     rightLayout->addWidget(m_pages, 1);
     rootLayout->addWidget(rightPane, 1);
 
@@ -173,7 +209,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     installTitleBar(titleLeft);
 
     connect(m_nav, &QListWidget::currentRowChanged, this, [this](int row) {
-        if (row < 0) {
+        if (row < 0 || clientLocked()) {
             updateNavIcons();
             return;
         }
@@ -188,14 +224,28 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         m_settingsButton->setIcon(Icons::icon(
             QStringLiteral("settings"),
             checked ? QColor(0x2b, 0x6c, 0xf7) : QColor(0x3c, 0x40, 0x48), 15));
-        if (!checked)
+    });
+    connect(m_settingsButton, &QPushButton::clicked, this, [this] {
+        if (m_pages->currentWidget() == m_settings) {
+            m_settingsButton->setChecked(true);
             return;
+        }
+        m_settingsButton->setChecked(false);
+        if (clientLocked() || !ClientLock::authorizeSettings(this) || clientLocked())
+            return;
+        m_settingsButton->setChecked(true);
         m_nav->clearSelection();
         m_nav->setCurrentRow(-1);
         m_pages->setCurrentIndex(2);
     });
 
     setupDaemonConnection();
+    if (m_net) {
+        connect(m_net, &NetClient::daemonDisconnected, this, [this] {
+            m_assistedLockSessions.clear();
+            updateClientLockPage();
+        });
+    }
 
     connect(m_assist, &AssistPage::connectRequested, this, &MainWindow::onConnectRequested);
     connect(m_assist, &AssistPage::cancelRequested, this, &MainWindow::onCancelConnectRequested);
@@ -233,7 +283,8 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
     // 远程协助剪贴板识别：自动检测形如「设备 ID：xxx / 配对码：xxx」的分享文案。
     if (QClipboard *clip = QGuiApplication::clipboard()) {
         connect(clip, &QClipboard::dataChanged, this, [this, clip] {
-            if (!QSettings().value(QStringLiteral("settings/clipboard_detect"), true).toBool())
+            if (clientLocked() ||
+                !QSettings().value(QStringLiteral("settings/clipboard_detect"), true).toBool())
                 return;
             const QString text = clip->text().trimmed();
             if (text.isEmpty() || text.size() > 300)
@@ -266,7 +317,7 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
                     [&] {
                         return I18n::tr("检测到剪贴板中的设备 ID：%1%2\n是否立即发起远程控制？")
                             .arg(targetId, targetCode.isEmpty() ? QString() : I18n::tr("（含配对码）"));
-                    }, true)) {
+                    }, true) && !clientLocked()) {
                 m_settingsButton->setChecked(false);
                 m_nav->setCurrentRow(1);
                 onConnectRequested(targetId, targetCode);
@@ -344,11 +395,98 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         QSettings().value(QStringLiteral("settings/minimize_to_tray"), true).toBool();
     if (!m_quitting && minimizeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
+        lockClientOnMinimize();
         hide();
         return;
     }
     event->ignore();
     quitAfterSavingSettings();
+}
+
+void MainWindow::changeEvent(QEvent *event) {
+    FramelessWindow::changeEvent(event);
+    if (event->type() == QEvent::WindowStateChange && isMinimized())
+        lockClientOnMinimize();
+}
+
+bool MainWindow::clientLocked() const {
+    return m_minimizeLockActive || !m_assistedLockSessions.isEmpty();
+}
+
+void MainWindow::lockClientOnMinimize() {
+    if (!m_minimizeLockActive && ClientLock::enabledFor(ClientLock::Trigger::Minimize)) {
+        m_minimizeLockActive = true;
+        updateClientLockPage();
+    }
+}
+
+void MainWindow::setClientLockSession(const QString &sessionId, bool active) {
+    if (sessionId.isEmpty())
+        return;
+    if (active) {
+        if (ClientLock::enabledFor(ClientLock::Trigger::Assistance))
+            m_assistedLockSessions.insert(sessionId);
+    } else {
+        m_assistedLockSessions.remove(sessionId);
+    }
+    updateClientLockPage();
+}
+
+void MainWindow::updateClientLockPage() {
+    if (!m_pages || !m_clientLockPage)
+        return;
+
+    const bool sessionLocked = !m_assistedLockSessions.isEmpty();
+    const bool locked = clientLocked();
+    if (locked && m_pages->currentWidget() != m_clientLockPage) {
+        m_pageBeforeClientLock = m_pages->currentIndex();
+        m_nav->setEnabled(false);
+        m_settingsButton->setEnabled(false);
+        m_debugButton->setEnabled(false);
+        m_pages->setCurrentWidget(m_clientLockPage);
+        for (QDialog *dialog : m_settings->findChildren<QDialog *>()) {
+            if (dialog->isVisible())
+                dialog->reject();
+        }
+    } else if (!locked && m_pages->currentWidget() == m_clientLockPage) {
+        const int lastPage = m_pages->indexOf(m_clientLockPage) - 1;
+        m_pages->setCurrentIndex(qBound(0, m_pageBeforeClientLock, lastPage));
+        m_nav->setEnabled(true);
+        m_settingsButton->setEnabled(true);
+        m_debugButton->setEnabled(true);
+    }
+
+    if (!locked)
+        return;
+    m_clientLockPassword->clear();
+    m_clientLockError->hide();
+    m_clientLockPassword->setVisible(!sessionLocked);
+    m_clientUnlockButton->setVisible(!sessionLocked);
+    if (sessionLocked && m_minimizeLockActive) {
+        m_clientLockMessage->setText(
+            I18n::tr("远程协助结束后，仍需输入安全密码解锁客户端"));
+    } else if (sessionLocked) {
+        m_clientLockMessage->setText(
+            I18n::tr("远程协助期间，客户端已锁定，会话结束后自动解锁"));
+    } else {
+        m_clientLockMessage->setText(I18n::tr("输入安全密码以解锁客户端"));
+        m_clientLockPassword->setFocus();
+    }
+}
+
+void MainWindow::submitClientUnlock() {
+    if (!m_minimizeLockActive || !m_assistedLockSessions.isEmpty())
+        return;
+    if (!ClientLock::matchesPassword(m_clientLockPassword->text())) {
+        m_clientLockPassword->clear();
+        m_clientLockError->setText(I18n::tr("安全密码不正确"));
+        m_clientLockError->show();
+        m_clientLockPassword->setFocus();
+        return;
+    }
+    m_minimizeLockActive = false;
+    m_clientLockPassword->clear();
+    updateClientLockPage();
 }
 
 void MainWindow::setSignalingBadge(bool online, bool connecting, const QString &error) {
@@ -431,8 +569,10 @@ void MainWindow::handleIncoming(const QJsonObject &data) {
             [this, displayFrom](const QString &sid, bool view, bool control) {
                 m_approvalPopups.remove(sid);
                 m_incomingPeers.insert(sid, displayFrom);
-                if (m_net && m_net->isConnected())
+                if (m_net && m_net->isConnected()) {
+                    setClientLockSession(sid, true);
                     m_net->acceptSession(sid, view, control);
+                }
                 appendLog(control ? I18n::tr("已同意远程控制：%1").arg(displayFrom)
                                   : I18n::tr("已同意仅观看：%1").arg(displayFrom));
             });
