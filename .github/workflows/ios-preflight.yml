@@ -89,7 +89,13 @@ jobs:
         working-directory: flutter
         shell: bash
         run: |
-          flutter build ios --simulator --debug --no-pub
+          log="$RUNNER_TEMP/flutter-ios-simulator.log"
+          if ! flutter build ios --simulator --debug --no-pub --verbose > "$log" 2>&1; then
+            grep -E 'Ld .*Runner|clang.*(-target|-arch)|warning:.*architectur|[Uu]ndefined symbol|error:' "$log" | tail -n 80 || true
+            tail -n 45 "$log"
+            exit 1
+          fi
+          tail -n 5 "$log"
 
       - name: Run the native iOS tests
         working-directory: flutter
