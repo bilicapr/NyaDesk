@@ -78,6 +78,7 @@ type Manager struct {
 	sink     Sink
 	log      *slog.Logger
 	password string
+	platform string
 	mu       sync.Mutex
 	sessions map[string]*entry
 	stopped  bool
@@ -102,6 +103,7 @@ type entry struct {
 	peer, role                          string
 	devicePin, certPin, password        string
 	pairingCode, fromName, fromPlatform string
+	peerPlatform                        string
 	videoCodecs                         []string
 	viewOnly                            bool
 	controlRevoked                      atomic.Bool // 任一端撤销键鼠后输入双向停发，仅保留画面
@@ -146,15 +148,30 @@ type entry struct {
 }
 
 type stateEvent struct {
-	SessionID   string     `json:"session_id"`
-	RequestID   string     `json:"request_id,omitempty"`
-	Role        string     `json:"role,omitempty"`
-	State       State      `json:"state"`
-	Transport   string     `json:"transport"`
-	Addr        string     `json:"addr,omitempty"`
-	VideoCodecs []string   `json:"video_codecs,omitempty"`
-	Error       *ipc.Fault `json:"error,omitempty"`
-	Recoverable bool       `json:"recoverable,omitempty"`
+	SessionID    string     `json:"session_id"`
+	RequestID    string     `json:"request_id,omitempty"`
+	Role         string     `json:"role,omitempty"`
+	State        State      `json:"state"`
+	Transport    string     `json:"transport"`
+	Addr         string     `json:"addr,omitempty"`
+	VideoCodecs  []string   `json:"video_codecs,omitempty"`
+	PeerPlatform string     `json:"peer_platform,omitempty"`
+	Error        *ipc.Fault `json:"error,omitempty"`
+	Recoverable  bool       `json:"recoverable,omitempty"`
+}
+
+// SetLocalPlatform records the friendly platform name this process announces
+// to controllers in auth_ok (protocol.md §4).
+func (m *Manager) SetLocalPlatform(platform string) {
+	m.mu.Lock()
+	m.platform = platform
+	m.mu.Unlock()
+}
+
+func (m *Manager) localPlatform() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.platform
 }
 
 func New(ctx context.Context, sockets punch.Sockets, transport *quicx.Transport, id *device.Identity, sink Sink, log *slog.Logger, password string) *Manager {
@@ -271,6 +288,11 @@ func (m *Manager) move(e *entry, to State, failure *ipc.Fault, reasons ...string
 	m.log.Info("session state", attrs...)
 	recoverable := failure != nil && (failure.Code == NetworkLost || failure.Code == WriteTimeout || failure.Code == ProbeTimeout)
 	ev := stateEvent{SessionID: e.id, RequestID: e.requestID, Role: e.role, State: to, Transport: e.transport, Addr: e.addr, Error: failure, Recoverable: recoverable}
+	if e.role == ipc.UI {
+		// Only the controlling side learns which platform it is driving (the
+		// host decides whether to show mobile navigation keys).
+		ev.PeerPlatform = e.peerPlatform
+	}
 	if to == Connected && e.role == ipc.UI {
 		ev.VideoCodecs = e.videoCodecs
 	}

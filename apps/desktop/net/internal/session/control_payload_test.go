@@ -35,7 +35,7 @@ func (h *controlRejectLog) Handle(_ context.Context, r slog.Record) error {
 }
 
 func (h *controlRejectLog) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *controlRejectLog) WithGroup(string) slog.Handler     { return h }
+func (h *controlRejectLog) WithGroup(string) slog.Handler      { return h }
 
 // controlRejections counts control-body rejections regardless of which layer
 // reported them (the quicx dispatch point or the session control callback).
@@ -155,7 +155,7 @@ func newControlPayloadPair(t *testing.T, ctx context.Context, allowControl bool)
 			errCh <- err
 			return
 		}
-		s, err := quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: allowControl}, "")
+		s, err := quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: allowControl}, "", "")
 		if err != nil {
 			errCh <- err
 			return

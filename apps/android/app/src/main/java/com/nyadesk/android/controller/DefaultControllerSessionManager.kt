@@ -448,11 +448,13 @@ class DefaultControllerSessionManager internal constructor(
                 val errorText = event.error?.let {
                     listOf(it.code, it.message).filter(String::isNotBlank).joinToString(": ").ifEmpty { null }
                 }
+                val peerPlatform = event.peerPlatform.trim()
                 synchronized(sessionLock) {
                     if (event.sessionId != activeSessionId) return@collect
                     _state.update { curr ->
                         curr.copy(
                             connectionState = event.state,
+                            peerPlatform = if (event.isTerminal) "" else peerPlatform.ifEmpty { curr.peerPlatform },
                             transport = event.transport.ifBlank { curr.transport },
                             remoteAddr = event.addr ?: curr.remoteAddr,
                             errorMessage = errorText ?: curr.errorMessage.takeUnless {

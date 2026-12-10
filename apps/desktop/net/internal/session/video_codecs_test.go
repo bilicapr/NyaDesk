@@ -55,6 +55,7 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 	}
 	controller, uiSink := newPeer()
 	host, hostSink := newPeer()
+	host.SetLocalPlatform("Android")
 
 	// Keep the host's stored preference constant across all connections.
 	policy := Policy{Codec: codecHEVC, UIOnline: true}
@@ -158,6 +159,9 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 						t.Fatalf("connection failed: %+v", state.Error)
 					}
 					if state.State == Connected {
+						if state.PeerPlatform != "Android" {
+							t.Fatalf("controller peer_platform = %q, want Android", state.PeerPlatform)
+						}
 						if !slices.Equal(state.VideoCodecs, wantCodecs) {
 							t.Fatalf("connected codecs = %v, want %v", state.VideoCodecs, wantCodecs)
 						}
@@ -166,6 +170,14 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 				}
 				return false
 			})
+			// Host-side state events describe the controlled machine itself and
+			// must not carry peer_platform (that field is controller-only).
+			for _, event := range hostSink.findEvents(ipc.Host, "session.state") {
+				state := event.data.(stateEvent)
+				if state.SessionID == sid && state.PeerPlatform != "" {
+					t.Fatalf("host state event leaked peer_platform %q", state.PeerPlatform)
+				}
+			}
 			if tc.legacyReply {
 				wait("legacy H.264 switch request", func() bool {
 					for _, event := range hostSink.findEvents(ipc.Host, "session.control") {

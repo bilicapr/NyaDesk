@@ -319,6 +319,7 @@ func (m *Manager) VideoDropped(role string, data []byte) {
 func (m *Manager) connected(e *entry, link *quicx.Session, videoCodecs []string) {
 	m.mu.Lock()
 	e.videoCodecs = videoCodecs
+	e.peerPlatform = link.PeerPlatform()
 	if !m.move(e, Connected, nil, "authorization succeeded") {
 		m.mu.Unlock()
 		return

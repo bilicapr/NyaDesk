@@ -210,6 +210,35 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
     addTitleAction(m_muteButton);
 
+    // Android navigation keys; the group is hidden unless the peer reports Android.
+    m_androidNav = new QWidget(this);
+    auto *navRow = new QHBoxLayout(m_androidNav);
+    navRow->setContentsMargins(0, 0, 0, 0);
+    navRow->setSpacing(4);
+    auto addNavButton = [this, navRow](const char *textSource, const char *tipSource,
+                                       const QList<quint16> &codes) {
+        auto *btn = I18n::make<QPushButton>(textSource, m_androidNav);
+        btn->setObjectName(QStringLiteral("controlCenterBtn"));
+        btn->setFixedHeight(28);
+        btn->setFocusPolicy(Qt::NoFocus);
+        btn->setCursor(Qt::PointingHandCursor);
+        I18n::bind(btn, &QWidget::setToolTip, tipSource);
+        connect(btn, &QPushButton::clicked, this, [this, codes] { sendAndroidNavKeys(codes); });
+        navRow->addWidget(btn);
+        return btn;
+    };
+    m_androidBackBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "返回"),
+                                    QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 返回键 (Esc)"),
+                                    {0x29});
+    m_androidHomeBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "主页"),
+                                    QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 主页键 (Home)"),
+                                    {0x4A});
+    m_androidRecentsBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "最近任务"),
+                                       QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 最近任务键 (Alt+Tab)"),
+                                       {0xE2, 0x2B});
+    m_androidNav->hide();
+    addTitleAction(m_androidNav);
+
     m_debugButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "调试"), this);
     m_debugButton->setObjectName(QStringLiteral("controlCenterBtn"));
     AppStyle::bindColorIcon(m_debugButton, QStringLiteral("bug"), QColor(0x1f, 0x23, 0x29), 14);
@@ -542,6 +571,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
     connect(m_view, &RemoteView::screenChanged, this, [this](int index) {
         m_renderedScreen = index;
+        m_frameReady = true;
+        updateAndroidNav();
         if (m_requestedScreen >= 0 && m_requestedScreen != index)
             return;
         m_requestedScreen = -1;
@@ -667,6 +698,7 @@ void RemoteViewWindow::setViewOnly(bool enabled) {
     m_state.hostControlAllowed = hasEffectiveControl();
     m_view->setControlEnabled(m_state.hostControlAllowed);
     m_menu->setState(m_state);
+    updateAndroidNav();
     if (!enabled)
         sendClipboardSyncIntent();
     showToast(enabled ? I18n::tr("已进入观看模式（键鼠输入已暂停）")
@@ -687,6 +719,7 @@ void RemoteViewWindow::revokeRemoteControl() {
     m_state.hostControlAllowed = false;
     m_view->setControlEnabled(false);
     m_menu->setState(m_state);
+    updateAndroidNav();
     showToast(I18n::tr("已撤销键鼠控制，继续观看画面"));
 }
 
@@ -701,6 +734,7 @@ void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
         m_state.hostControlAllowed = false;
         m_view->setControlEnabled(false);
         m_menu->setState(m_state);
+        updateAndroidNav();
         return;
     }
     if (action == QLatin1String("host_stats")) {
@@ -765,6 +799,7 @@ void RemoteViewWindow::setPermission(bool view, bool control) {
     m_view->setControlEnabled(m_state.hostControlAllowed);
     m_screenTabs->setEnabled(!m_sessionEnded && view);
     m_menu->setState(m_state);
+    updateAndroidNav();
     if (!view)
         m_view->clear();
     if (!hadEffectiveControl && hasEffectiveControl())
@@ -786,9 +821,12 @@ void RemoteViewWindow::setStatus(double rttMs, const QString &addr, const QStrin
 
 void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     m_sessionEnded = true;
+    m_peerPlatform.clear();
+    m_frameReady = false;
     m_state.hostControlGranted = false;
     m_state.hostControlAllowed = false;
     m_menu->setState(m_state);
+    updateAndroidNav();
     detachVideoSink();
     m_screenTabs->setEnabled(false);
     m_screenSwitchTimer.stop();
@@ -994,6 +1032,41 @@ void RemoteViewWindow::setVideoCodecs(const QJsonArray &codecs) {
     m_menu->setState(m_state);
 }
 
+void RemoteViewWindow::setPeerPlatform(const QString &platform) {
+    const QString name = platform.trimmed();
+    if (name == m_peerPlatform)
+        return;
+    m_peerPlatform = name;
+    updateAndroidNav();
+}
+
+void RemoteViewWindow::updateAndroidNav() {
+    if (!m_androidNav)
+        return;
+    const bool android =
+        m_peerPlatform.compare(QStringLiteral("Android"), Qt::CaseInsensitive) == 0;
+    const bool enabled = android && !m_sessionEnded && hasEffectiveControl() && m_frameReady;
+    m_state.peerAndroid = android;
+    m_state.videoReady = m_frameReady;
+    if (m_menu)
+        m_menu->setState(m_state);
+    m_androidNav->setVisible(android);
+    // Navigation keys are sent as complete press+release pairs, so disabling
+    // the buttons never leaves a key stuck on the controlled side.
+    for (QPushButton *btn : {m_androidBackBtn, m_androidHomeBtn, m_androidRecentsBtn}) {
+        if (btn)
+            btn->setEnabled(enabled);
+    }
+}
+
+void RemoteViewWindow::sendAndroidNavKeys(const QList<quint16> &codes) {
+    if (m_sessionEnded || !hasEffectiveControl() || !m_view->controlEnabled())
+        return;
+    // Deliberately bypasses the sendSystemKeys filter: these are Android
+    // navigation actions, not local system hotkeys.
+    m_view->sendKeyCombo(codes);
+}
+
 void RemoteViewWindow::openControlCenter(QWidget *anchor) {
     m_controlCenterButton->setChecked(anchor == m_controlCenterButton);
     m_state.videoCodec = m_view->decodedCodecId();
@@ -1092,6 +1165,9 @@ void RemoteViewWindow::requestDisconnect() {
 
 void RemoteViewWindow::closeEvent(QCloseEvent *event) {
     m_view->setControlEnabled(false);
+    m_peerPlatform.clear();
+    m_frameReady = false;
+    updateAndroidNav();
     detachVideoSink();
     m_view->clear();
     if (m_net && !m_sessionEnded) {

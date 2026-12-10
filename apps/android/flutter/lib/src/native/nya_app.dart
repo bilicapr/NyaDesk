@@ -90,6 +90,8 @@ class NyaApp extends ChangeNotifier {
 
   String get sessionId => '${controller['sessionId'] ?? ''}';
   String get phase => '${controller['state'] ?? 'idle'}';
+  String get peerPlatform => '${controller['peerPlatform'] ?? ''}'.trim();
+  bool get peerIsAndroid => peerPlatform.toLowerCase() == 'android';
   bool get online => _state['serverOnline'] == true;
   bool get engineRunning => _state['engineRunning'] == true;
   bool get inPip => _state['inPip'] == true;

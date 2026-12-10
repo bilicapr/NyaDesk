@@ -220,6 +220,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
             ),
             SessionPanel.keyboard => SessionKeyboard(app: app),
             SessionPanel.shortcuts => SessionShortcuts(app: app),
+            SessionPanel.navigation => SessionNavigationKeys(app: app),
             SessionPanel.display => SessionDisplayControls(
               app: app,
               quality: _quality,

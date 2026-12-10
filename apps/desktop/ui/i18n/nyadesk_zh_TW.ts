@@ -220,6 +220,10 @@
             <translation>傳送系統快捷鍵到被控端</translation>
         </message>
         <message>
+            <source>安卓导航</source>
+            <translation>安卓導覽</translation>
+        </message>
+        <message>
             <source>开启时，系统快捷键（如 Alt+Tab、Win 键）将传给被控端。</source>
             <translation>開啟時，系統快捷鍵（如 Alt+Tab、Win 鍵）將傳給被控端。</translation>
         </message>
@@ -1248,6 +1252,30 @@
         <message>
             <source>切换静音</source>
             <translation>切換靜音</translation>
+        </message>
+        <message>
+            <source>返回</source>
+            <translation>返回</translation>
+        </message>
+        <message>
+            <source>主页</source>
+            <translation>首頁</translation>
+        </message>
+        <message>
+            <source>最近任务</source>
+            <translation>最近任務</translation>
+        </message>
+        <message>
+            <source>发送 Android 返回键 (Esc)</source>
+            <translation>送出 Android 返回鍵 (Esc)</translation>
+        </message>
+        <message>
+            <source>发送 Android 主页键 (Home)</source>
+            <translation>送出 Android 首頁鍵 (Home)</translation>
+        </message>
+        <message>
+            <source>发送 Android 最近任务键 (Alt+Tab)</source>
+            <translation>送出 Android 最近任務鍵 (Alt+Tab)</translation>
         </message>
         <message>
             <source>已静音</source>

@@ -123,7 +123,7 @@ func authorizeAudioPair(t *testing.T, ctx context.Context, id string, viewOnly b
 			hostResult <- authResult{err: err}
 			return
 		}
-		s, err := AuthorizeHost(ctx, h, allow, "")
+		s, err := AuthorizeHost(ctx, h, allow, "", "")
 		hostResult <- authResult{session: s, err: err}
 	}()
 	clientSess, err := AuthorizeClient(ctx, conn, id, "", viewOnly)

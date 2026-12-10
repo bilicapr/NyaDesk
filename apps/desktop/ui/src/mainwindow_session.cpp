@@ -212,6 +212,7 @@ void MainWindow::handleSessionState(const QJsonObject &data) {
             openRemoteWindow(sessionId, target);
             if (auto *window = m_remoteWindows.value(sessionId).window.data()) {
                 window->setVideoCodecs(data.value(QStringLiteral("video_codecs")).toArray());
+                window->setPeerPlatform(data.value(QStringLiteral("peer_platform")).toString());
                 window->setStatus(-1.0, address, transport);
             }
         }

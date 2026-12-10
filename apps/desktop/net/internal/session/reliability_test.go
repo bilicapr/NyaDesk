@@ -69,7 +69,7 @@ func TestMouseMoveBurstCoalescedNeverKillsSession(t *testing.T) {
 	go func() {
 		h, err := pending.Accept(ctx)
 		if err == nil {
-			_, _ = quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: true}, "")
+			_, _ = quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: true}, "", "")
 		}
 	}()
 	cs, err := quicx.AuthorizeClient(ctx, conn, "555", "", false)

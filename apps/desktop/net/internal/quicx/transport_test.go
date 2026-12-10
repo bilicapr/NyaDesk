@@ -61,7 +61,7 @@ func TestTLSPinsAndViewOnlyStreams(t *testing.T) {
 	go func() {
 		h, err := passwordPending.Accept(ctx)
 		if err == nil {
-			_, err = AuthorizeHost(ctx, h, Permission{View: true}, "test-password")
+			_, err = AuthorizeHost(ctx, h, Permission{View: true}, "test-password", "")
 		}
 		passwordResult <- err
 	}()
@@ -97,13 +97,16 @@ func TestTLSPinsAndViewOnlyStreams(t *testing.T) {
 	go func() {
 		h, err := pending.Accept(ctx)
 		if err == nil {
-			_, err = AuthorizeHost(ctx, h, Permission{View: true, Control: true}, "test-password")
+			_, err = AuthorizeHost(ctx, h, Permission{View: true, Control: true}, "test-password", "Android")
 		}
 		hostResult <- err
 	}()
 	session, err := AuthorizeClient(ctx, conn, "42", "test-password", true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := session.PeerPlatform(); got != "Android" {
+		t.Fatalf("PeerPlatform() = %q, want Android", got)
 	}
 	if err := <-hostResult; err != nil {
 		t.Fatal(err)
@@ -170,7 +173,7 @@ func TestVideoStreamReuseWriteBufAndBufferedRead(t *testing.T) {
 			errCh <- err
 			return
 		}
-		s, err := AuthorizeHost(ctx, h, Permission{View: true}, "")
+		s, err := AuthorizeHost(ctx, h, Permission{View: true}, "", "")
 		if err != nil {
 			errCh <- err
 			return
@@ -181,6 +184,10 @@ func TestVideoStreamReuseWriteBufAndBufferedRead(t *testing.T) {
 	clientSess, err := AuthorizeClient(ctx, conn, "99", "", true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Legacy hosts omit platform from auth_ok; the controller must see "".
+	if got := clientSess.PeerPlatform(); got != "" {
+		t.Fatalf("legacy PeerPlatform() = %q, want empty", got)
 	}
 	var hostSess *Session
 	select {

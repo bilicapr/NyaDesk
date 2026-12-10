@@ -457,13 +457,21 @@ func TestEngineEndToEndQUICSession(t *testing.T) {
 		return e.role == RoleHost && e.event == "session.approved" && e.data["session_id"] == sessionID
 	})
 
-	// Both sides reach session.state == connected
-	ctrlRec.waitEvent(t, 8*time.Second, func(e testEvent) bool {
+	// Both sides reach session.state == connected. The controller learns the
+	// host's friendly platform through the forwarded peer_platform field; the
+	// host-side event must not carry it.
+	ctrlConnected := ctrlRec.waitEvent(t, 8*time.Second, func(e testEvent) bool {
 		return e.role == RoleUI && e.event == "session.state" && e.data["session_id"] == sessionID && e.data["state"] == "connected"
 	})
-	hostRec.waitEvent(t, 8*time.Second, func(e testEvent) bool {
+	if ctrlConnected.data["peer_platform"] != "Android" {
+		t.Fatalf("controller peer_platform = %v, want Android", ctrlConnected.data["peer_platform"])
+	}
+	hostConnected := hostRec.waitEvent(t, 8*time.Second, func(e testEvent) bool {
 		return e.role == RoleHost && e.event == "session.state" && e.data["session_id"] == sessionID && e.data["state"] == "connected"
 	})
+	if _, ok := hostConnected.data["peer_platform"]; ok {
+		t.Fatalf("host state event leaked peer_platform: %+v", hostConnected.data)
+	}
 
 	// Host sends a valid 30-byte LE protocol.md §2.3 video frame -> Controller receives identical bytes.
 	nal := []byte{0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0xCC}

@@ -198,6 +198,11 @@ QPushButton#controlCenterBtn:checked {
     border-color: #a9c2f7;
     color: #1e5ce0;
 }
+QPushButton#controlCenterBtn:disabled {
+    background: #f4f6f9;
+    border-color: #e8ebf0;
+    color: #a8b0bc;
+}
 QFrame#floatingPill {
     background: rgba(20, 24, 32, 215);
     border: 1px solid rgba(255, 255, 255, 0.14);

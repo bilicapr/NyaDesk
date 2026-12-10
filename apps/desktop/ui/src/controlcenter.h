@@ -54,6 +54,10 @@ struct ControlCenterState {
     bool hideFloatBallInFullscreen = false;
     bool hostControlAllowed = false;
     bool hostControlGranted = false;
+
+    // Android peer navigation keys
+    bool peerAndroid = false;
+    bool videoReady = false;
 };
 
 // UU-style cascading Control Center popup menu for RemoteViewWindow.

@@ -87,7 +87,7 @@ Linux / macOS 桌面端需要两阶段授权：本机 UI 发送 `session.accept`
 
 | event | data |
 |---|---|
-| `session.state` | `{session_id, request_id?, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic"\|"relay", addr?, error?, recoverable?:bool}` |
+| `session.state` | `{session_id, request_id?, state:"connecting"\|"authorizing"\|"connected"\|"closed"\|"failed", transport:"quic"\|"relay", addr?, peer_platform?, error?, recoverable?:bool}`（`peer_platform` 仅出现在控制端 `ui` 角色的 `session.state` 中，取自被控端 `auth_ok.platform`；旧对端可能缺失） |
 | `session.permission` | `{session_id, view:bool, control:bool}` |
 | `session.incoming` | `{session_id, from_device_id, from_name?, from_platform?, from_public_ip?, fingerprint, auto_accept, requires_approval, has_pairing_code, allow_control, fps, bitrate_kbps, resolution, codec}`（host 与需要审批时的本机 ui 侧收到连接请求） |
 | `session.approved` | `{session_id, allow:{view:bool, control:bool}}`（由本机 UI 审批通过时通知 host） |
@@ -298,9 +298,11 @@ stream id 由 quic-go 按打开顺序分配（客户端发起的双向流为 0,4
 被控端回复：
 
 ```json
-{"type":"auth_ok","permission":{"view":true,"control":true},"caps":["bin_input","deflate_ctrl","audio"]}
+{"type":"auth_ok","permission":{"view":true,"control":true},"caps":["bin_input","deflate_ctrl","audio"],"platform":"Android"}
 {"type":"auth_fail","reason":"..."}
 ```
+
+`platform` 是被控端的友好平台名（`Windows` / `Linux` / `macOS` / `Android` 等，与 `session.incoming.from_platform` 同风格），控制端据此识别对端类型（例如安卓被控端显示导航键）；旧版被控端不回该字段，控制端须按缺失处理。控制端角色在 `session.state` 中以 `peer_platform` 转出该值。
 
 `permission.control=false` 时仅传输视频。请求端的 local view-only 状态作为内部提示字段
 `view_only:true` 出现在 `auth` 中（不出现在 `auth_ok`），供被控端判断是否需要等待输入流；

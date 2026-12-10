@@ -175,6 +175,71 @@ class DefaultControllerSessionManagerTest {
     }
 
     @Test
+    fun peerPlatformFollowsSessionStateAndClearsOnSwitchAndEnd() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = ::FakeDecoderPort,
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            assertTrue(manager.connect(ConnectRequest(deviceId = "PEER1", mode = ConnectRequest.MODE_CONTROL)).isSuccess)
+
+            transport.sessionStatesFlow.emit(
+                SessionStateEvent(
+                    sessionId = "123456789",
+                    role = SessionStateEvent.ROLE_UI,
+                    state = SessionStateEvent.STATE_CONNECTED,
+                    peerPlatform = "Android",
+                ),
+            )
+            managerScope.advanceUntilIdle()
+            assertEquals("Android", manager.state.value.peerPlatform)
+
+            // Older peers omit peer_platform; the known value must survive.
+            transport.sessionStatesFlow.emit(
+                SessionStateEvent(
+                    sessionId = "123456789",
+                    role = SessionStateEvent.ROLE_UI,
+                    state = SessionStateEvent.STATE_CONNECTED,
+                ),
+            )
+            managerScope.advanceUntilIdle()
+            assertEquals("Android", manager.state.value.peerPlatform)
+
+            // Switching sessions resets the platform until the new peer reports it.
+            assertTrue(manager.connect(ConnectRequest(deviceId = "PEER2", mode = ConnectRequest.MODE_CONTROL)).isSuccess)
+            managerScope.advanceUntilIdle()
+            assertEquals("", manager.state.value.peerPlatform)
+
+            transport.sessionStatesFlow.emit(
+                SessionStateEvent(
+                    sessionId = "123456789",
+                    role = SessionStateEvent.ROLE_UI,
+                    state = SessionStateEvent.STATE_CONNECTED,
+                    peerPlatform = "Windows",
+                ),
+            )
+            managerScope.advanceUntilIdle()
+            assertEquals("Windows", manager.state.value.peerPlatform)
+
+            transport.sessionStatesFlow.emit(
+                SessionStateEvent(
+                    sessionId = "123456789",
+                    role = SessionStateEvent.ROLE_UI,
+                    state = SessionStateEvent.STATE_CLOSED,
+                ),
+            )
+            managerScope.advanceUntilIdle()
+            assertEquals("", manager.state.value.peerPlatform)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
     fun connectRoutesFramesTracksStatsAndReleasesHeldInputsOnPermissionRevokeAndDisconnect() = runTest {
         val transport = FakeNetTransport()
         val managerScope = TestScope(StandardTestDispatcher(testScheduler))

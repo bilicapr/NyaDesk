@@ -2,6 +2,7 @@ package com.nyadesk.flutter
 
 import android.content.Context
 import com.nyadesk.android.AppLanguage
+import com.nyadesk.android.core.ControllerSessionState
 import com.nyadesk.android.domain.appearance.ThemeMode
 import com.nyadesk.android.domain.devices.PairingMode
 import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
@@ -24,16 +25,7 @@ internal fun encodeState(
         "device" to mapOf("id" to s.deviceInfo.deviceId, "name" to s.deviceInfo.name),
         "pairingCode" to s.activePairingCode, "pairingRemaining" to s.pairingRemainingSec,
         "refreshingPairing" to s.isRefreshingPairing, "connecting" to s.isConnecting,
-        "controller" to mapOf(
-            "sessionId" to c.sessionId, "deviceId" to c.peerDeviceId, "label" to c.peerLabel,
-            "state" to c.connectionState, "transport" to c.transport, "rtt" to c.rttMs,
-            "view" to c.permission.view, "control" to c.permission.control,
-            "width" to c.videoWidth, "height" to c.videoHeight, "codec" to c.codecName,
-            "videoReady" to c.videoReady, "decodeFps" to c.decodeFps,
-            "touchMode" to if (c.touchMode.name == "TOUCHPAD") "trackpad" else "direct",
-            "clipboardSync" to c.clipboardSyncEnabled,
-            "error" to c.errorMessage,
-        ),
+        "controller" to controllerSnapshot(c),
         "host" to mapOf(
             "enabled" to h.enabled, "capture" to h.mediaProjectionGranted, "accessibility" to h.accessibilityEnabled,
             "incoming" to h.pendingIncoming?.let {
@@ -61,6 +53,18 @@ internal fun encodeState(
         "language" to AppLanguage.selected(context).substringBefore(','),
     )
 }
+
+internal fun controllerSnapshot(c: ControllerSessionState): Map<String, Any?> = mapOf(
+    "sessionId" to c.sessionId, "deviceId" to c.peerDeviceId, "label" to c.peerLabel,
+    "peerPlatform" to c.peerPlatform,
+    "state" to c.connectionState, "transport" to c.transport, "rtt" to c.rttMs,
+    "view" to c.permission.view, "control" to c.permission.control,
+    "width" to c.videoWidth, "height" to c.videoHeight, "codec" to c.codecName,
+    "videoReady" to c.videoReady, "decodeFps" to c.decodeFps,
+    "touchMode" to if (c.touchMode.name == "TOUCHPAD") "trackpad" else "direct",
+    "clipboardSync" to c.clipboardSyncEnabled,
+    "error" to c.errorMessage,
+)
 
 internal fun applySetting(form: SettingsFormState, key: String, value: Any): SettingsFormState = when (key) {
     "serverUrl" -> form.copy(serverUrl = value as String)

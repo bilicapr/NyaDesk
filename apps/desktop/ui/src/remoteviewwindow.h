@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QElapsedTimer>
 #include <QJsonObject>
+#include <QList>
 #include <QPointer>
 #include <QString>
 #include <QTimer>
@@ -31,7 +32,9 @@ public:
     ~RemoteViewWindow() override;
 
     QString sessionId() const { return m_sessionId; }
+    QString peerPlatform() const { return m_peerPlatform; }
     void setVideoCodecs(const QJsonArray &codecs);
+    void setPeerPlatform(const QString &platform);
     void setPermission(bool view, bool control);
     bool sessionEnded() const { return m_sessionEnded; }
     void handleControlEvent(const QJsonObject &data);
@@ -61,6 +64,8 @@ private:
     void detachVideoSink();
     bool hasControlGrant() const;
     bool hasEffectiveControl() const;
+    void updateAndroidNav();
+    void sendAndroidNavKeys(const QList<quint16> &codes);
     void sendClipboardSyncIntent();
     void setViewOnly(bool enabled);
     void revokeRemoteControl();
@@ -98,6 +103,11 @@ private:
     QAction *m_audioAction = nullptr;
     QPushButton *m_audioButton = nullptr;
     QPushButton *m_muteButton = nullptr;
+    // Android navigation keys, only visible for an Android peer.
+    QWidget *m_androidNav = nullptr;
+    QPushButton *m_androidBackBtn = nullptr;
+    QPushButton *m_androidHomeBtn = nullptr;
+    QPushButton *m_androidRecentsBtn = nullptr;
     QPushButton *m_debugButton = nullptr;
     QPushButton *m_controlCenterButton = nullptr;
 
@@ -115,6 +125,8 @@ private:
     double m_rttMs = -1.0;
     QString m_transport;
     QString m_sessionId;
+    QString m_peerPlatform;
+    bool m_frameReady = false;
     QRect m_normalGeometry;
     QByteArray m_lastClipboardHash;
     bool m_viewAllowed = true;

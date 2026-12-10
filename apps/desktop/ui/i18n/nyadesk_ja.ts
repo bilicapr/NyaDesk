@@ -220,6 +220,10 @@
             <translation>システムショートカットをリモート側に送信</translation>
         </message>
         <message>
+            <source>安卓导航</source>
+            <translation>Android ナビゲーション</translation>
+        </message>
+        <message>
             <source>开启时，系统快捷键（如 Alt+Tab、Win 键）将传给被控端。</source>
             <translation>Alt+Tab や Windows キーなどをリモート側に送信します。</translation>
         </message>
@@ -1248,6 +1252,30 @@
         <message>
             <source>切换静音</source>
             <translation>ミュートを切り替え</translation>
+        </message>
+        <message>
+            <source>返回</source>
+            <translation>戻る</translation>
+        </message>
+        <message>
+            <source>主页</source>
+            <translation>ホーム</translation>
+        </message>
+        <message>
+            <source>最近任务</source>
+            <translation>最近のアプリ</translation>
+        </message>
+        <message>
+            <source>发送 Android 返回键 (Esc)</source>
+            <translation>Android の戻るキー (Esc) を送信</translation>
+        </message>
+        <message>
+            <source>发送 Android 主页键 (Home)</source>
+            <translation>Android のホームキー (Home) を送信</translation>
+        </message>
+        <message>
+            <source>发送 Android 最近任务键 (Alt+Tab)</source>
+            <translation>Android の最近のアプリキー (Alt+Tab) を送信</translation>
         </message>
         <message>
             <source>已静音</source>

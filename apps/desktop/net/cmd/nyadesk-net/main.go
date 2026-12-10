@@ -18,7 +18,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.68"
+const version = "0.2.69"
 
 func main() {
 	if err := run(); err != nil {
@@ -110,6 +110,7 @@ func run() error {
 	}
 	sockets.WarmSTUN(ctx, cfg.STUN)
 	sm := session.NewOwned(ctx, sockets, transport, id, app, log, os.Getenv("NYADESK_SESSION_PASSWORD"))
+	sm.SetLocalPlatform(friendlyPlatform())
 	app.sessions.Store(sm)
 	defer sm.Close()
 	go app.watchNetwork()

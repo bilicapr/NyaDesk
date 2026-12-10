@@ -220,6 +220,10 @@
             <translation>Send system shortcuts to the remote device</translation>
         </message>
         <message>
+            <source>安卓导航</source>
+            <translation>Android navigation</translation>
+        </message>
+        <message>
             <source>开启时，系统快捷键（如 Alt+Tab、Win 键）将传给被控端。</source>
             <translation>Forward system shortcuts such as Alt+Tab and the Windows key.</translation>
         </message>
@@ -1248,6 +1252,30 @@ Start a remote session now?</translation>
         <message>
             <source>切换静音</source>
             <translation>Toggle mute</translation>
+        </message>
+        <message>
+            <source>返回</source>
+            <translation>Back</translation>
+        </message>
+        <message>
+            <source>主页</source>
+            <translation>Home</translation>
+        </message>
+        <message>
+            <source>最近任务</source>
+            <translation>Recents</translation>
+        </message>
+        <message>
+            <source>发送 Android 返回键 (Esc)</source>
+            <translation>Send Android Back (Esc)</translation>
+        </message>
+        <message>
+            <source>发送 Android 主页键 (Home)</source>
+            <translation>Send Android Home</translation>
+        </message>
+        <message>
+            <source>发送 Android 最近任务键 (Alt+Tab)</source>
+            <translation>Send Android Recents (Alt+Tab)</translation>
         </message>
         <message>
             <source>已静音</source>

@@ -266,6 +266,8 @@ class SessionConnectionDetails extends StatelessWidget {
     };
     final details = <(String, String)>[
       (t.text('connectionState'), t.text(SessionStage.of(app).label)),
+      if (app.peerPlatform.isNotEmpty)
+        (t.text('peerPlatform'), app.peerPlatform),
       if (app.connected && transport != null)
         (t.text('connectionType'), transport),
       if (rtt != null) (t.text('latency'), '${rtt.round()} ms'),

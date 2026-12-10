@@ -36,7 +36,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.68"
+	Version = "0.2.69"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -366,6 +366,7 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 	e.transport = transport
 
 	sm := session.New(ctx, sockets, transport, id, e, log, cfg.SessionPassword)
+	sm.SetLocalPlatform(e.friendlyPlatform)
 	e.sessions.Store(sm)
 
 	// Start dispatcher loops before signaling/sessions so callbacks are ready immediately.

@@ -15,6 +15,8 @@ data class ControllerSessionState(
     val sessionId: String? = null,
     val peerDeviceId: String = "",
     val peerLabel: String = "",
+    /** Peer operating system reported by `session.state`; empty for older peers. */
+    val peerPlatform: String = "",
     val connectionState: String = STATE_IDLE,
     val transport: String = SessionStateEvent.TRANSPORT_QUIC,
     val remoteAddr: String? = null,

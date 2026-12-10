@@ -428,6 +428,22 @@ void ControlCenterMenu::rebuild() {
             emit sendSystemKeysToggled(!m_state.sendSystemKeys);
         });
 
+        if (m_state.peerAndroid) {
+            addSectionHeader(periMenu, I18n::tr("安卓导航"));
+            auto addNav = [this, periMenu](const char *label, const QList<quint16> &codes) {
+                const QString text = I18n::tr(label);
+                auto *a = addRichItem(periMenu, QStringLiteral("chevron-right"), text, QString());
+                a->setEnabled(m_state.hostControlAllowed && m_state.videoReady);
+                connect(a, &QAction::triggered, this, [this, text, codes] {
+                    emit keyComboRequested(text, codes);
+                });
+            };
+            addNav(QT_TRANSLATE_NOOP("NyaDesk", "返回"), {0x29});
+            addNav(QT_TRANSLATE_NOOP("NyaDesk", "主页"), {0x4A});
+            addNav(QT_TRANSLATE_NOOP("NyaDesk", "最近任务"), {0xE2, 0x2B});
+            periMenu->addSeparator();
+        }
+
         QMenu *comboMenu =
             createStyledSubmenu(QStringLiteral("keyboard"), I18n::tr("发送快捷组合键"), periMenu);
         auto addCombo = [this, comboMenu](const QString &label, const QList<quint16> &codes) {

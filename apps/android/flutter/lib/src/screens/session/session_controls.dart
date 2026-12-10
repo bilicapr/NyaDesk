@@ -9,13 +9,14 @@ enum SessionPanel {
   details('connectionDetails'),
   keyboard('keyboard'),
   shortcuts('shortcuts'),
+  navigation('navigation'),
   display('sessionDisplay');
 
   const SessionPanel(this.label);
   final String label;
 
   bool get needsInput => switch (this) {
-    keyboard || shortcuts => true,
+    keyboard || shortcuts || navigation => true,
     details || display => false,
   };
 }
@@ -70,6 +71,12 @@ class SessionControlBar extends StatelessWidget {
           label: t.text('quickKeys'),
           onTap: () => openPanel(SessionPanel.shortcuts),
         ),
+        if (app.peerIsAndroid)
+          _ControlButton(
+            icon: Icons.navigation_outlined,
+            label: t.text('navigation'),
+            onTap: () => openPanel(SessionPanel.navigation),
+          ),
       ],
       if (app.hasControl)
         _ControlButton(
@@ -126,10 +133,27 @@ class SessionControlBar extends StatelessWidget {
               )
             : Padding(
                 padding: const EdgeInsets.fromLTRB(4, 4, 4, 2),
-                child: Row(
-                  children: [
-                    for (final action in actions) Expanded(child: action),
-                  ],
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    // With many actions the row would overflow; fall back to a
+                    // horizontal scroll while keeping every key reachable.
+                    final width = (constraints.maxWidth / actions.length)
+                        .clamp(48.0, 84.0)
+                        .toDouble();
+                    final row = Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        for (final action in actions)
+                          SizedBox(width: width, child: action),
+                      ],
+                    );
+                    return width * actions.length > constraints.maxWidth
+                        ? SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: row,
+                          )
+                        : row;
+                  },
                 ),
               ),
       ),
@@ -418,6 +442,43 @@ class SessionPointerControls extends StatelessWidget {
       ),
     ],
   );
+}
+
+class SessionNavigationKeys extends StatelessWidget {
+  const SessionNavigationKeys({super.key, required this.app});
+
+  final NyaApp app;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    return Row(
+      children: [
+        Expanded(
+          child: _ControlButton(
+            icon: Icons.arrow_back,
+            label: t.text('navBack'),
+            onTap: () => unawaited(app.key(0x29)), // HID Escape
+          ),
+        ),
+        Expanded(
+          child: _ControlButton(
+            icon: Icons.home_outlined,
+            label: t.text('navHome'),
+            onTap: () => unawaited(app.key(0x4a)), // HID Home
+          ),
+        ),
+        Expanded(
+          child: _ControlButton(
+            icon: Icons.crop_square,
+            label: t.text('navRecents'),
+            // Left Alt + Tab opens Android's recent tasks.
+            onTap: () => unawaited(app.combo([0xe2, 0x2b])),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
 class SessionKeyboard extends StatefulWidget {

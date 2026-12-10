@@ -72,6 +72,7 @@ type controlMessage struct {
 	RTTMs      float64         `json:"rtt_ms,omitempty"`
 	Data       json.RawMessage `json:"data,omitempty"`
 	Caps       []string        `json:"caps,omitempty"`
+	Platform   string          `json:"platform,omitempty"`
 	Compressed string          `json:"z,omitempty"`
 }
 
@@ -80,6 +81,7 @@ type Session struct {
 	Permission    Permission
 	log           *slog.Logger
 	sessionID     string
+	peerPlatform  string
 	client        bool
 	binInput      bool
 	deflateCtrl   bool
@@ -208,6 +210,7 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 		Permission:   *reply.Permission,
 		log:          log,
 		sessionID:    id,
+		peerPlatform: reply.Platform,
 		client:       true,
 		binInput:     hasCap(reply.Caps, capBinInput),
 		deflateCtrl:  hasCap(reply.Caps, capDeflateCtrl),
@@ -217,7 +220,7 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 	}
 	log.Info("quic authorization accepted", "permission_view", reply.Permission.View,
 		"permission_control", reply.Permission.Control, "caps", reply.Caps,
-		"elapsed_ms", time.Since(start).Milliseconds())
+		"peer_platform", reply.Platform, "elapsed_ms", time.Since(start).Milliseconds())
 	video, err := c.OpenStreamSync(ctx)
 	if err != nil {
 		return fail("open video stream", err)
@@ -266,7 +269,7 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 	return s, nil
 }
 
-func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedPassword string, logs ...*slog.Logger) (*Session, error) {
+func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedPassword, localPlatform string, logs ...*slog.Logger) (*Session, error) {
 	log := componentLogger()
 	if len(logs) > 0 && logs[0] != nil {
 		log = logs[0].With("component", "quicx")
@@ -305,12 +308,12 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 		return nil, ErrAuth
 	}
 	negotiated := intersectCaps(h.request.Caps)
-	if err := writeJSON(h.stream, controlMessage{Type: "auth_ok", Permission: &allow, Caps: negotiated}); err != nil {
+	if err := writeJSON(h.stream, controlMessage{Type: "auth_ok", Permission: &allow, Caps: negotiated, Platform: localPlatform}); err != nil {
 		return fail("write auth reply", err)
 	}
 	h.stream.SetWriteDeadline(time.Time{})
 	log.Info("quic authorization accepted", "permission_view", allow.View,
-		"permission_control", allow.Control, "caps", negotiated)
+		"permission_control", allow.Control, "caps", negotiated, "local_platform", localPlatform)
 	video, err := h.conn.AcceptStream(ctx)
 	if err != nil {
 		return fail("accept video stream", err)
@@ -380,6 +383,15 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 // AudioAvailable reports whether this session negotiated and established the
 // QUIC audio stream (protocol.md §2.4).
 func (s *Session) AudioAvailable() bool { return s != nil && s.audio != nil }
+
+// PeerPlatform reports the friendly platform name the host announced in
+// auth_ok. It is empty for older hosts that predate the field.
+func (s *Session) PeerPlatform() string {
+	if s == nil {
+		return ""
+	}
+	return s.peerPlatform
+}
 
 // InputExpected reports whether an input stream is (or may still be) present.
 // It is false only when the peer announced a view-only session before audio

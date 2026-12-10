@@ -71,7 +71,7 @@ func openTestSessionPair(t *testing.T, ctx context.Context, allow Permission) (c
 			errCh <- err
 			return
 		}
-		s, err := AuthorizeHost(ctx, h, allow, "")
+		s, err := AuthorizeHost(ctx, h, allow, "", "")
 		if err != nil {
 			errCh <- err
 			return

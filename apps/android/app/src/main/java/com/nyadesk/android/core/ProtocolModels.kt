@@ -120,6 +120,8 @@ data class SessionStateEvent(
     val state: String,
     val transport: String = TRANSPORT_QUIC,
     val addr: String? = null,
+    @SerialName("peer_platform")
+    val peerPlatform: String = "",
     val error: ProtocolError? = null,
     val recoverable: Boolean = false,
 ) {

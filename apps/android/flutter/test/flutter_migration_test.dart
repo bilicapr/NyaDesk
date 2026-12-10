@@ -9,6 +9,7 @@ import 'package:nyadesk_phone/src/native/channel_port.dart';
 import 'package:nyadesk_phone/src/native/nya_app.dart';
 import 'package:nyadesk_phone/src/screens/remote_session.dart';
 import 'package:nyadesk_phone/src/screens/session/remote_viewport.dart';
+import 'package:nyadesk_phone/src/screens/session/session_controls.dart';
 import 'package:nyadesk_phone/src/strings.dart';
 
 class FakeNativePort implements NativePort {
@@ -130,6 +131,70 @@ void main() {
       expect(await app.sendText('hello'), isTrue);
       expect(port.calls.last.$1, 'keyboard');
       expect(port.calls.last.$2, {'text': 'hello', 'sessionId': '12'});
+    },
+  );
+
+  testWidgets(
+    'shows Android navigation keys only when the peer reports Android',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      final port = FakeNativePort();
+      final app = await start(tester, port);
+      const connected = {
+        'sessionId': '55',
+        'state': 'connected',
+        'view': true,
+        'control': true,
+        'videoReady': true,
+        'touchMode': 'direct',
+      };
+      port.publish({'controller': connected});
+      await tester.pumpAndSettle();
+      expect(app.peerPlatform, '');
+      expect(app.peerIsAndroid, isFalse);
+      expect(find.byTooltip('Navigation'), findsNothing);
+
+      port.publish({
+        'controller': {...connected, 'peerPlatform': ' Android '},
+      });
+      await tester.pumpAndSettle();
+      expect(app.peerPlatform, 'Android');
+      expect(app.peerIsAndroid, isTrue);
+      expect(find.byTooltip('Navigation'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Navigation'));
+      await tester.pumpAndSettle();
+      final nav = find.byType(SessionNavigationKeys);
+      expect(nav, findsOneWidget);
+      await tester.tap(find.descendant(of: nav, matching: find.byTooltip('Back')));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$1, 'keyCombo');
+      expect(port.calls.last.$2, {
+        'sessionId': '55',
+        'codes': [0x29],
+      });
+      await tester.tap(find.descendant(of: nav, matching: find.byTooltip('Home')));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$2, {
+        'sessionId': '55',
+        'codes': [0x4a],
+      });
+      await tester.tap(
+        find.descendant(of: nav, matching: find.byTooltip('Recent apps')),
+      );
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$2, {
+        'sessionId': '55',
+        'codes': [0xe2, 0x2b],
+      });
+      expect(tester.takeException(), isNull);
     },
   );
 

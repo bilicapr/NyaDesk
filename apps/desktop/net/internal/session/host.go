@@ -78,7 +78,7 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	}
 	authCtx, stopAuth := context.WithTimeout(e.ctx, 6*time.Second)
 	authStart := time.Now()
-	link, err := quicx.AuthorizeHost(authCtx, h, allow, m.password, m.log)
+	link, err := quicx.AuthorizeHost(authCtx, h, allow, m.password, m.localPlatform(), m.log)
 	stopAuth()
 	if err != nil {
 		m.log.Warn("host authorization failed", "session_id", e.id, "role", e.role,
