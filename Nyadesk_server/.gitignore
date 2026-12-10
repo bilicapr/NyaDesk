@@ -1,0 +1,12 @@
+# node_modules
+node_modules/
+
+# wrangler
+.wrangler/
+dist/
+
+# wrangler --persist-to（本地开发状态目录）
+.data/
+
+# docker 持久化数据
+data/

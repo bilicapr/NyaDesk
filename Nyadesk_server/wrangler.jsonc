@@ -1,0 +1,23 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "nyadesk-signal",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-06",
+  "send_metrics": false,
+  "exports": {
+    "DeviceDO": { "type": "durable-object", "storage": "sqlite" },
+    "PairingDO": { "type": "durable-object", "storage": "sqlite" },
+    // RelayDO holds no durable state (opaque QUIC datagrams only), but wrangler
+    // requires an explicit storage backend for every exported Durable Object
+    // class; omitting it fails startup with
+    // `"exports.RelayDO.storage" is required for state "created"`.
+    "RelayDO": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "DEVICE_DO", "class_name": "DeviceDO" },
+      { "name": "PAIRING_DO", "class_name": "PairingDO" },
+      { "name": "RELAY_DO", "class_name": "RelayDO" }
+    ]
+  }
+}
