@@ -65,7 +65,7 @@ make ui dist
 
 安装包和便携 ZIP 均不附带 `使用说明.txt`、`docs/` 或 `README.md`；文档保留在源码仓库。
 
-Windows 上 `make dist` 默认出 Debug 包。正式分发使用 Release 构建。[Windows Release 打包流程](../README.md#为非开发机打包-release-版)
+Windows 上 `make dist` 默认出 Debug 包。正式分发使用 Release 构建。[Windows Release 打包流程](../../../README.md#为非开发机打包-release-版)
 
 ## 安装与首次运行
 
@@ -92,7 +92,7 @@ Windows 上 `make dist` 默认出 Debug 包。正式分发使用 Release 构建�
 
 ## Linux 安装包与 macOS 开发构建
 
-Ubuntu 24.04 x64 使用 `apt` 安装 `.deb`。包内包括客户端、Rust 核心、两个辅助进程、字体和应用菜单入口，Qt 和 PipeWire 库由系统包提供。使用同一个 `nyadesk` 包名覆盖更新，用户配置独立保存在当前用户的数据目录。每次发布都将 Linux `.deb` 与同版本的 Windows 安装包和便携 ZIP 上传到 GitHub Release。[Linux 打包方式](../README.md#打包-ubuntu-2404-x64-安装版)
+Ubuntu 24.04 x64 使用 `apt` 安装 `.deb`。包内包括客户端、Rust 核心、两个辅助进程、字体和应用菜单入口，Qt 和 PipeWire 库由系统包提供。使用同一个 `nyadesk` 包名覆盖更新，用户配置独立保存在当前用户的数据目录。每次发布都将 Linux `.deb` 与同版本的 Windows 安装包和便携 ZIP 上传到 GitHub Release。[Linux 打包方式](../../../README.md#打包-ubuntu-2404-x64-安装版)
 
 macOS 继续提供源码开发预览。Wayland 被控端在用户图形会话内通过 PipeWire 和桌面 portal 请求共享权限。[跨平台开发与验证](desktop-portability.md)
 

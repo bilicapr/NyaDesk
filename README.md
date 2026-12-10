@@ -1,34 +1,321 @@
-# NyaDesk
+<p align="center"><img src="apps/android/LOGO.png" width="112" alt="NyaDesk Logo"></p>
 
-NyaDesk 是一款远程桌面与远程协助工具：P2P QUIC 直连优先、可回退加密中继，覆盖 Windows/Linux 桌面端与 Android 端。
+<h1 align="center">NyaDesk</h1>
+
+<p align="center">
+开源的远程桌面与远程协助工具：P2P QUIC 直连优先，失败时回退加密中继。<br>
+Windows / Linux / Android / iOS，自托管信令，端到端 TLS 1.3 + 身份校验。
+</p>
+
+<p align="center">
+<img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue">
+<img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20Android%20%7C%20iOS-lightgrey">
+<img alt="Signal" src="https://img.shields.io/badge/signal-Cloudflare%20Workers-orange">
+</p>
+
+<p align="center">
+<a href="https://github.com/bilicapr/NyaDesk/releases">下载</a> ·
+<a href="#部署信令服务">部署信令服务</a> ·
+<a href="#从源码构建">源码构建</a> ·
+<a href="#常见问题">常见问题</a> ·
+<a href="#开发文档">开发文档</a>
+</p>
+
+---
+
+NyaDesk 是一款远程桌面与远程协助工具。在两台设备上运行同一个客户端，就可以发起协助、查看对方桌面，或在获得授权后操作键盘鼠标。连接优先尝试 P2P 直连，也可以回退到你自己部署的信令与中继服务。
+
+GitHub Releases 提供 Windows x64 安装版和便携版，以及 Ubuntu 24.04 x64 的 Linux 预览安装包；Android 提供调试签名的 Pre-release APK。macOS 提供源码开发预览，iOS 当前为源码构建的控制端。Linux / macOS / Android 的被控端需本机同意后才会共享桌面。
+
+## 主要功能
+
+- **远程协助**：通过 9 字符设备 ID 发出邀请，或用 6 位配对码查找设备；被控端可对请求选择同意、仅观看或拒绝，仅观看与控制是两种不同权限。
+- **独立远程窗口**：会话在单独窗口中打开，可切换远端显示器、全屏、截图，并查看实时延迟与解码帧率。
+- **画质与输入**：可调分辨率、帧率与码率；默认 H.264，HEVC 取决于设备与驱动。获得控制权限后可转发键鼠与系统快捷键，支持双向文本剪贴板同步。
+- **设备与偏好**：收藏设备、最近连接、系统托盘；界面提供简体中文、繁體中文、English、日本語，支持浅色 / 深色外观。
+- **直连与中继**：STUN 探测候选地址，优先 IPv6，兜底 IPv4；UDP 直连失败且两端配置允许时回退 WebSocket 中继，内部仍是加密的 QUIC 数据，信令服务看不到画面与输入内容。
+
+## 下载
+
+| 平台 | 安装包 | 说明 |
+| --- | --- | --- |
+| Windows x64 | `NyaDesk-Setup-<版本>.exe` / `NyaDesk-win64-<版本>.zip` | 安装版 / 便携版，见 [Releases](https://github.com/bilicapr/NyaDesk/releases) |
+| Ubuntu 24.04 x64 | `nyadesk_<版本>_amd64.deb` | `sudo apt install './nyadesk_<版本>_amd64.deb'` |
+| Android 8.0+ | `NyaDesk-Android-<版本>-<架构>-debug-signed.apk` | arm64-v8a / armeabi-v7a / x86_64，Pre-release，见 [归档仓库 Releases](https://github.com/bilicapr/NyaDesk_Phone/releases) |
+| macOS | 源码构建 | 开发预览，见[跨平台开发](apps/desktop/docs/desktop-portability.md) |
+| iOS 16+ | 源码构建 | 控制端，见[从源码构建 → iOS](#ios) |
+
+### 安装 Linux 客户端（Ubuntu 24.04 x64）
+
+从 [Releases](https://github.com/bilicapr/NyaDesk/releases) 下载 `nyadesk_<版本>_amd64.deb`，在下载目录运行：
+
+```bash
+sudo apt install './nyadesk_<版本>_amd64.deb'
+```
+
+安装后从应用菜单启动 NyaDesk，也可以运行 `nyadesk`。更新时安装新版 `.deb`，卸载使用 `sudo apt remove nyadesk`。Wayland 被控端需要当前桌面对应的 portal 后端，见[被控端授权](apps/desktop/docs/desktop-portability.md#被控端授权)。
+
+### 安装 Windows 客户端
+
+Windows 便携版需完整解压，`bin/`、Qt 插件目录与同目录 DLL 都要保留，不要只复制 `nyadesk.exe`。正常启动时主程序会自动拉起本机的 `nyadesk-net.exe` 与 `nyadesk-host.exe`。防火墙询问 `nyadesk-net.exe` 时按所在网络策略放行需要的 UDP，不必关闭防火墙。
+
+## 第一次远程协助
+
+1. **两端**打开 NyaDesk，在 **设置 → 网络 → 信令服务器** 填入同一个可访问的服务地址（如 `https://signal.example.com`），等待显示 **信令已连接**。源码默认的 `http://127.0.0.1:8787` 只用于本机开发：两台电脑上的 `127.0.0.1` 指向各自本机，同一局域网也不能用。
+2. **被控端**进入 **开始协助 → 本设备**，把显示的 9 字符设备 ID 发给可信的协助者。
+3. **控制端**进入 **开始协助 → 远控伙伴设备**，填入对方 ID，点击 **连接**。
+4. **被控端**核对邀请方设备后，选择 **同意**、**仅观看** 或 **拒绝**。
+5. 结束时在远程窗口关闭会话，或被控端点击 **断开**。关闭主窗口后程序留在托盘时仍可收到邀请；要下线请从托盘选择 **退出 NyaDesk**。
+
+被控端可在 **设置 → 安全** 编辑自定义验证码（6 位英文字母或数字，区分大小写），并通过 **刷新策略** 调整临时码更换频率。**允许他人远程协助** 开关默认关闭；只用设备 ID 发出的请求始终需要人工确认。不要把验证码发到公开聊天或截图中。
+
+## 部署信令服务
+
+NyaDesk 的信令服务位于 [`apps/server/`](apps/server/)，是 Cloudflare Worker + SQLite-backed Durable Objects，负责设备注册（Ed25519 签名挑战）、一次性配对码、在线状态与 offer/answer/candidate 转发。视频与键鼠流量不经过这里（P2P QUIC 直连），中继时也只转发加密数据。两端客户端连接同一个信令服务即可，不需要各自部署一份。
+
+### 方式一：Cloudflare 一键部署（推荐）
+
+仓库已带可用的 [`wrangler.jsonc`](apps/server/wrangler.jsonc)（Worker 名、入口、三个 SQLite Durable Object 及其绑定全部就绪），可以直接在 Cloudflare 控制台连接仓库部署：
+
+1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Workers** → **Connect to Git**。
+2. 授权 GitHub 并选择仓库 `bilicapr/NyaDesk`，分支 `main`。
+3. **Root directory 填 `apps/server`**（monorepo 关键步骤，否则找不到 wrangler 配置）。
+4. Build command 填 `npm ci`，Deploy command 保持 `npx wrangler deploy`。
+5. 点击 **Deploy**，得到 `https://nyadesk-signal.<你的子域>.workers.dev` 地址，填进客户端的 **信令服务器** 设置。
+
+也可以使用一键按钮（自动引导授权并创建 Worker）：
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bilicapr/NyaDesk/tree/main/apps/server)
+
+之后每次向 `main` 推送 `apps/server/` 的改动会自动构建部署。免费额度注意：Durable Object 请求按条计费，不适合用它承载视频中继；此服务只做信令与加密转发。
+
+### 方式二：本机开发
+
+```bash
+cd apps/server
+npm install
+npm run dev        # wrangler dev，默认端口 8787
+npm test           # tsc --noEmit
+npm run verify     # 端到端验证（需先 npm run dev）
+```
+
+单独跑 `npm run verify` 时可用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify` 启动测试实例，使用独立测试数据并缩短配对码过期时间。
+
+### 方式三：手动 wrangler 部署
+
+```bash
+cd apps/server
+npm ci
+npx wrangler login
+npx wrangler deploy
+```
+
+### 方式四：Docker 自托管（不用 Cloudflare 账号）
+
+```bash
+cd apps/server
+docker compose up -d --build
+docker compose ps
+curl http://127.0.0.1:12827/v1/health
+```
+
+容器内用 `wrangler dev` 的本地 workerd 模式运行。默认只绑定 `127.0.0.1:12827`，容器自身不终结 TLS，对公网服务必须由 Caddy/Nginx 反代接管并在 `127.0.0.1` 上转发；反代需透传 WebSocket 的 `Upgrade` / `Connection` 头。
+
+设备注册、令牌与 Durable Objects 的 SQLite 状态都在 `apps/server/data`（实际根是 `./data/v3`）。`docker compose down` 不会删它，手动删除才会清空。备份前先 `docker compose stop signal`，再连同 `-wal`/`-shm` 整个目录一起拷，运行中直接拷是 WAL 活动库，可能拿到不一致快照。
+
+按来源地址的配额（30 次/分钟）默认关闭：没有反代覆盖时客户端可以自带 `CF-Connecting-IP` 头，信任它等于放弃限额。由反代覆盖该头的部署需显式声明 `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP`，并让反代写入真实客户端 IP（Nginx：`proxy_set_header CF-Connecting-IP $remote_addr;`；Caddy：`header_up CF-Connecting-IP {remote_host}`）。不设时配对请求只受按设备的限额（10 次/分钟）约束。
+
+健康检查只探 `/v1/health`（进程存活），不校验 DO 存储；存储只读或损坏时它仍可能报 healthy，排查时请直接打一次注册/配对接口。
+
+## 架构
+
+```text
+控制端                                   被控端
+nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)──▶ nyadesk-net ── IPC ── nyadesk-host
+                                        │                                  │
+                                        └──────── WS 信令 ── Worker ────────┘
+```
+
+| 组件 | 语言 | 形态 | 职责 |
+| --- | --- | --- | --- |
+| `nyadesk-net` | Go | 每图形会话一个守护进程 | 信令客户端、STUN/打洞、QUIC 会话、本地 IPC 服务 |
+| `nyadesk-core` | Rust | cdylib + rlib | 屏幕捕获、H.264 编解码、输入注入、C ABI |
+| `nyadesk-host` | Rust | 被控端守护进程 | 经 IPC 接入 net；采集→编码→推帧；收输入→注入 |
+| `nyadesk-ui` | C++/Qt6 | 控制端 GUI | 设备/配对码、远程画面、键鼠转发、设置 |
+| `nyadesk-signal` | TypeScript | Cloudflare Worker + DO | 设备注册、配对码、在线状态、信令转发 |
+
+Qt 客户端通过 C ABI 调用 Rust 媒体核心解码，由独立窗口呈现画面；Windows 被控端使用 DXGI 捕获，编码后送往网络进程，并在获准的会话中通过 SendInput 注入键鼠。一个桌面端既能发起协助，也能作为被控端接收协助。
+
+### 安全
+
+设备身份基于本地生成的 Ed25519 密钥；会话使用 QUIC / TLS 1.3 并校验对端身份与证书指纹。信令服务参与设备注册和身份信息交换、能看到连接元数据，因此应使用可信的信令服务并为跨设备部署启用 HTTPS。仅观看与远程控制是不同的会话权限，能看到画面不代表获得输入权限。首次连接的信任假设见 [安全模型](apps/desktop/docs/security.md#2-信任假设)。
 
 ## 仓库结构
 
 ```
 apps/
-├── desktop/   Windows/Linux 桌面客户端：Rust core/host + Go net 守护进程 + Qt6 UI
+├── desktop/   Windows/Linux/macOS 桌面客户端：Rust core/host + Go net 守护进程 + Qt6 UI
 ├── server/    Cloudflare Worker 信令与中继服务（SQLite Durable Objects）
-└── android/   Android 客户端：Flutter 壳 + Kotlin + JNI + 嵌入式 Go 引擎
+└── android/   Android/iOS 客户端：Flutter 壳 + Kotlin + JNI + 嵌入式 Go 引擎
 ```
 
-三个子项目由原独立仓库经 git subtree 合并，提交历史保留。
+- [`apps/desktop/net/`](apps/desktop/net/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`net/mobile/capi` 同时是移动端的 Go 引擎。
+- [`apps/desktop/core/`](apps/desktop/core/) · [`apps/desktop/host/`](apps/desktop/host/) Rust 媒体核心、C ABI 与被控端进程。
+- [`apps/desktop/ui/`](apps/desktop/ui/) C++ / Qt Widgets 桌面程序。
+- [`apps/server/src/`](apps/server/src/) Worker 路由、设备、配对与中继 DO。
+- [`apps/android/flutter/`](apps/android/flutter/) Android 与 iOS 共用的 Flutter 界面与会话导航。
+- [`apps/android/app/`](apps/android/app/) Android 原生模块：会话、持久化、共享、输入与解码。
 
-## 构建入口
+## 从源码构建
 
-| 目标 | 位置 | 命令 |
-| --- | --- | --- |
-| 桌面客户端 | `apps/desktop/` | `make`（详见 [apps/desktop/README.md](apps/desktop/README.md)） |
-| 信令服务 | `apps/server/` | `npm ci && npm run dev` |
-| 端到端联调 | `apps/desktop/` | `make e2e`（自动使用 `apps/server/`） |
-| Android | `apps/android/` | `scripts/package-debug.ps1`（需 JDK 21，详见 [apps/android/README.md](apps/android/README.md)） |
+### Windows 桌面端
 
-## 文档
+以下步骤以 **Windows x64、Visual Studio 2022、Git Bash** 为例。Makefile 调用 Cargo、Go 和 CMake，并使用 `Visual Studio 17 2022` 生成器，不需要手动运行 `vcvars`。
 
-- 桌面端说明：[apps/desktop/README.md](apps/desktop/README.md)
-- 架构与协议：[apps/desktop/docs/architecture.md](apps/desktop/docs/architecture.md)、[apps/desktop/proto/protocol.md](apps/desktop/proto/protocol.md)
-- 信令服务：[apps/server/README.md](apps/server/README.md)
-- Android：[apps/android/README.md](apps/android/README.md)
+| 依赖 | 要求 |
+| --- | --- |
+| 编译器 | Visual Studio 2022 或 Build Tools，安装 **使用 C++ 的桌面开发** 工作负载（含 MSVC 与 Windows SDK）；Rust 使用 `x86_64-pc-windows-msvc` 工具链。 |
+| 构建工具 | Git for Windows（含 Git Bash）、GNU Make、Go 1.26+、CMake 3.24+；不要把 WSL 的 `bash.exe` 当作此处的 Git Bash。 |
+| Qt | Qt 6 的 **MSVC 2022 64-bit** 套件，包含 Widgets、Network、OpenGL、OpenGLWidgets、Svg 和 LinguistTools。`QTDIR` 应指向套件根目录；已有 Qt 时也可向 `make` 传入 `QT_PREFIX=...`。 |
+| FFmpeg、libclang | FFmpeg 9.1 的 Windows x64 **LGPL shared 开发包**（含 `bin/`、`include/`、`lib/`），以及供 Rust `bindgen` 使用的 `libclang.dll`。不要只下载静态版 `ffmpeg.exe`。 |
+| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm。制作 Windows 安装包需要 Inno Setup 6（`ISCC.exe`，6.3 或更高）。 |
+
+可用 [Windows 工具链脚本](apps/desktop/scripts/setup-toolchain.ps1) 安装 Go、Python、CMake、Ninja、aqtinstall 和 Qt，并配置用户级 `QTDIR`。Rust、Visual Studio、GNU Make、Git Bash、FFmpeg 和 libclang 仍需自行准备。
+
+```powershell
+git clone https://github.com/bilicapr/NyaDesk.git
+cd NyaDesk
+.\apps\desktop\scripts\setup-toolchain.ps1
+```
+
+将 FFmpeg 开发包解压到 `%LOCALAPPDATA%\Programs\NyaDeskTools\ffmpeg`（`win64-lgpl-shared-9.1` 构建，确认 `bin/` 里有 `avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll`）。重新打开 Git Bash 后设置构建环境：
+
+```bash
+cd apps/desktop
+export FFMPEG_DIR="$(cygpath -w "$LOCALAPPDATA/Programs/NyaDeskTools/ffmpeg")"
+export PATH="$(cygpath -u "$FFMPEG_DIR")/bin:$PATH"
+python -m pip install libclang
+export LIBCLANG_PATH="$(python -c 'from pathlib import Path; import clang; print(Path(clang.__file__).resolve().parent / "native")')"
+```
+
+编译并运行开发版：
+
+```bash
+make core
+(cd net && go build -o ../target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
+make deploy
+./build/ui/Debug/nyadesk.exe
+```
+
+`make core` 构建 Rust 媒体库与被控进程；`make deploy` 构建 Qt 桌面端并用 `windeployqt` 部署 Qt 运行库。单独执行 `make` 或 `make net` 只做编译检查，不会输出 `target/debug/nyadesk-net.exe`，源码运行时不要省略上面那条 `go build -o`。
+
+同一台机器手动联调时，先启动本地信令，再开两个终端分别运行（不同的 `NYADESK_PROFILE` 会隔离设备身份与 IPC 端点）：
+
+```bash
+NYADESK_PROFILE=host-dev ./build/ui/Debug/nyadesk.exe    # 终端 A：被控端
+NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe  # 终端 B：控制端
+```
+
+### Linux / macOS
+
+参见[跨平台开发与验证](apps/desktop/docs/desktop-portability.md)，了解构建方法、X11／Wayland／macOS 的授权步骤和当前限制。Ubuntu 24.04 x64 也可用系统 Qt6 直接 `make dist` 生成 `.deb`。
+
+### Android
+
+要求 Flutter 3.44.4（Dart 3.12.2）、JDK 17（AGP 适配；JDK 21 亦可，不要用 JDK 25+）、与 `apps/desktop/net/go.mod` 匹配的 Go 工具链；Android SDK Platform 35/36、Build Tools 35.0.0+、NDK `28.2.13676358`、CMake `3.22.1`，并设置 `ANDROID_HOME`。
+
+```powershell
+git clone https://github.com/bilicapr/NyaDesk.git
+cd NyaDesk\apps\android
+.\scripts\build-go-net.ps1     # 交叉编译 Go 引擎（自动使用 ..\desktop\net）
+.\scripts\package-debug.ps1    # 测试、打包 APK 及 SHA-256 到 dist/
+```
+
+第一个脚本构建三个架构的 Go 网络库，第二个运行 Kotlin 单元测试、Flutter 分析和测试并生成带版本号的 APK。Linux 或 macOS 上对应使用 `bash scripts/build-go-net.sh` 与 `gradlew :app:testDebugUnitTest`，再在 `flutter/` 下 `flutter build apk --release --split-per-abi`。
+
+### iOS
+
+使用 Apple Silicon Mac、完整 Xcode，最低 iOS 16.0。iOS 与 Android 共用 Flutter 界面，当前为控制端（接收 H.264 画面、触控与键盘输入），本机屏幕共享尚在开发。
+
+```bash
+cd apps/android
+GO_NET_DIR=../desktop/net bash scripts/build-ios-net.sh
+cd flutter
+flutter pub get --enforce-lockfile
+flutter build ios --simulator --debug --no-pub   # 模拟器产物
+flutter build ios --debug --no-codesign --no-pub # 未签名真机构建
+```
+
+构建脚本用 `BridgeSmoke.swift` 验证 Swift 到 Go 的链接并生成 `dist/ios/NyaDeskNet.xcframework`。真机运行前在 Runner 中选择自己的开发团队和 Bundle ID。模拟器构建只验证可编译、可链接；实际配对、画面与输入需真机验收。
+
+## 测试与打包
+
+在 `apps/desktop/` 下运行：
+
+| 命令 | 用途 |
+| --- | --- |
+| `make test` | 运行 Rust 工作区和 Go 模块的测试。 |
+| `make e2e` | 本机启动 Worker、两个网络进程和一个被控进程，验证配对、连接协商、QUIC 和视频帧接收。 |
+| `make e2e-ui` | 用 Qt 客户端发起连接，保存主窗口与远程窗口截图；先执行 `make deploy`。 |
+| `make e2e-input` | 验证输入事件能到达被控端（被控进程只记录，不注入本机）。 |
+| `make dist` | Windows 构建安装版和便携版；Ubuntu 24.04 构建 `.deb`。 |
+
+运行 `make e2e*` 前，先在 `apps/server/` 执行 `npm ci`，退出占用 `8787` 的本地开发服务，并保持 Windows 图形会话登录且解锁。测试日志和截图写入 `logs/e2e/`。
+
+| 产物 | 内容 |
+| --- | --- |
+| `dist/NyaDesk-Setup-<版本>.exe` | Inno Setup 离线安装包。 |
+| `dist/NyaDesk-win64-<版本>.zip` | Windows x64 便携包。 |
+| `dist/nyadesk_<版本>_amd64.deb` | Ubuntu 24.04 x64 安装包。 |
+
+### 为非开发机打包 Release 版
+
+`make dist CONFIG=Release` 不会调整所有步骤：它仍把两个守护进程放在 `target/debug/`，并以 `--debug` 部署 Qt。面向非开发机分发时显式构建 Release 产物（在 `apps/desktop/` 下）：
+
+```bash
+make ui CONFIG=Release
+cargo build --release -p nyadesk-host
+(cd net && go build -o ../target/release/nyadesk-net.exe ./cmd/nyadesk-net)
+"$(cygpath -u "$QTDIR")/bin/windeployqt.exe" --release --no-translations ./build/ui/Release/nyadesk.exe
+CONFIG=Release bash scripts/dist.sh
+bash scripts/make-installer.sh
+```
+
+### 打包 Ubuntu 24.04 x64 安装版
+
+在 Ubuntu 24.04 x64 上安装源码构建依赖及 `dpkg-dev`、`file`，使用发行版 Qt 6，在 `apps/desktop/` 下运行 `make dist` 或 `bash scripts/dist-linux.sh`。脚本构建 Release 程序、运行本地 IPC 测试并生成 `dist/nyadesk_<版本>_amd64.deb`。GitHub Actions 的 Unix desktop 工作流也会生成并验证此安装包。
+
+## 常见问题
+
+| 现象 | 建议检查 |
+| --- | --- |
+| 显示 **信令离线** 或找不到对方 | 确认双方填写的是同一个服务地址，避免两台电脑都使用默认回环地址。先检查 `/v1/health`，再从调试日志检查注册和 WebSocket 是否成功。 |
+| 能看到对方在线，但连接超时 | 查看日志里失败的是候选地址探测、QUIC 握手还是中继。检查双方防火墙和 UDP 连通性；使用 VPN/TUN 时留意路由策略。 |
+| 提示配对码无效或已过期 | 请被控端确认当前验证码，必要时点 **立即刷新**。若控制端在 **收藏设备** 保存过验证码，也要更新或清除旧值。 |
+| 连接成功但不能操作 | 先确认被控端没有选择 **仅观看**。Windows 锁屏、UAC 安全桌面和权限更高的程序可能限制采集或输入；客户端运行在登录后的图形会话中，不是系统服务。 |
+| 黑屏、卡顿或画质不稳定 | 保持被控端桌面解锁，尝试切回 H.264 并降低分辨率、帧率或码率。在远程窗口查看延迟、解码帧率和 **调试** 日志。 |
+| 本地守护进程未连接或提示缺少 DLL | 便携版应完整解压；源码构建确认已生成 `target/debug/nyadesk-net.exe` 并执行 `make deploy`，同时检查 `FFMPEG_DIR` 和 `PATH`。非开发机应使用 Release 构建。 |
+
+### 配置和日志位置
+
+- Windows 默认网络配置与设备身份位于 `%APPDATA%\NyaDesk\`：`settings.json` 存放网络与协助设置，`device.json` 保存设备身份和认证材料，`peers.json` 保存对端身份记录。非默认 profile 的数据在 `profiles\<profile>\` 下。
+- 桌面端日志位于 `%APPDATA%\NyaDesk\logs\`，也可在侧栏点击 **调试日志 → 导出 .log 文件**。反馈问题时请附两端版本、系统版本、复现步骤和脱敏后的连接日志，不要上传 `device.json`、访问令牌或验证码。
+- 开启 **设置 → 网络 → P2P 优先使用实体网卡** 后，新建直连可能绕过 TUN，并把真实网络出口 IP 暴露给对端。仅在所在网络允许且知晓影响时使用。
+
+## 开发文档
+
+| 路径 | 内容 |
+| --- | --- |
+| [`apps/desktop/proto/protocol.md`](apps/desktop/proto/protocol.md) | 本地 IPC、信令和会话协议（HTTP 路由、WS 消息、字段与错误码）。 |
+| [`apps/desktop/docs/architecture.md`](apps/desktop/docs/architecture.md) | 进程与模块边界。 |
+| [`apps/desktop/docs/security.md`](apps/desktop/docs/security.md) | 身份和授权模型、信任假设。 |
+| [`apps/desktop/docs/desktop-portability.md`](apps/desktop/docs/desktop-portability.md) | Linux / macOS 构建与授权。 |
+| [`apps/desktop/docs/testing.md`](apps/desktop/docs/testing.md) · [`packaging.md`](apps/desktop/docs/packaging.md) · [`versions.md`](apps/desktop/docs/versions.md) | 分阶段验证记录、安装器与工具链参考。 |
+| [`apps/desktop/docs/wayland.md`](apps/desktop/docs/wayland.md) | Linux Wayland 采集与输入设计。 |
+| [`apps/server/src/`](apps/server/src/) | Worker 路由（`http/`）、设备（`device/`）、配对（`pairing/`）与中继实现。 |
+
+设备 id 推导与 `apps/server/src/auth.ts` 的 `publicKeyIdentity` 必须与 `apps/desktop/net/internal/device` 逐位一致（45 bit、5 bit/字符、Base32 字母表），详见协议文档。
 
 ## License
 
-GPL-3.0，见 [LICENSE](LICENSE)。
+本仓库以 [GPL-3.0](LICENSE) 发布。`apps/desktop` 沿用 GPL-3.0；`apps/server` 与 `apps/android` 目录内保留了原仓库的 Apache-2.0 许可证文件，子项目历史代码以各自 LICENSE 为准。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。

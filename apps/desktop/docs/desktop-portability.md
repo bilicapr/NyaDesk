@@ -1,6 +1,6 @@
 # Linux / macOS 桌面开发与验证
 
-Linux / macOS 提供主控和被控的开发预览。Qt 桌面程序通过本机 IPC 连接 Go 网络进程和 Rust 被控进程。Unix 使用 OpenH264 软件编解码。Ubuntu 24.04 x64 可使用 `.deb` 安装，macOS 可从源码构建。[Linux 安装说明](../README.md#安装-linux-客户端ubuntu-2404-x64)
+Linux / macOS 提供主控和被控的开发预览。Qt 桌面程序通过本机 IPC 连接 Go 网络进程和 Rust 被控进程。Unix 使用 OpenH264 软件编解码。Ubuntu 24.04 x64 可使用 `.deb` 安装，macOS 可从源码构建。[Linux 安装说明](../../../README.md#安装-linux-客户端ubuntu-2404-x64)
 
 ## 从源码构建
 
