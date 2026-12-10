@@ -5,6 +5,11 @@ import {
 import { fail, FIVE_MINUTES_MS, ok, type DeviceRecord, type JsonObject, type Result } from "../types";
 
 const DEVICE_KEY = "device";
+// Token checks run on every WebSocket frame. Keeping the hash under its own key
+// means such a check reads 64 bytes instead of the whole device record (whose
+// `name` can approach the 64 KiB request limit). Records written before this
+// key existed are migrated on first use.
+const TOKEN_HASH_KEY = "token_hash";
 const MAX_PENDING_CHALLENGES = 32;
 
 type PendingChallenge = {
@@ -31,7 +36,16 @@ export class DeviceCredentials {
   }
 
   matchesTokenHash(tokenHash: string): boolean {
-    return tokenMatches(this.record()?.tokenHash, tokenHash);
+    return tokenMatches(this.tokenHash(), tokenHash);
+  }
+
+  private tokenHash(): string | undefined {
+    const stored = this.storage.kv.get<string>(TOKEN_HASH_KEY);
+    if (stored !== undefined) return stored;
+    const legacy = this.record()?.tokenHash;
+    // One-time migration: after this write, frame checks stop loading the record.
+    if (legacy !== undefined) this.storage.kv.put(TOKEN_HASH_KEY, legacy);
+    return legacy;
   }
 
   async authorize(token: string): Promise<boolean> {
@@ -95,6 +109,9 @@ export class DeviceCredentials {
       device_id: deviceId, pubkey_b64: challenge.pubkey_b64, fingerprint: challenge.fingerprint,
       name, platform, tokenHash,
     });
+    // Duplicate the hash under the compact key read on every frame; the copy in
+    // the record stays for compatibility with the record-based checks.
+    this.storage.kv.put(TOKEN_HASH_KEY, tokenHash);
     await this.onTokenChanged(deviceId);
     return ok({ device_token, device_id: deviceId });
   }
@@ -106,6 +123,7 @@ export class DeviceCredentials {
 
     delete device.tokenHash;
     this.storage.kv.put(DEVICE_KEY, device);
+    this.storage.kv.delete(TOKEN_HASH_KEY);
     await this.onTokenChanged(device.device_id);
     return ok({ ok: true });
   }

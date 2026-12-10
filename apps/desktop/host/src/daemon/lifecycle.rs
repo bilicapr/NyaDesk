@@ -208,7 +208,9 @@ impl Host<'_> {
             Some(Mode::View) => false,
             _ => approved.allow.control,
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // The local allow_control policy (UI "allow keyboard/mouse" switch,
+        // forwarded by nyadesk-net) always caps an approval on every platform;
+        // a view-only host must never be elevated to control.
         let control = control && offer.allow_control;
         let active = self.build_active_session(id, &offer, control);
         #[cfg(any(target_os = "linux", target_os = "macos"))]

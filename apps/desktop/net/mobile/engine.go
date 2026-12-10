@@ -35,7 +35,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.63"
+	Version = "0.2.64"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -91,8 +91,9 @@ type Config struct {
 //
 // All callbacks are invoked on dedicated background goroutines (never while
 // holding Engine or session.Manager locks), so implementations may safely call
-// back into Engine methods without deadlocking. No callback is invoked after
-// Engine.Close returns.
+// back into Engine methods without deadlocking, including Engine.Close itself:
+// a Close issued from inside a callback returns immediately and completes the
+// remaining shutdown asynchronously.
 type Callbacks interface {
 	// OnEvent delivers a protocol.md §2.1 control event.
 	// role is "ui", "host", or "" (broadcast to both roles).
@@ -184,6 +185,12 @@ type Engine struct {
 
 	bgWG      sync.WaitGroup
 	closeOnce sync.Once
+	closeDone chan struct{}
+	// callbackActive counts dispatcher goroutines currently inside a user
+	// callback (there are three of them, so a counter is required). Close
+	// consults it so a callback may call Close without waiting on its own
+	// goroutine in bgWG.Wait.
+	callbackActive atomic.Int32
 
 	mu              sync.Mutex
 	cfg             config.Settings
@@ -293,6 +300,7 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 		mouseNotify:        make(chan struct{}, 1),
 		cfg:                settings,
 		pins:               pins,
+		closeDone:          make(chan struct{}),
 	}
 	e.uiActive.Store(true)
 	e.hostActive.Store(false)
@@ -340,24 +348,39 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 }
 
 // Close shuts down signaling, active sessions, QUIC listeners, UDP sockets, and
-// callback dispatchers cleanly. After Close returns, no further callbacks are
-// invoked.
+// callback dispatchers cleanly. Calls are idempotent and safe from any
+// goroutine, including a callback: when Close is invoked while a dispatcher is
+// running a user callback, it cancels immediately and finishes the remaining
+// cleanup asynchronously instead of waiting on itself in bgWG.Wait, so it never
+// deadlocks. In that case shutdown continues in the background; closeDone is
+// closed once every resource has been released.
 func (e *Engine) Close() {
 	if e == nil {
 		return
 	}
 	e.closeOnce.Do(func() {
 		e.cancel()
-		<-e.signalDone
-		if sm := e.sessions.Load(); sm != nil {
-			sm.Close()
+		if e.callbackActive.Load() > 0 {
+			go e.finishClose()
+			return
 		}
-		if e.transport != nil {
-			e.transport.Close()
-		}
-		e.sockets.Close()
-		e.bgWG.Wait()
+		e.finishClose()
 	})
+}
+
+// finishClose waits for the background goroutines and releases resources. It
+// must run on a goroutine that is not part of bgWG.
+func (e *Engine) finishClose() {
+	defer close(e.closeDone)
+	<-e.signalDone
+	if sm := e.sessions.Load(); sm != nil {
+		sm.Close()
+	}
+	if e.transport != nil {
+		e.transport.Close()
+	}
+	e.sockets.Close()
+	e.bgWG.Wait()
 }
 
 // DeviceID returns the local 9-character Base32 device ID.
@@ -785,9 +808,20 @@ func (e *Engine) eventDispatchLoop() {
 		case <-e.ctx.Done():
 			return
 		case ev := <-e.eventOut:
-			e.cb.OnEvent(ev.role, ev.event, ev.data)
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.invokeCallback(func() { e.cb.OnEvent(ev.role, ev.event, ev.data) })
 		}
 	}
+}
+
+// invokeCallback marks a user callback as in flight so Engine.Close called from
+// inside it cannot deadlock on bgWG.Wait.
+func (e *Engine) invokeCallback(call func()) {
+	e.callbackActive.Add(1)
+	defer e.callbackActive.Add(-1)
+	call()
 }
 
 func (e *Engine) videoDispatchLoop() {
@@ -797,7 +831,10 @@ func (e *Engine) videoDispatchLoop() {
 		case <-e.ctx.Done():
 			return
 		case frame := <-e.videoOut:
-			e.cb.OnVideoFrame(frame)
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.invokeCallback(func() { e.cb.OnVideoFrame(frame) })
 		}
 	}
 }
@@ -817,7 +854,10 @@ func (e *Engine) inputDispatchLoop() {
 		case <-e.ctx.Done():
 			return
 		case data := <-e.inputOut:
-			e.cb.OnInputEvent(data)
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.invokeCallback(func() { e.cb.OnInputEvent(data) })
 			continue
 		default:
 		}
@@ -825,10 +865,16 @@ func (e *Engine) inputDispatchLoop() {
 		case <-e.ctx.Done():
 			return
 		case data := <-e.inputOut:
-			e.cb.OnInputEvent(data)
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.invokeCallback(func() { e.cb.OnInputEvent(data) })
 		case <-e.mouseNotify:
 			if m := takeMouse(); m != nil {
-				e.cb.OnInputEvent(m)
+				if e.ctx.Err() != nil {
+					return
+				}
+				e.invokeCallback(func() { e.cb.OnInputEvent(m) })
 			}
 		}
 	}

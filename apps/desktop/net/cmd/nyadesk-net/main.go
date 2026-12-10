@@ -18,7 +18,7 @@ import (
 	"nyadesk/net/internal/session"
 )
 
-const version = "0.2.63"
+const version = "0.2.64"
 
 func main() {
 	if err := run(); err != nil {
@@ -33,7 +33,7 @@ func run() error {
 	dir := flag.String("data-dir", "", "override the profile data directory")
 	port := flag.Int("listen-port", 0, "UDP port (zero chooses ephemeral ports)")
 	noSignal := flag.Bool("no-signal", false, "disable Worker registration and signaling")
-	logLevel := flag.String("log-level", "debug", "debug, info, warn, or error")
+	logLevel := flag.String("log-level", "info", "debug, info, warn, or error")
 	flag.Parse()
 	if flag.NArg() != 0 {
 		return errors.New("unexpected positional arguments")

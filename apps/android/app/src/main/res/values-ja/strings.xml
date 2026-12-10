@@ -159,6 +159,7 @@
     <string name="idr_requested">キーフレーム（IDR）を要求しました</string>
     <string name="quality_updated">映像品質を更新しました</string>
     <string name="quality_updated_detail">映像品質を更新しました：%1$s</string>
+    <string name="control_denied">閲覧のみのセッションでは操作リクエストを送信できません</string>
     <string name="url_error">シグナリング URL は https:// または http:// で始めてください</string>
     <string name="settings_saved">設定を保存しました</string>
     <string name="settings_failed">設定を保存できませんでした：%1$s</string>

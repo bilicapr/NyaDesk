@@ -284,9 +284,12 @@ class DefaultControllerSessionManager internal constructor(
         }
     }
 
-    override suspend fun requestForceIdr(expectedSessionId: String?) {
-        val sid = permittedSession(expectedSessionId) ?: return
-        runCatching { transport.sendControl(sid, ControlAction.forceIdr()) }
+    override suspend fun requestForceIdr(expectedSessionId: String?): Result<Unit> {
+        // force_idr mutates host encoder state, so view-only sessions must not send it.
+        val sid = permittedSession(expectedSessionId, control = true)
+            ?: return Result.failure(SecurityException("Control permission is required for force_idr"))
+        return runCatching { transport.sendControl(sid, ControlAction.forceIdr()) }
+            .getOrElse { Result.failure(it) }
     }
 
     override suspend fun requestQuality(
@@ -295,8 +298,10 @@ class DefaultControllerSessionManager internal constructor(
         fps: Int?,
         bitrateKbps: Int?,
         expectedSessionId: String?,
-    ) {
-        val sid = permittedSession(expectedSessionId) ?: return
+    ): Result<Unit> {
+        // quality changes reconfigure the host encoder, so view-only sessions must not send them.
+        val sid = permittedSession(expectedSessionId, control = true)
+            ?: return Result.failure(SecurityException("Control permission is required for quality"))
         val action = ControlAction(
             action = ControlAction.ACTION_QUALITY,
             resolution = resolution,
@@ -304,7 +309,8 @@ class DefaultControllerSessionManager internal constructor(
             fps = fps,
             bitrateKbps = bitrateKbps,
         )
-        runCatching { transport.sendControl(sid, action) }
+        return runCatching { transport.sendControl(sid, action) }
+            .getOrElse { Result.failure(it) }
     }
 
     override fun close() {

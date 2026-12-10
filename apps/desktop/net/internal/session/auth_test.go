@@ -4,9 +4,11 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
@@ -530,5 +532,74 @@ func TestHostSessionStateReachesUIWithoutApprovalPopup(t *testing.T) {
 	}
 	if got := states[0].data.(stateEvent).State; got != Connected {
 		t.Fatalf("UI state = %s, want connected", got)
+	}
+}
+
+// TestIncomingOfferEventMetadataTruncated pins the G-N1 outbound guard: an
+// offer whose peer-controlled strings would overflow the 64 KiB IPC control
+// frame must be truncated (UTF-8 safely) instead of reaching ipc.WriteFrame.
+func TestIncomingOfferEventMetadataTruncated(t *testing.T) {
+	hostID, callerID := newTestIdentities(t)
+	sink := &fakeSink{}
+	sig := newFakeSignaler()
+	m := New(t.Context(), punch.Sockets{}, nil, hostID, sink, newDiscardLogger(), "")
+	defer m.Close()
+
+	m.Signal(sig, callerID.ID, signal.Payload{
+		Kind:            "offer",
+		SessionID:       "1031",
+		CertFingerprint: device.CertFingerprint(callerID.Public),
+		FromName:        strings.Repeat("<", 11000), // escapes 6x in JSON
+		FromPlatform:    strings.Repeat("平", 500),   // multi-byte runes
+		FromPublicIP:    strings.Repeat("1", 400),
+	}, "", nil, Policy{UIOnline: true})
+
+	incoming := sink.findEvents(ipc.UI, "session.incoming")
+	if len(incoming) != 1 {
+		t.Fatalf("session.incoming events = %d, want 1", len(incoming))
+	}
+	data := incoming[0].data.(map[string]any)
+	for _, field := range []string{"from_name", "from_platform", "from_public_ip"} {
+		value, _ := data[field].(string)
+		if len(value) > maxEventName || !utf8.ValidString(value) {
+			t.Fatalf("%s = %d bytes (valid UTF-8=%v), want <= %d valid bytes",
+				field, len(value), utf8.ValidString(value), maxEventName)
+		}
+	}
+	if name := data["from_name"].(string); name != strings.Repeat("<", maxEventName) {
+		t.Fatalf("from_name truncated to %d bytes, want exactly %d", len(name), maxEventName)
+	}
+	if platform := data["from_platform"].(string); len(platform) != maxEventName-maxEventName%3 {
+		t.Fatalf("from_platform = %d bytes, want a whole 3-byte rune boundary (%d)", len(platform), maxEventName-maxEventName%3)
+	}
+}
+
+// TestPeerRejectReasonTruncated pins the same guard for the reason string that
+// is embedded in the session.state error delivered to the UI.
+func TestPeerRejectReasonTruncated(t *testing.T) {
+	hostID, callerID := newTestIdentities(t)
+	sink := &fakeSink{}
+	sig := newFakeSignaler()
+	m := New(t.Context(), punch.Sockets{}, nil, hostID, sink, newDiscardLogger(), "")
+	defer m.Close()
+
+	// Register the outgoing UI session directly so no negotiation worker races
+	// the injected reject.
+	e := &entry{id: "1032", number: 1032, role: ipc.UI, peer: callerID.ID, signaler: sig}
+	if err := m.add(e); err != nil {
+		t.Fatal(err)
+	}
+	m.Signal(sig, callerID.ID, signal.Payload{Kind: "reject", SessionID: e.id, Reason: strings.Repeat("r", 4000)}, "", nil, Policy{})
+
+	failed := sink.findEvents(ipc.UI, "session.state")
+	if len(failed) == 0 {
+		t.Fatal("no session.state event after peer reject")
+	}
+	ev := failed[len(failed)-1].data.(stateEvent)
+	if ev.State != Failed || ev.Error == nil {
+		t.Fatalf("last state = %+v, want failed with error", ev)
+	}
+	if len(ev.Error.Message) > maxEventReason || !utf8.ValidString(ev.Error.Message) {
+		t.Fatalf("error message = %d bytes, want <= %d valid bytes", len(ev.Error.Message), maxEventReason)
 	}
 }

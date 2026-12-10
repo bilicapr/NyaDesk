@@ -450,8 +450,12 @@ class NyaDeskViewModel(
     fun requestForceIdr(expectedSessionId: String? = null) {
         viewModelScope.launch {
             if (expectedSessionId != null && controllerSessionManager.state.value.sessionId != expectedSessionId) return@launch
-            controllerSessionManager.requestForceIdr(expectedSessionId)
-            emitSnackbar(text(R.string.idr_requested))
+            val result = controllerSessionManager.requestForceIdr(expectedSessionId)
+            if (result.isSuccess) {
+                emitSnackbar(text(R.string.idr_requested))
+            } else {
+                emitSnackbar(text(R.string.control_denied), isError = true)
+            }
         }
     }
 
@@ -464,13 +468,17 @@ class NyaDeskViewModel(
     ) {
         viewModelScope.launch {
             if (expectedSessionId != null && controllerSessionManager.state.value.sessionId != expectedSessionId) return@launch
-            controllerSessionManager.requestQuality(
+            val result = controllerSessionManager.requestQuality(
                 resolution = resolution,
                 codec = codec,
                 fps = fps,
                 bitrateKbps = bitrateKbps,
                 expectedSessionId = expectedSessionId,
             )
+            if (result.isFailure) {
+                emitSnackbar(text(R.string.control_denied), isError = true)
+                return@launch
+            }
             val summary = buildList {
                 resolution?.let {
                     add(when (it) {

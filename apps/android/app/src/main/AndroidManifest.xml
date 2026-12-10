@@ -10,7 +10,7 @@
     <application
         android:localeConfig="@xml/locales_config"
         android:supportsRtl="true"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false">
 
         <service
             android:name=".host.HostForegroundService"

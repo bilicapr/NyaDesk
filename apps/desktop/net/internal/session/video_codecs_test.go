@@ -113,7 +113,7 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 			host.Signal(hostSignals, controller.id.ID, offer, controller.id.Fingerprint, nil, policy)
 
 			wantCodec, wantCodecs := codecH264, []string{codecH264}
-			if runtime.GOOS == "windows" && tc.hasHEVC {
+			if (runtime.GOOS == "windows" || runtime.GOOS == "android") && tc.hasHEVC {
 				wantCodec = codecHEVC
 				wantCodecs = append(wantCodecs, codecHEVC)
 			}

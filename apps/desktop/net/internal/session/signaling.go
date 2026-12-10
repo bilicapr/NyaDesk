@@ -7,12 +7,34 @@ import (
 	"net/netip"
 	"runtime"
 	"slices"
+	"unicode/utf8"
 
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
 	"nyadesk/net/internal/quicx"
 	"nyadesk/net/internal/signal"
 )
+
+// Limits for peer-controlled text placed in outbound IPC events. They keep a
+// single event far below the 64 KiB control frame budget (see ipc.maxEventFrame)
+// even after JSON escaping, so a hostile peer cannot close the UI pipe.
+const (
+	maxEventName   = 128 // from_name / from_platform / from_public_ip
+	maxEventReason = 512 // reject reasons embedded in session state errors
+)
+
+// eventText truncates s to at most max bytes without splitting a UTF-8
+// sequence, so an oversized peer string degrades instead of overflowing.
+func eventText(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
 
 // StartOption configures optional parameters such as relay fallback for Start.
 type StartOption struct {
@@ -184,9 +206,10 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			}
 			autoAccept, requiresApproval = false, true
 		}
-		// Windows can try a hardware HEVC encoder. H.264 remains available
-		// if the hardware initialization fails at the actual capture size.
-		codecs := intersectVideoCodecs(p.VideoCodecs, runtime.GOOS == "windows")
+		// Windows and Android hosts can try a hardware HEVC encoder. H.264
+		// remains available if the hardware initialization fails at the actual
+		// capture size.
+		codecs := intersectVideoCodecs(p.VideoCodecs, runtime.GOOS == "windows" || runtime.GOOS == "android")
 		if codecs == nil {
 			return "对方不支持 H.264 视频编码"
 		}
@@ -219,12 +242,17 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		if err := m.add(e); err != nil {
 			return ""
 		}
+		// Peer-supplied metadata is displayed by both local frontends and must
+		// stay inside the IPC event budget.
+		fromName := eventText(p.FromName, maxEventName)
+		fromPlatform := eventText(p.FromPlatform, maxEventName)
+		fromPublicIP := eventText(p.FromPublicIP, maxEventName)
 		m.sink.Event(ipc.Host, "session.incoming", map[string]any{
 			"session_id":        e.id,
 			"from_device_id":    from,
-			"from_name":         p.FromName,
-			"from_platform":     p.FromPlatform,
-			"from_public_ip":    p.FromPublicIP,
+			"from_name":         fromName,
+			"from_platform":     fromPlatform,
+			"from_public_ip":    fromPublicIP,
 			"fingerprint":       p.CertFingerprint,
 			"auto_accept":       autoAccept,
 			"requires_approval": requiresApproval,
@@ -240,9 +268,9 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			m.sink.Event(ipc.UI, "session.incoming", map[string]any{
 				"session_id":        e.id,
 				"from_device_id":    from,
-				"from_name":         p.FromName,
-				"from_platform":     p.FromPlatform,
-				"from_public_ip":    p.FromPublicIP,
+				"from_name":         fromName,
+				"from_platform":     fromPlatform,
+				"from_public_ip":    fromPublicIP,
 				"fingerprint":       p.CertFingerprint,
 				"requires_approval": true,
 				"has_pairing_code":  hasPairingCode,
@@ -294,7 +322,8 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		if e != nil && e.state == Connecting {
 			m.log.Info("peer rejected session", "session_id", e.id, "role", e.role,
 				"reason", p.Reason)
-			m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(p.Reason)))
+			// The reason is peer-controlled and ends up in a session.state event.
+			m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(eventText(p.Reason, maxEventReason))))
 		}
 	}
 	return ""

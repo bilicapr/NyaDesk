@@ -558,3 +558,46 @@ func TestEngineRejectIncomingSession(t *testing.T) {
 		return e.role == RoleUI && e.event == "session.state" && e.data["session_id"] == sessionID && e.data["state"] == "failed"
 	})
 }
+
+// TestEngineCloseFromCallbackDoesNotDeadlock pins Close reentrancy: invoking
+// Engine.Close from inside a callback dispatcher goroutine must return instead
+// of waiting on itself in bgWG.Wait, while shutdown still completes.
+func TestEngineCloseFromCallbackDoesNotDeadlock(t *testing.T) {
+	var eng *Engine
+	closedInCallback := make(chan struct{})
+	var once sync.Once
+	cb := CallbackFuncs{
+		Event: func(_ string, event string, _ []byte) {
+			if event != "network.changed" {
+				return
+			}
+			once.Do(func() {
+				eng.Close() // must not block on this dispatcher goroutine
+				close(closedInCallback)
+			})
+		},
+	}
+	started, err := Start(Config{
+		DataDir:       t.TempDir(),
+		DisableSignal: true,
+		LogLevel:      "error",
+		LogWriter:     io.Discard,
+	}, cb)
+	if err != nil {
+		t.Fatalf("start engine: %v", err)
+	}
+	eng = started
+	// Trigger an event so the callback that closes the engine runs on a dispatcher.
+	eng.NotifyNetworkChanged()
+
+	select {
+	case <-closedInCallback:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Engine.Close called from a callback deadlocked")
+	}
+	select {
+	case <-eng.closeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("engine resources were not released after a callback-initiated Close")
+	}
+}

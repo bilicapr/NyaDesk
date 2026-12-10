@@ -323,8 +323,11 @@ func (m *Manager) Approve(id string, allow quicx.Permission) error {
 		e.approval || !e.uiNotified || e.localApproval != nil {
 		return errors.New("no incoming session awaiting approval")
 	}
+	// The local settings ceiling applies on every platform: an approval can
+	// narrow the grant but never widen a view-only policy to keyboard/mouse
+	// control, even where native desktop authorization is not required.
+	allow.Control = allow.Control && e.desktopControl
 	if e.desktopAuth {
-		allow.Control = allow.Control && e.desktopControl
 		e.localApproval = &allow
 	}
 	// Queue this before starting negotiation: the Windows host needs the
@@ -349,6 +352,9 @@ func (m *Manager) Accept(id string, allow quicx.Permission) error {
 	if e == nil || e.role != ipc.Host || e.approval || e.state != Connecting {
 		return errors.New("no incoming session awaiting approval")
 	}
+	// Final control permission is the intersection of the local settings
+	// ceiling, the local approval and (where required) the native desktop grant.
+	allow.Control = allow.Control && e.desktopControl
 	if e.desktopAuth {
 		if e.localApproval == nil {
 			return errors.New("local UI approval is required")

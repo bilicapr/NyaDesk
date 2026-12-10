@@ -542,16 +542,47 @@ func writeInputLoop(e *entry, link *quicx.Session) error {
 	}
 }
 
+// controlClassActions change the host encoder or input surface. They require an
+// actual keyboard/mouse control grant; a view-only session must not be able to
+// reconfigure the encoder or trigger IDR storms.
+var controlClassActions = map[string]struct{}{
+	"quality":       {},
+	"screen":        {},
+	"list_monitors": {},
+	"force_idr":     {},
+}
+
+// controlClassAction reports the normalized action name and whether it belongs
+// to the control-class set. Bodies without a readable action string are left to
+// the endpoints (clipboard, stats, ... stay view-level).
+func controlClassAction(data json.RawMessage) (string, bool) {
+	var probe struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return "", false
+	}
+	action := strings.ToLower(strings.TrimSpace(probe.Action))
+	_, control := controlClassActions[action]
+	return action, control
+}
+
 func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
 	m.mu.Lock()
 	e := m.sessions[id]
 	var link *quicx.Session
+	viewOnly := false
 	if e != nil && e.role == role && e.state == Connected {
 		link = e.link
+		viewOnly = e.viewOnly
 	}
 	m.mu.Unlock()
 	if link == nil {
 		return errors.New("session not connected")
+	}
+	if action, control := controlClassAction(data); control && (viewOnly || !link.Permission.Control) {
+		m.log.Warn("session.control denied: view-only session", "session_id", id, "role", role, "action", action)
+		return errors.New("session is view-only; control action denied")
 	}
 	return link.SendControl(data)
 }

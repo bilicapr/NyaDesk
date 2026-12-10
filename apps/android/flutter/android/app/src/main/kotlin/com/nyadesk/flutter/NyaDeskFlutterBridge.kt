@@ -138,8 +138,20 @@ internal class NyaDeskFlutterBridge(
                     return
                 }
                 "releaseInputs" -> releaseInputs(call.argument("sessionId"))
-                "forceIdr" -> sessionFor(call)?.let(vm::requestForceIdr)
-                "quality" -> sessionFor(call)?.let { sessionId ->
+                "forceIdr" -> {
+                    val sessionId = sessionFor(call, control = true)
+                    if (sessionId == null) {
+                        result.error("PERMISSION_DENIED", "View-only session cannot send control messages", null)
+                        return
+                    }
+                    vm.requestForceIdr(sessionId)
+                }
+                "quality" -> {
+                    val sessionId = sessionFor(call, control = true)
+                    if (sessionId == null) {
+                        result.error("PERMISSION_DENIED", "View-only session cannot send control messages", null)
+                        return
+                    }
                     vm.requestQuality(
                         call.argument("resolution"), call.argument("codec"),
                         call.argument("fps"), call.argument("bitrateKbps"),

@@ -34,6 +34,15 @@ fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
 }
 
 fn offer_event(session_id: &str, auto_accept: bool, requires_approval: bool) -> Vec<u8> {
+    offer_event_with_control(session_id, auto_accept, requires_approval, true)
+}
+
+fn offer_event_with_control(
+    session_id: &str,
+    auto_accept: bool,
+    requires_approval: bool,
+    allow_control: bool,
+) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "event": "session.incoming",
         "data": {
@@ -42,7 +51,7 @@ fn offer_event(session_id: &str, auto_accept: bool, requires_approval: bool) -> 
             "fingerprint": "a".repeat(64),
             "auto_accept": auto_accept,
             "requires_approval": requires_approval,
-            "allow_control": true,
+            "allow_control": allow_control,
         }
     }))
     .unwrap()
@@ -127,6 +136,45 @@ async fn manual_approval_respects_view_only_and_cli_mode_cap() {
             view: true,
             control: false
         }
+    );
+}
+
+#[tokio::test]
+async fn manual_approval_cannot_elevate_view_only_local_policy() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, _reader) = tokio::io::duplex(4096);
+
+    // Local UI policy is view-only: nyadesk-net forwards allow_control=false.
+    let payload = offer_event_with_control("210", false, true, false);
+    host.control_message(&mut writer, &payload).await.unwrap();
+    assert!(host.pending_offer.is_some());
+
+    // Even a control=true approval (misbehaving net daemon or forged IPC)
+    // must be capped by the local view-only policy.
+    let approved = serde_json::to_vec(&json!({
+        "event": "session.approved",
+        "data": {
+            "session_id": "210",
+            "allow": {"view": true, "control": true}
+        }
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &approved).await.unwrap();
+
+    let active = host.session.as_mut().expect("session should be active");
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert_eq!(
+        active.state.effective(),
+        Permission {
+            view: true,
+            control: false
+        },
+        "approved control must be ANDed with the local allow_control policy"
     );
 }
 

@@ -1,20 +1,36 @@
-import { isDeviceId } from "../auth";
-import type { DeviceDO } from "../device_do";
-import { fail, type JsonObject, type Result } from "../types";
+import { decodeBase64, isDeviceId, publicKeyIdentity } from "../auth";
+import { fail } from "../types";
 import { respond } from "./protocol";
 import { bearerJsonRoute, jsonRoute } from "./route";
 
-function registrationRoute(
-  run: (device: DurableObjectStub<DeviceDO>, deviceId: string, body: JsonObject) => Promise<Result<unknown>>,
-) {
-  return jsonRoute(async ({ env, body }) => {
-    const { device_id } = body;
-    if (!isDeviceId(device_id)) return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
-    return respond(await run(env.DEVICE_DO.getByName(device_id), device_id, body));
-  });
-}
+// Registration is unauthenticated, so every check that does not need device
+// storage runs here, before `env.DEVICE_DO.get` instantiates a device object
+// and its SQLite database. The DO repeats the checks for its own callers.
 
-export const beginRegistration = registrationRoute((device, id, body) => device.begin(id, body.pubkey_b64));
-export const completeRegistration = registrationRoute((device, id, body) => device.complete(id, body));
+export const beginRegistration = jsonRoute(async ({ env, body }) => {
+  const { device_id } = body;
+  if (!isDeviceId(device_id)) return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  // Derive the ID from the presented key: a caller without a key hash matching
+  // the claimed device ID cannot make this ID exist on the storage layer.
+  const pubkey = decodeBase64(body.pubkey_b64, 32);
+  if (!pubkey) return respond(fail("AUTH_FAILED", "Invalid Ed25519 public key", 400));
+  if ((await publicKeyIdentity(pubkey)).deviceId !== device_id) {
+    return respond(fail("AUTH_FAILED", "Public key does not match device ID", 400));
+  }
+  return respond(await env.DEVICE_DO.getByName(device_id).begin(device_id, body.pubkey_b64));
+});
+
+export const completeRegistration = jsonRoute(async ({ env, body }) => {
+  const { device_id, challenge_b64, signature_b64, name, platform } = body;
+  if (!isDeviceId(device_id)) return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  // Mirrors DeviceCredentials.complete so a malformed completion is rejected
+  // without instantiating the DO.
+  if (!decodeBase64(challenge_b64, 32) || !decodeBase64(signature_b64, 64) ||
+      typeof name !== "string" || typeof platform !== "string") {
+    return respond(fail("AUTH_FAILED", "Invalid registration response", 400));
+  }
+  return respond(await env.DEVICE_DO.getByName(device_id).complete(device_id, body));
+});
+
 export const revokeToken = bearerJsonRoute(async ({ env, bearer }) =>
   respond(await env.DEVICE_DO.getByName(bearer.deviceId).revoke(bearer.token)));

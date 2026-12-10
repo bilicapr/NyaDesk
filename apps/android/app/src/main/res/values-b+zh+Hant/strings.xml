@@ -159,6 +159,7 @@
     <string name="idr_requested">已要求視訊關鍵影格（IDR）</string>
     <string name="quality_updated">已更新畫質</string>
     <string name="quality_updated_detail">已更新畫質：%1$s</string>
+    <string name="control_denied">僅觀看工作階段不允許傳送控制要求</string>
     <string name="url_error">信令 URL 必須以 https:// 或 http:// 開頭</string>
     <string name="settings_saved">設定已儲存</string>
     <string name="settings_failed">儲存設定失敗：%1$s</string>

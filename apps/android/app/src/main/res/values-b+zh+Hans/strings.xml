@@ -159,6 +159,7 @@
     <string name="idr_requested">已请求视频关键帧（IDR）</string>
     <string name="quality_updated">已更新画质</string>
     <string name="quality_updated_detail">已更新画质：%1$s</string>
+    <string name="control_denied">仅观看会话不允许发送控制请求</string>
     <string name="url_error">信令 URL 必须以 https:// 或 http:// 开头</string>
     <string name="settings_saved">设置已保存</string>
     <string name="settings_failed">保存设置失败：%1$s</string>

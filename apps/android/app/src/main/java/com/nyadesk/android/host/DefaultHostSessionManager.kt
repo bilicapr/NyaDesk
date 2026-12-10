@@ -510,10 +510,18 @@ class DefaultHostSessionManager(
 
             when (control.action) {
                 ControlAction.ACTION_FORCE_IDR -> {
+                    if (!session.effectivePermission().control) {
+                        Log.w(TAG, "Ignoring force_idr from view-only session=${session.sessionId}")
+                        return
+                    }
                     Log.d(TAG, "force_idr requested for session=${session.sessionId}")
                     activeEncoder?.requestKeyFrame()
                 }
                 ControlAction.ACTION_QUALITY, ControlAction.ACTION_SET_QUALITY -> {
+                    if (!session.effectivePermission().control) {
+                        Log.w(TAG, "Ignoring quality control from view-only session=${session.sessionId}")
+                        return
+                    }
                     val current = session.encoderConfig
                     val updated = current.copy(
                         fps = control.fps?.coerceIn(1, 240) ?: current.fps,

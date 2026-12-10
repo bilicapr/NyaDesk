@@ -160,6 +160,7 @@
     <string name="idr_requested">Requested video keyframe (IDR)</string>
     <string name="quality_updated">Quality updated</string>
     <string name="quality_updated_detail">Quality updated: %1$s</string>
+    <string name="control_denied">View-only session: control requests are not allowed</string>
     <string name="url_error">Signaling URL must start with https:// or http://</string>
     <string name="settings_saved">Settings saved</string>
     <string name="settings_failed">Failed to save settings: %1$s</string>

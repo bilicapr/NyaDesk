@@ -38,6 +38,9 @@ type Server struct {
 	closed        bool
 	wg            sync.WaitGroup
 	Dropped       atomic.Uint64
+	// EventDropped counts outbound events discarded for exceeding the control
+	// frame budget, so oversized peer-controlled payloads never close a pipe.
+	EventDropped atomic.Uint64
 }
 
 func Start(ctx context.Context, profile string, handler Handler) (*Server, error) {

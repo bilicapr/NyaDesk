@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -165,5 +166,22 @@ func TestIPCIdleReadOnlyMediaAndControlSurviveBeyondIOTimeout(t *testing.T) {
 	kind, data, err := ReadFrame(uiMediaR)
 	if err != nil || kind != Video || len(data) != len(frame) {
 		t.Fatalf("idle UI media pipe read failed after >3x ioTimeout: kind=%d len=%d err=%v", kind, len(data), err)
+	}
+}
+
+// TestEventDroppedWhenOverBudget pins the outbound event guard: an event whose
+// JSON exceeds the control frame budget (here '<' characters expand sixfold)
+// must be counted and dropped instead of reaching WriteFrame, which would treat
+// it as a transport failure and close the receiving role's pipe.
+func TestEventDroppedWhenOverBudget(t *testing.T) {
+	var srv Server
+	payload := strings.Repeat("<", maxEventFrame)
+	srv.Event(UI, "session.control", map[string]string{"payload": payload})
+	if n := srv.EventDropped.Load(); n != 1 {
+		t.Fatalf("EventDropped = %d, want 1 (oversized event must be dropped)", n)
+	}
+	srv.Event(UI, "ping.check", map[string]any{"ok": true})
+	if n := srv.EventDropped.Load(); n != 1 {
+		t.Fatalf("EventDropped after a small event = %d, want still 1", n)
 	}
 }
