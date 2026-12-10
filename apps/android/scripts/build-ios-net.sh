@@ -9,8 +9,8 @@ for cmd in go xcrun xcodebuild; do
 done
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-net_dir=${GO_NET_DIR:-"$repo/../NyaDesk/net"}
-[[ -f "$net_dir/go.mod" ]] || fail 'Clone NyaDesk next to this repository or set GO_NET_DIR to NyaDesk/net.'
+net_dir=${GO_NET_DIR:-"$repo/../desktop/net"}
+[[ -f "$net_dir/go.mod" ]] || fail 'Expected the monorepo checkout with apps/desktop/net, or set GO_NET_DIR.'
 net_dir=$(cd -- "$net_dir" && pwd -P)
 min_ios=${IOS_MIN_VERSION:-16.0}
 [[ $min_ios =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || fail 'IOS_MIN_VERSION must be a version such as 16.0.'

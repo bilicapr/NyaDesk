@@ -8,7 +8,7 @@
 | `nyadesk-core` | Rust | cdylib + rlib | 屏幕捕获、H.264 编解码、输入注入、C ABI |
 | `nyadesk-host` | Rust | 被控端守护进程 | 经 IPC 接入 net；采集→编码→推帧；收输入→注入 |
 | `nyadesk-ui` | C++/Qt6 | 控制端 GUI | 设备/配对码、远程画面、键鼠转发、设置 |
-| `nyadesk-signal` | TypeScript | Cloudflare Worker + DO（独立仓库 NyaDesk_SERVER） | 设备注册、配对码、在线状态、信令转发 |
+| `nyadesk-signal` | TypeScript | Cloudflare Worker + DO（monorepo 内 `apps/server/`） | 设备注册、配对码、在线状态、信令转发 |
 
 ## 2. 进程与连接
 

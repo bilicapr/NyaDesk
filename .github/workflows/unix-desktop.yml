@@ -14,6 +14,9 @@ jobs:
     name: ${{ matrix.os }} / native build and IPC
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/desktop
     strategy:
       fail-fast: false
       matrix:
@@ -24,8 +27,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: net/go.mod
-          cache-dependency-path: net/go.sum
+          go-version-file: apps/desktop/net/go.mod
+          cache-dependency-path: apps/desktop/net/go.sum
       - name: Install Qt and build tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -52,7 +55,7 @@ jobs:
       - name: Select native Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Test the Go daemon
-        working-directory: net
+        working-directory: apps/desktop/net
         run: |
           go test ./...
           go run ./cmd/net-cli selftest
@@ -100,5 +103,5 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: NyaDesk-Ubuntu-24.04-amd64
-          path: dist/nyadesk_*_amd64.deb
+          path: apps/desktop/dist/nyadesk_*_amd64.deb
           if-no-files-found: error

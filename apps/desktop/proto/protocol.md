@@ -14,7 +14,7 @@ Status: **updated for v0.2 (backward-compatible with proto=1)**。三端（Go / 
   `device_id` = 对 SHA-256(pubkey) 从最高位起每 5 bit 取一个槽位（共 45 bit），映射到字母表
   `23456789ABCDEFGHJKLMNPQRSTUVWXYZ`，得到 9 字符。**QUIC 证书指纹**是另一个值 =
   SHA-256(证书 SPKI) 的小写 hex，只出现在 offer/answer 的 `cert_fingerprint` 字段。
-- 设备 id 推导与 Worker（NyaDesk_SERVER 仓库 `src/auth.ts: publicKeyIdentity`）必须逐位一致。
+- 设备 id 推导与 Worker（monorepo `apps/server/src/auth.ts: publicKeyIdentity`）必须逐位一致。
 
 ## 2. 本地 IPC
 

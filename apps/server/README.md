@@ -1,4 +1,4 @@
-# NyaDesk_SERVER
+# NyaDesk 信令服务
 
 NyaDesk 的信令服务：Cloudflare Worker + SQLite-backed Durable Objects。
 负责设备注册（Ed25519 签名挑战）、一次性配对码、在线状态与 offer/answer/candidate 转发。
@@ -13,8 +13,8 @@ npm test           # tsc --noEmit
 npm run verify     # 端到端验证（需先 npm run dev）
 ```
 
-本地端到端联调由主仓库 NyaDesk 的 `make e2e` 驱动：脚本默认找同级的
-`../NyaDesk_SERVER`（可用 `NYADESK_SERVER_DIR` 覆盖）。
+本地端到端联调由 monorepo 的 `apps/desktop/Makefile`（`make e2e`）驱动：
+脚本默认使用本目录（`apps/server/`，可用 `NYADESK_SERVER_DIR` 覆盖）。
 
 单独跑 `npm run verify` 时，可以用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify`
 启动测试实例。这样使用独立测试数据，配对码过期用例也不必等待默认的五分钟。

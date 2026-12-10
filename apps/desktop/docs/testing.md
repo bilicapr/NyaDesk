@@ -12,10 +12,10 @@
 
 ## M1 Cloudflare Worker 信令（2026-12-06）
 
-信令服务已拆分为独立仓库 NyaDesk_SERVER（默认与本仓库同级）：
+信令服务位于 monorepo 的 `apps/server/`（默认与本目录同级）：
 
 ```bash
-cd ../NyaDesk_SERVER
+cd ../server
 npm test                       # tsc --noEmit
 npx wrangler dev --port 8787 --local --persist-to .wrangler/m1-verify --var PAIRING_TTL_MS:5000
 npm run verify

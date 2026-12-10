@@ -7,11 +7,11 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 LOG="$ROOT/logs/e2e"
-# Signaling Worker is a separate repository (default: sibling checkout).
-SERVER_DIR=${NYADESK_SERVER_DIR:-$ROOT/../NyaDesk_SERVER}
+# Signaling Worker lives in the monorepo (apps/server by default).
+SERVER_DIR=${NYADESK_SERVER_DIR:-$ROOT/../server}
 if [ ! -f "$SERVER_DIR/package.json" ]; then
   echo "[e2e] signaling Worker not found at $SERVER_DIR" >&2
-  echo "[e2e] clone NyaDesk_SERVER next to this repo or set NYADESK_SERVER_DIR" >&2
+  echo "[e2e] expected the monorepo checkout at apps/server or set NYADESK_SERVER_DIR" >&2
   exit 1
 fi
 rm -rf "$LOG"

@@ -5,8 +5,8 @@
 # Visual Studio generator; on Unix the native CMake generator finds system Qt.
 # Set QTDIR or QT_PREFIX for a Qt kit outside the default CMake search paths.
 #
-# The Cloudflare Worker signaling service lives in its own repository next to
-# this one (NyaDesk_SERVER); SERVER_DIR can point elsewhere.
+# The Cloudflare Worker signaling service lives in the monorepo under
+# apps/server; SERVER_DIR can point elsewhere.
 
 CARGO ?= cargo
 GO ?= go
@@ -15,7 +15,7 @@ CONFIG ?= Debug
 BUILD_DIR ?= build
 QT_PREFIX ?= $(QTDIR)
 WINDEPLOYQT ?= $(QT_PREFIX)/bin/windeployqt.exe
-SERVER_DIR ?= ../NyaDesk_SERVER
+SERVER_DIR ?= ../server
 
 .PHONY: all core ffmpeg-deps net configure ui deploy dist test clean server-dev e2e e2e-ui e2e-input
 

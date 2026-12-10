@@ -1,32 +1,11 @@
-# Rust
-/target/
-**/*.rs.bk
-**/Cargo.lock.bak
-
-# Go
-/net/bin/
-/net/dist/
-
-# CMake / Qt
-/build/
-/build-*/
-CMakeFiles/
-CMakeCache.txt
-*.user
-
-# Node / Worker
-node_modules/
-
-# NyaDesk runtime
-/logs/
-/dist/
-/.codegraph/
-
-# IDE / OS
+# OS / IDE
 .idea/
 .vscode/
 Thumbs.db
 .DS_Store
 
-# Generated Go resources
-*.syso
+# Local audit workspace (unfixed security findings, never commit)
+/.audit/
+
+# CodeGraph index
+.codegraph/

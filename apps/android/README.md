@@ -82,5 +82,5 @@ Android 产品更新时，将 `app/build.gradle.kts` 中的 `nyadeskVersionName`
 
 [releases]: https://github.com/bilicapr/NyaDesk_Phone/releases
 [desktop]: https://github.com/bilicapr/NyaDesk
-[server]: https://github.com/bilicapr/NyaDesk_SERVER
+[server]: ../server/README.md
 [protocol]: https://github.com/bilicapr/NyaDesk/blob/main/proto/protocol.md
