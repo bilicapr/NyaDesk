@@ -323,4 +323,4 @@ bash scripts/make-installer.sh
 
 ## License
 
-本仓库以 [GPL-3.0](LICENSE) 发布。`apps/desktop` 沿用 GPL-3.0；`apps/server` 与 `apps/android` 目录内保留了原仓库的 Apache-2.0 许可证文件，子项目历史代码以各自 LICENSE 为准。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。
+本仓库整体（`apps/desktop`、`apps/server`、`apps/android` 全部子项目）以 [GPL-3.0](LICENSE) 发布。原 Android 与信令服务仓库使用的 Apache-2.0 许可证已随 monorepo 合并统一转为 GPL-3.0，历史提交中的旧许可文本仅作为版本历史保留。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。
