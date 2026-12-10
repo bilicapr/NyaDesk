@@ -1,5 +1,6 @@
 import { invalidDeviceToken } from "../auth";
 import { readRelayTarget } from "../relay/protocol";
+import { relayRoomName } from "../relay_do";
 import { fail } from "../types";
 import { respond } from "./protocol";
 import { webSocketRoute } from "./route";
@@ -18,5 +19,7 @@ export const relaySocket = webSocketRoute(async ({ request, env, url, bearer }) 
   if (!(await env.DEVICE_DO.getByName(bearer.deviceId).authorize(bearer.token))) {
     return respond(invalidDeviceToken());
   }
-  return env.RELAY_DO.getByName(target.sessionId).fetch(request);
+  // Address the room by session and the sorted device pair so a session ID alone
+  // cannot pick a room another pair already owns.
+  return env.RELAY_DO.getByName(relayRoomName(target.sessionId, bearer.deviceId, target.peerId)).fetch(request);
 });

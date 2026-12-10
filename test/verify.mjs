@@ -8,7 +8,6 @@ import { verifyRelay } from "./verify_relay.mjs";
 const socketUrl = webSocketUrl("/v1/ws");
 const alphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const sockets = [];
-const acceptedPairingRequests = [];
 
 async function identity() {
   const { publicKey, privateKey } = await webcrypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
@@ -102,10 +101,7 @@ async function hello(socket, device) {
 }
 
 async function pairingRequest(path, body, token, ip) {
-  const sentAt = Date.now();
-  const result = await api(path, body, token, ip);
-  if ([200, 404, 410].includes(result.status)) acceptedPairingRequests.push(sentAt);
-  return result;
+  return api(path, body, token, ip);
 }
 
 const create = (token, ip) => pairingRequest("/v1/pairings", {}, token, ip);
@@ -141,16 +137,32 @@ async function verify() {
   failure(await rejectedUpgrade("/v1/ws"), 401, "TOKEN_INVALID");
   console.log("PASS Bearer required for pairings, revoke and WebSocket upgrade");
 
-  await verifyRelay(deviceA, deviceB, aToken, bToken);
+  await verifyRelay({ deviceA, deviceB, aToken, bToken, identity, register });
 
   const first = success(await create(aToken));
   assert.match(first.code, /^\d{6}$/);
-  const paired = await Promise.all([lookup(bToken, first.code), lookup(bToken, first.code)]);
-  const winner = paired.find((result) => result.status === 200);
-  assert.ok(winner, "exactly one concurrent lookup should consume the pairing code");
+  // Five concurrent lookups race for one one-time code. The handler reads the
+  // device status first and only the request that still sees the unchanged
+  // record may consume it, so exactly one caller gets paired.
+  const paired = await Promise.all(Array.from({ length: 5 }, () => lookup(bToken, first.code)));
+  const winners = paired.filter((result) => result.status === 200);
+  assert.equal(winners.length, 1, "exactly one concurrent lookup should consume the pairing code");
+  const winner = winners[0];
   assert.deepEqual(winner.body, { device_id: deviceA.device_id, fingerprint: deviceA.fingerprint, online: false });
-  failure(paired.find((result) => result !== winner), 404, "PAIR_CODE_INVALID");
-  console.log("PASS pairing fingerprint, offline status and atomic consumption (200/404)");
+  for (const loser of paired.filter((result) => result !== winner)) failure(loser, 404, "PAIR_CODE_INVALID");
+  // Losing the race means the winner deleted the row: a retry must not pair again.
+  failure(await lookup(bToken, first.code), 404, "PAIR_CODE_INVALID");
+  console.log("PASS pairing fingerprint, offline status and conditional single-winner consumption (200/404)");
+
+  // Registration retries must not lock a device out of its own pending
+  // challenge quota; the oldest challenge of the same key is evicted instead.
+  const flooder = await identity();
+  let lastChallenge;
+  for (let i = 0; i < 40; i++) lastChallenge = success(await begin(flooder));
+  const flooded = success(await api("/v1/devices/complete", await completion(flooder, lastChallenge.challenge_b64, "Flooded")));
+  assert.equal(flooded.device_id, flooder.device_id);
+  failure(await api("/v1/devices/complete", await completion(flooder, lastChallenge.challenge_b64, "Flooded")), 401, "AUTH_FAILED");
+  console.log("PASS begin retries evict the same key's oldest challenge instead of locking it out");
 
   const a = await connect(aToken);
   let b = await connect(bToken);
@@ -242,21 +254,22 @@ async function verify() {
   failure(await lookup(aToken, expiring.code), 404, "PAIR_CODE_INVALID");
   console.log("PASS expired pairing code returns 410 once, then 404");
 
+  // Quotas are per device. A client-supplied address header is not trusted by
+  // default (a direct caller can forge it; see TRUSTED_CLIENT_IP_HEADER), so
+  // rotating it must not hand out a fresh quota.
   const rateTokens = [];
-  for (let i = 0; i < 3; i++) rateTokens.push((await register(await identity(), `Rate ${i}`)).token);
+  for (let i = 0; i < 2; i++) rateTokens.push((await register(await identity(), `Rate ${i}`)).token);
   for (let i = 0; i < 10; i++) success(await create(rateTokens[0]));
   failure(await create(rateTokens[0]), 429, "RATE_LIMITED");
   failure(await lookup(rateTokens[0], "invalid"), 429, "RATE_LIMITED");
+  failure(await create(rateTokens[0], "203.0.113.7"), 429, "RATE_LIMITED");
   for (let i = 0; i < 10; i++) success(await create(rateTokens[1]));
-  const available = 30 - acceptedPairingRequests.filter((time) => time > Date.now() - 60_000).length;
-  assert.ok(available >= 0 && available < 10);
-  for (let i = 0; i < available; i++) success(await create(rateTokens[2]));
-  failure(await create(rateTokens[2]), 429, "RATE_LIMITED");
-  console.log("PASS sliding rate limits (device 10/minute, IP 30/minute)");
+  failure(await create(rateTokens[1]), 429, "RATE_LIMITED");
+  console.log("PASS pairing quota is per device (10/minute) and a forged address header cannot extend it");
 
   // Custom codes live longer than the five-minute default and stay usable for
-  // every lookup until they expire. These run on their own client address so
-  // they do not consume the shared IP quota the rate-limit test just filled.
+  // every lookup until they expire. They use their own devices, so the per-device
+  // quota the rate-limit test just filled does not apply to them.
   const customIp = "198.51.100.42";
   const customIdentity = await identity();
   const customDevice = await register(customIdentity, "Custom");

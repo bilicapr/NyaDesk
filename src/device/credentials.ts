@@ -50,7 +50,17 @@ export class DeviceCredentials {
     const sql = this.storage.sql;
     sql.exec("DELETE FROM challenges WHERE expires_at <= ?", now);
     if (sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM challenges").one().count >= MAX_PENDING_CHALLENGES) {
-      return fail("RATE_LIMITED", "Too many pending registration challenges", 429);
+      // The cap bounds stored rows; it is not meant to lock a key out of its own
+      // retries. A caller asking for another challenge for the same public key
+      // evicts its own oldest pending one, so it can never exhaust itself and
+      // then wait for expiry. Rows of other keys still hold the quota, so the
+      // cross-source limit is unchanged.
+      const evicted = sql.exec(
+        `DELETE FROM challenges WHERE challenge_b64 = (
+           SELECT challenge_b64 FROM challenges WHERE pubkey_b64 = ? ORDER BY expires_at, rowid LIMIT 1
+         ) RETURNING challenge_b64`, pubkeyB64,
+      ).toArray().length > 0;
+      if (!evicted) return fail("RATE_LIMITED", "Too many pending registration challenges", 429);
     }
     const challenge = { challenge_b64: makeChallenge(), expires_at: now + FIVE_MINUTES_MS };
     sql.exec("INSERT INTO challenges VALUES (?, ?, ?, ?)",

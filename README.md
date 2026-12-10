@@ -48,14 +48,23 @@ Local Explorer / Observability 已在镜像里关闭（`X_LOCAL_EXPLORER=false`�
 才会清空。备份或迁移前先 `docker compose stop signal`，再连同 `-wal`/`-shm` 整个
 目录一起拷；运行中直接拷是 WAL 活动库，可能拿到不一致的快照。
 
-宿主端口用 `SIGNAL_PORT` 覆盖，默认 12827。默认监听 `0.0.0.0`；如果前面有 TLS 反代，
-建议 `SIGNAL_BIND=127.0.0.1` 只让本机反代访问，或在防火墙上关掉 12827。
+宿主端口用 `SIGNAL_PORT` 覆盖，默认 12827。默认只绑定 `127.0.0.1`：容器自身
+不终结 TLS，直接对外暴露 12827 就等于用明文 HTTP/WS 承载设备令牌和信令。
+对公网提供服务只在 `127.0.0.1` 上由 TLS 反代（Caddy/Nginx）接管，反代再转发到
+这个端口。确实需要直连（内网调试等）时才显式设 `SIGNAL_BIND=0.0.0.0`，并自行
+保证那条链路不可被外部访问。
 
-对公网提供服务时请在容器前放 TLS 反代（Caddy/Nginx），并确保 WebSocket 的
-`Upgrade` / `Connection` 头透传。反代必须覆盖 `CF-Connecting-IP` 为真实客户端 IP
+反代必须透传 WebSocket 的 `Upgrade` / `Connection` 头。按来源地址的配额（30 次/分钟）
+默认关闭：没有反代覆盖时，客户端可以自带 `CF-Connecting-IP` 之类的头，信任它等于把
+限额拱手让出。由反代覆盖该头的部署请显式声明它是自己的入口头，并让反代覆盖真实客户端 IP
 （Nginx: `proxy_set_header CF-Connecting-IP $remote_addr;`；Caddy:
-`header_up CF-Connecting-IP {remote_host}`），否则客户端可以自带这个头绕过按 IP 的
-配对限流（30 次/分钟）。Miniflare 在缺头时会注入对端 IP，但该头本身不可信。
+`header_up CF-Connecting-IP {remote_host}`）：
+
+```bash
+docker compose --env-file .env up -d    # .env 里写 TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP
+```
+
+不设或设为 `none` 时，配对请求只受按设备的限额（10 次/分钟）约束，按来源的桶不参与。
 
 健康检查只探 `/v1/health`（进程存活），不校验 DO 存储；存储只读或损坏时它仍可能
 报 healthy，排查时请直接打一次注册/配对接口。

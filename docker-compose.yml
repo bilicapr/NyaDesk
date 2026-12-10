@@ -6,14 +6,21 @@ services:
     container_name: nyadesk-signal
     restart: unless-stopped
     ports:
-      # 默认监听所有网卡；前面有 TLS 反代时建议 SIGNAL_BIND=127.0.0.1。
+      # 默认只绑定本机回环：这个容器自身不终结 TLS，直接把 0.0.0.0 暴露出去等于
+      # 用明文 HTTP/WS 承载设备令牌和信令。对外必须由 TLS 入口（Caddy/Nginx 等）
+      # 接管，反代再转发到 127.0.0.1:12827。确实需要直连（例如内网调试）时才显式
+      # 设 SIGNAL_BIND=0.0.0.0，并自行保证那条链路不可被外部访问。
       # 容器内固定 12827。
-      - "${SIGNAL_BIND:-0.0.0.0}:${SIGNAL_PORT:-12827}:12827"
+      - "${SIGNAL_BIND:-127.0.0.1}:${SIGNAL_PORT:-12827}:12827"
     volumes:
       # Durable Objects 的 SQLite 状态 + 注册设备/令牌都在这里。
       - ./data:/data
     environment:
       WRANGLER_SEND_METRICS: "false"
+      # 只有 TLS 入口会覆盖的那个客户端地址头才写在这里（例如 CF-Connecting-IP）。
+      # 留空/不设 = 不信任任何地址头，按来源的配额退化为按设备；直连客户端可以
+      # 自己伪造 CF-Connecting-IP 之类头，默认信任等于把按 IP 的限流拱手让出。
+      TRUSTED_CLIENT_IP_HEADER: "${TRUSTED_CLIENT_IP_HEADER:-none}"
     healthcheck:
       test:
         - CMD

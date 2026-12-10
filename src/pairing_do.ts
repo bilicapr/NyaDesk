@@ -3,6 +3,8 @@ import { defaultPairingTtl, isPairingCode, pairingTtl, randomCode, type PairingO
 import { PairingRateLimit } from "./pairing/rate_limit";
 import { fail, FIVE_MINUTES_MS, ok, type DeviceStatus, type Env, type Result } from "./types";
 
+type PairingRow = { device_id: string; expires_at: number; reusable: number };
+
 export class PairingDO extends DurableObject<Env> {
   private readonly ttlMs: number;
   private readonly rateLimit: PairingRateLimit;
@@ -31,11 +33,13 @@ export class PairingDO extends DurableObject<Env> {
   }
 
   /**
-   * The HTTP handlers use one Durable Object named `rate` so the
-   * per-device and per-IP quotas are not divided by the pairing shard count.
+   * The HTTP handlers use one Durable Object named `rate` so the per-device and
+   * per-source quotas are not divided by the pairing shard count. `source` is
+   * `null` when the deployment did not vouch for any address header, which
+   * leaves only the device bucket.
    */
-  async guard(deviceId: string, ip: string): Promise<Result<null>> {
-    const allowed = this.rateLimit.takeSlot(deviceId, ip, Date.now());
+  async guard(deviceId: string, source: string | null): Promise<Result<null>> {
+    const allowed = this.rateLimit.takeSlot(deviceId, source, Date.now());
     await this.scheduleCleanup();
     return allowed ? ok(null) : fail("RATE_LIMITED", "Too many pairing requests", 429);
   }
@@ -97,26 +101,50 @@ export class PairingDO extends DurableObject<Env> {
 
   async lookup(code: string): Promise<Result<DeviceStatus>> {
     if (!isPairingCode(code)) return fail("PAIR_CODE_INVALID", "Invalid pairing code", 404);
-    const now = Date.now();
-    const target = this.ctx.storage.transactionSync(() => {
-      const [pairing] = this.ctx.storage.sql.exec<{ device_id: string; expires_at: number; reusable: number }>(
+    try {
+      const [pairing] = this.ctx.storage.sql.exec<PairingRow>(
         "SELECT device_id, expires_at, reusable FROM codes WHERE code = ?", code,
       ).toArray();
       if (!pairing) return fail("PAIR_CODE_INVALID", "Invalid or consumed pairing code", 404);
-      if (pairing.expires_at <= now) {
+      if (pairing.expires_at <= Date.now()) {
         this.ctx.storage.sql.exec("DELETE FROM codes WHERE code = ?", code);
         return fail("PAIR_CODE_EXPIRED", "Pairing code expired", 410);
       }
-      // One-time codes burn on first use; a custom code the owner published
-      // has to keep working for everyone they hand it to.
-      if (!pairing.reusable) this.ctx.storage.sql.exec("DELETE FROM codes WHERE code = ?", code);
-      return ok(pairing.device_id);
-    });
-    await this.scheduleCleanup();
-    if (!target.ok) return target;
 
-    const device = await this.env.DEVICE_DO.getByName(target.value).status();
-    return device ? ok(device) : fail("PAIR_CODE_INVALID", "Pairing device is unavailable", 404);
+      // Read the device first: consuming before this await burned the code even
+      // when the status read failed, forcing the owner to mint a new one.
+      const device = await this.env.DEVICE_DO.getByName(pairing.device_id).status();
+      if (!device) return fail("PAIR_CODE_INVALID", "Pairing device is unavailable", 404);
+
+      // One-time codes burn on first successful use; a custom code the owner
+      // published has to keep working for everyone they hand it to.
+      if (!pairing.reusable && !this.consume(code, pairing)) {
+        // A concurrent lookup or a renewal changed the row while the status was
+        // being read, so only the request that saw it unchanged may report it.
+        return fail("PAIR_CODE_INVALID", "Invalid or consumed pairing code", 404);
+      }
+      return ok(device);
+    } finally {
+      await this.scheduleCleanup();
+    }
+  }
+
+  /**
+   * Conditional consumption: the row must still be exactly the record that was
+   * read and unexpired when the transaction runs, so concurrent lookups keep
+   * exactly one winner. No `RETURNING` row means another request won the race.
+   */
+  private consume(code: string, pairing: PairingRow): boolean {
+    const now = Date.now();
+    const [winner] = this.ctx.storage.transactionSync(() => this.ctx.storage.sql.exec(
+      "DELETE FROM codes WHERE code = ? AND device_id = ? AND expires_at = ? AND expires_at > ? RETURNING code",
+      code, pairing.device_id, pairing.expires_at, now,
+    ).toArray());
+    if (winner) return true;
+    // Losing the race may leave a row that expired meanwhile; lookups must not
+    // keep reporting it as valid. A renewed or replaced row is left alone.
+    this.ctx.storage.sql.exec("DELETE FROM codes WHERE code = ? AND expires_at <= ?", code, now);
+    return false;
   }
 
   async alarm(): Promise<void> {

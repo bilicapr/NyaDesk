@@ -32,6 +32,11 @@ export class DeviceDO extends DurableObject<Env> {
     return this.credentials.revoke(token);
   }
 
+  /** Token generation probe for relay rooms; callers amortize it instead of checking per packet. */
+  matchesTokenHash(tokenHash: string): boolean {
+    return this.credentials.matchesTokenHash(tokenHash);
+  }
+
   status(): DeviceStatus | null {
     const device = this.credentials.record();
     return device ? { device_id: device.device_id, fingerprint: device.fingerprint, online: this.sockets.online } : null;
