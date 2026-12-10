@@ -8,6 +8,11 @@ Thumbs.db
 /node_modules/
 /.wrangler/
 
+# Local secrets (wrangler .dev.vars, dotenv)
+**/.env
+**/.env.*
+**/.dev.vars
+
 # Local audit workspace (unfixed security findings, never commit)
 /.audit/
 

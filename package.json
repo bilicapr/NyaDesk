@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "description": "NyaDesk monorepo root entry for Cloudflare Workers Builds; the signaling service itself lives in apps/server/.",
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=24" },
   "scripts": {
     "dev": "wrangler dev --port 8787",
     "deploy": "wrangler deploy"

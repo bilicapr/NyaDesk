@@ -16,7 +16,7 @@ install(CODE [[
 ]])
 install(FILES "${CMAKE_CURRENT_LIST_DIR}/nyadesk.desktop" DESTINATION share/applications)
 install(FILES ui/assets/nyadesk.png DESTINATION share/icons/hicolor/512x512/apps)
-install(FILES LICENSE DESTINATION share/doc/nyadesk RENAME copyright)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE" DESTINATION share/doc/nyadesk RENAME copyright)
 
 set(CPACK_GENERATOR DEB)
 set(CPACK_PACKAGE_NAME nyadesk)

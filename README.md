@@ -79,7 +79,7 @@ NyaDesk 的信令服务位于 [`apps/server/`](apps/server/)，是 Cloudflare Wo
 
 1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Workers** → **Connect to Git**。
 2. 授权 GitHub 并选择仓库 `bilicapr/NyaDesk`，分支 `main`。
-3. Build command 填 `npm ci`，Deploy command 保持默认的 `npx wrangler deploy`。
+3. Build command 填 `npm ci`，Deploy command 保持默认的 `npx wrangler deploy`。若构建环境 Node 低于 24，在构建设置里加环境变量 `NODE_VERSION=24`。
 4. 点击 **Deploy**，得到 `https://nyadesk-signal.<你的子域>.workers.dev` 地址，填进客户端的 **信令服务器** 设置。
 
 也可以使用一键按钮（自动引导授权并创建 Worker）：
