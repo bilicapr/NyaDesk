@@ -212,7 +212,8 @@ net：`<-ctx.Done()` 后 defer 逆序关 Manager、IPC、signaling。host：信�
 2. `session.incoming` 多出 `video_codecs`（`signaling.go:236`），`protocol.md:93` 未列；host 真的在读它（`lifecycle.rs:56`）。
 3. `fps` 的真实不一致是「契约与 host parser 都是 1..240，但 `host/src/main.rs` 同组两行的 doc 注释写 1–60，而 Unix 采集再 clamp 到 30」。三处口径不同，但不是我初稿写的"1..240 / 1..240 / 1..30 三个不同上限"。
 4. 移动端 `session.accept` 一律走 `sm.Accept`（`engine.go:649-659`），桌面 UI 角色走 `sm.Approve`（`rpc_session.go:89-93`）——**同一方法名两种语义**。
-5. 移动端 `session.stop_sharing` **没有分支**（`engine.go:523-713` 的 switch 里没有），桌面有（`rpc.go:46`）。
+5. 移动端 `session.stop_sharing` **没有分支**（`rpc.go:46` 有，移动端 switch 里没有），桌面有。
+6. **本轮工作区已开始补齐移动端**：`net/mobile/engine.go` 新增 `relay_token_configured`/`relay_cross_origin`、`session.connect` 的 `video_codecs`（含 `normalizeDecoderCodecs` 校验）、`settings.update` 的 `relay_token` 与 live client 热应用。本节其余条目（`RequestID`、`stop_sharing`、`prefer_physical_udp`、`Validate()`）在写作时仍缺，以工作区为准会随时间变化——引用前先 grep 确认。
 
 > 初稿中"'`enable_relay` vs `relay_enabled`' 同义字段两种命名"与"'`resolution: native` 落到 1920×1200'"两条被复核推翻：`relay_enabled` 只出现在**结构化日志键**里（`controller.go:19`、`host.go:17,191`、`signaling.go:201,287`），不在任何 wire payload；`native` 在 `lifecycle.rs:233-236` 与 `remote_control.rs:160-163` 都有独立分支映射到 3840×2160，`_ => (1920,1200)` 只接 `auto`/未知值。两条均已删除。
 
@@ -263,7 +264,7 @@ net：`<-ctx.Done()` 后 defer 逆序关 Manager、IPC、signaling。host：信�
 |---|---|---|---|
 | RPC 分发 | `rpc.go:35-48` 方法表 | `engine.go:523-713` 巨型 switch | 结构同构 |
 | 网卡变化监听 | `cmd/nyadesk-net/daemon.go:158-196` | `engine.go:875-906` | **逐字复制**（连 `strings.HasPrefix(s,"127.")`、`slices.Sort`、5s ticker 都一样） |
-| settings 补丁 | `settings.go` | `engine.go:1038-1135` | **仅 pairing/relay_token 半段逐字重复**；移动端缺 `prefer_physical_udp` 字段、缺 `Validate()`、缺 `routeChanged` 时重开 UDP/`ReplaceNetwork`、缺 `RefreshSTUN` |
+| settings 补丁 | `settings.go` | `engine.go:1038-1135` | **仅 pairing/relay_token 半段逐字重复**；移动端仍缺 `prefer_physical_udp` 字段、缺 `Validate()`、缺 `routeChanged` 时重开 UDP/`ReplaceNetwork`、缺 `RefreshSTUN`（`relay_token` 已在工作区补上） |
 | 配对维护接线 | `pairing.go` | `engine.go:828-873` | 库共用，接线重复 |
 | 信令循环 | `signaling.go:20-131` | `engine.go:910-1015` | 同构 |
 
@@ -326,7 +327,7 @@ net：`<-ctx.Done()` 后 defer 逆序关 Manager、IPC、signaling。host：信�
 | 检查项 | 结论 | 证据 |
 |---|---|---|
 | 版本号 6 处一致 | 一致（0.2.62） | 见 5.3 |
-| 移动端与桌面端 RPC 语义一致 | **不一致** | 无 `stop_sharing`；`accept` 不走 `Approve`；不传 `RequestID`/`VideoCodecs` |
+| 移动端与桌面端 RPC 语义一致 | **不一致** | 无 `stop_sharing`；`accept` 不走 `Approve`；不传 `RequestID`（`video_codecs` 已在工作区补上） |
 | `resolution: "native"` | **已接上**（3840×2160） | `lifecycle.rs:233-236`、`remote_control.rs:160-163`（初稿判"未接上"是错的） |
 | `net_feedback` → ABR 在 Linux/macOS | **未接上** | `daemon.rs:353-354`、`capture_worker.rs:166` 都在 `#[cfg(windows)]`；net 无条件发送 |
 | `session.control` 的 `quality/screen/list_monitors/force_idr` 权限 | **缺失** | `remote_control.rs:148,184,205,240`（R7） |
