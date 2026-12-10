@@ -16,11 +16,11 @@ VS_VERSION_INFO VERSIONINFO
    BEGIN
     VALUE "CompanyName", "NyaDesk\0"
     VALUE "FileDescription", "NyaDesk remote desktop\0"
-    VALUE "FileVersion", "0.2.66\0"
+    VALUE "FileVersion", "0.2.67\0"
     VALUE "InternalName", "nyadesk\0"
     VALUE "OriginalFilename", "nyadesk.exe\0"
     VALUE "ProductName", "NyaDesk\0"
-    VALUE "ProductVersion", "0.2.66\0"
+    VALUE "ProductVersion", "0.2.67\0"
    END
   END
   BLOCK "VarFileInfo"

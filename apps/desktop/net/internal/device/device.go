@@ -170,7 +170,19 @@ func publishIdentityIfAbsent(path string, candidate state) (bool, error) {
 		if errors.Is(err, os.ErrExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("publish device identity: %w", err)
+		// Android 10+ rejects hard links inside the app-private directory with
+		// EACCES even though ordinary renames succeed. Fall back to a
+		// no-replace check plus rename; the identity directory has a single
+		// writer per app process, so the check-then-rename window is safe.
+		if _, statErr := os.Stat(path); statErr == nil {
+			return false, nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return false, fmt.Errorf("publish device identity: %w", err)
+		}
+		if renameErr := os.Rename(tempPath, path); renameErr != nil {
+			return false, fmt.Errorf("publish device identity: %w", renameErr)
+		}
+		return true, nil
 	}
 	return true, nil
 }
