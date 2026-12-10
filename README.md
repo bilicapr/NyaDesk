@@ -222,4 +222,4 @@ Qt 客户端通过 C ABI 调用 Rust 媒体核心解码，由独立窗口呈现�
 
 ## 许可证
 
-本仓库采用 [Apache License 2.0](LICENSE)。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。
+本仓库采用 [GPL-3.0 license](LICENSE)。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。
