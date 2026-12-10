@@ -39,16 +39,19 @@ class RemoteSurfaceView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : FrameLayout(context, attrs) {
 
-    private val coordinateMapper = CoordinateMapper(minScale = 1f, maxScale = 5f)
+    private val coordinateMapper = CoordinateMapper(minScale = 1f, maxScale = 10f)
     private val keyboardMapper = KeyboardInputMapper()
 
     private val surfaceView: SurfaceView
     private val cursorOverlay: VirtualCursorOverlayView
     private val touchController: TouchInputController
+    private val mouseBar: VirtualMouseBarView
+    private var mouseBarRequested = false
 
     private var boundController: ControllerSessionManager? = null
     private var boundSessionId: String? = null
     private var attachedSurface: Surface? = null
+    private var surfaceSuspended: Boolean = false
     private var lastReportedZoom: Float = 1f
 
     /**
@@ -104,6 +107,19 @@ class RemoteSurfaceView @JvmOverloads constructor(
                 (boundController as? DefaultControllerSessionManager)?.currentScreen ?: 0
             },
         ).apply { controlEnabled = false }
+
+        mouseBar = VirtualMouseBarView(context).apply {
+            layoutParams = LayoutParams(
+                LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            )
+            visibility = View.GONE
+            onRelativeMove = { dx, dy, dt -> touchController.moveCursorRelative(dx, dy, dt) }
+            onClick = { button -> touchController.clickMouse(button) }
+            onWheel = { steps -> touchController.scrollWheel(steps) }
+        }
+        addView(mouseBar)
     }
 
     /**
@@ -115,6 +131,7 @@ class RemoteSurfaceView @JvmOverloads constructor(
         unbind()
         boundController = controller
         boundSessionId = sessionId
+        surfaceSuspended = false
         keepScreenOn = true
 
         updateSession(controller.state.value)
@@ -122,10 +139,13 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
     fun unbind() {
         if (boundController == null) return
+        mouseBarRequested = false
+        updateMouseBarVisibility()
         setControlEnabled(false)
         detachSurface()
         boundController = null
         boundSessionId = null
+        surfaceSuspended = false
         keepScreenOn = false
     }
 
@@ -138,10 +158,28 @@ class RemoteSurfaceView @JvmOverloads constructor(
         setVideoSize(state.videoWidth, state.videoHeight)
         setTouchMode(state.touchMode)
         setControlEnabled(state.canControl && state.videoReady)
+        if (isAttachedToWindow && !surfaceSuspended) attachSurface(surfaceView.holder.surface)
+    }
+
+    /**
+     * Stops rendering while the app is backgrounded (outside PiP). The session itself
+     * keeps running in [ControllerForegroundService].
+     */
+    fun suspendSurface() {
+        surfaceSuspended = true
+        setControlEnabled(false)
+        detachSurface()
+    }
+
+    /** Reattaches the decoder to the current SurfaceView surface; manager requests a fresh IDR. */
+    fun resumeSurface() {
+        if (!surfaceSuspended) return
+        surfaceSuspended = false
         if (isAttachedToWindow) attachSurface(surfaceView.holder.surface)
     }
 
     private fun attachSurface(surface: Surface?) {
+        if (surfaceSuspended) return
         val controller = boundController ?: return
         val sessionId = boundSessionId ?: return
         val state = controller.state.value
@@ -151,9 +189,11 @@ class RemoteSurfaceView @JvmOverloads constructor(
     }
 
     private fun detachSurface() {
-        if (attachedSurface == null) return
+        val surface = attachedSurface ?: return
         attachedSurface = null
-        boundController?.detachSurface(boundSessionId)
+        // Identity-aware: a stale platform view disposed after Activity/engine recreation
+        // must not detach the surface that a newer view has already attached.
+        boundController?.detachSurfaceIfCurrent(surface, boundSessionId)
     }
 
     fun setVideoSize(width: Int, height: Int) {
@@ -172,6 +212,31 @@ class RemoteSurfaceView @JvmOverloads constructor(
         if (touchController.controlEnabled == enabled) return
         touchController.controlEnabled = enabled
         if (!enabled) releaseInputs()
+        updateMouseBarVisibility()
+    }
+
+    /** Shows or hides the floating mouse bar; it only appears while control is enabled. */
+    fun setMouseBarVisible(visible: Boolean) {
+        mouseBarRequested = visible
+        updateMouseBarVisibility()
+    }
+
+    val mouseBarVisible: Boolean
+        get() = mouseBarRequested
+
+    private fun updateMouseBarVisibility() {
+        val show = mouseBarRequested && touchController.controlEnabled
+        touchController.cursorRequested = show
+        mouseBar.isEnabled = show
+        if (show) {
+            if (mouseBar.visibility != View.VISIBLE) {
+                mouseBar.visibility = View.VISIBLE
+                mouseBar.bringToFront()
+                mouseBar.post { mouseBar.placeIfUnset() }
+            }
+        } else {
+            mouseBar.visibility = View.GONE
+        }
     }
 
     fun clickMouse(button: Int): Boolean = canSendInput() && touchController.clickMouse(button)
@@ -225,6 +290,7 @@ class RemoteSurfaceView @JvmOverloads constructor(
         coordinateMapper.setViewSize(w.toFloat(), h.toFloat())
         layoutInnerSurface()
         applySurfaceTransform()
+        if (mouseBar.visibility == View.VISIBLE) mouseBar.placeIfUnset()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -334,7 +400,26 @@ class RemoteSurfaceView @JvmOverloads constructor(
      * Bridges Android soft keyboard (IME) text commits and editing keys to NyaDesk `key_text` / `key`.
      */
     private inner class RemoteImeInputConnection(targetView: View) : BaseInputConnection(targetView, false) {
+        // Composing text stays local until the IME commits it, so pinyin candidates
+        // never leak individual letters to the remote desktop.
+        private var composing: String = ""
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composing = text?.toString().orEmpty()
+            return true
+        }
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean = true
+
+        override fun finishComposingText(): Boolean {
+            val pending = composing
+            composing = ""
+            if (pending.isNotEmpty()) dispatchInput(InputEvent.KeyText(pending))
+            return true
+        }
+
         override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composing = ""
             if (!text.isNullOrEmpty()) {
                 dispatchInput(InputEvent.KeyText(text.toString()))
             }
@@ -343,7 +428,14 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
         override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
             if (!canSendInput()) return true
-            repeat(beforeLength.coerceIn(0, 32)) {
+            var before = beforeLength.coerceIn(0, 32)
+            // Backspacing inside an uncommitted composition must not delete remote text.
+            if (composing.isNotEmpty() && before > 0) {
+                val consumed = minOf(before, composing.length)
+                composing = composing.dropLast(consumed)
+                before -= consumed
+            }
+            repeat(before) {
                 sendSingleHidKey(HidKeyMap.HID_BACKSPACE)
             }
             repeat(afterLength.coerceIn(0, 32)) {
@@ -351,6 +443,9 @@ class RemoteSurfaceView @JvmOverloads constructor(
             }
             return true
         }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
+            deleteSurroundingText(beforeLength, afterLength)
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
             if (handleKeyEvent(event)) return true

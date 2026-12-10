@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../../domain/connect_error.dart';
 import '../../native/nya_app.dart';
 import '../../strings.dart';
+import '../../widgets/components.dart';
 
 enum SessionStage {
   connecting('connecting', Icons.sync),
@@ -161,7 +163,9 @@ class SessionConnectionNotice extends StatelessWidget {
     final description = switch (stage) {
       SessionStage.authorizing => t.text('pleaseApprove'),
       SessionStage.waitingPermission => t.text('pleaseAllowView'),
-      SessionStage.failed => error.isEmpty ? t.text('peerOffline') : error,
+      SessionStage.failed => error.isEmpty
+          ? t.text('peerOffline')
+          : connectErrorText(t, error),
       SessionStage.closed => t.text('sessionClosedHint'),
       _ => null,
     };
@@ -176,8 +180,9 @@ class SessionConnectionNotice extends StatelessWidget {
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (stage == SessionStage.connecting ||
-                      stage == SessionStage.waitingVideo)
+                  if (stage == SessionStage.connecting)
+                    ConnectProgress(app: app)
+                  else if (stage == SessionStage.waitingVideo)
                     const SizedBox.square(
                       dimension: 26,
                       child: CircularProgressIndicator(strokeWidth: 2),

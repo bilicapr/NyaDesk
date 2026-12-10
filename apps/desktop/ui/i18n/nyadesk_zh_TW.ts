@@ -156,6 +156,22 @@
             <translation>音量</translation>
         </message>
         <message>
+            <source>静音</source>
+            <translation>靜音</translation>
+        </message>
+        <message>
+            <source>已开启远程声音</source>
+            <translation>已開啟遠端聲音</translation>
+        </message>
+        <message>
+            <source>已静音远程声音</source>
+            <translation>已靜音遠端聲音</translation>
+        </message>
+        <message>
+            <source>开启或关闭远程声音</source>
+            <translation>開啟或關閉遠端聲音</translation>
+        </message>
+        <message>
             <source>安全</source>
             <translation>安全</translation>
         </message>

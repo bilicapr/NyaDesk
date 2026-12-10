@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../domain/signaling_endpoint.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
 import '../widgets/components.dart';
@@ -63,10 +64,22 @@ class SettingsPage extends StatelessWidget {
                 children: [
                   _LiveText(
                     label: t.text('serverUrl'),
+                    hint: t.text('serverUrlHint'),
                     initial: '${s['serverUrl'] ?? ''}',
                     onChanged: (v) => app.update('serverUrl', v),
                     keyboard: TextInputType.url,
+                    normalize: SignalingEndpoint.normalize,
                   ),
+                  if (app.serverNeedsSetup)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        t.text('serverLoopbackWarning'),
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
                   _LiveText(
                     label: t.text('stun'),
                     initial: '${s['stun'] ?? ''}',
@@ -85,6 +98,7 @@ class SettingsPage extends StatelessWidget {
                       initial: '${s['relayUrl'] ?? ''}',
                       onChanged: (v) => app.update('relayUrl', v),
                       keyboard: TextInputType.url,
+                      normalize: SignalingEndpoint.normalize,
                     ),
                   SwitchListTile(
                     contentPadding: EdgeInsets.zero,
@@ -232,12 +246,14 @@ class _LiveText extends StatefulWidget {
     this.lines = 1,
     this.secret = false,
     this.hint = '',
+    this.normalize,
   });
   final String label, initial, hint;
   final ValueChanged<String> onChanged;
   final TextInputType keyboard;
   final int lines;
   final bool secret;
+  final String Function(String)? normalize;
   @override
   State<_LiveText> createState() => _LiveTextState();
 }
@@ -245,6 +261,25 @@ class _LiveText extends StatefulWidget {
 class _LiveTextState extends State<_LiveText> {
   late final controller = TextEditingController(text: widget.initial);
   final focus = FocusNode();
+  @override
+  void initState() {
+    super.initState();
+    focus.addListener(_onFocusChanged);
+  }
+
+  void _onFocusChanged() {
+    if (!focus.hasFocus) _commit();
+  }
+
+  /// Rewrites the address once editing ends so typed host:port values are
+  /// stored with a scheme and without a trailing slash.
+  void _commit() {
+    final normalized = widget.normalize?.call(controller.text);
+    if (normalized == null || normalized == controller.text) return;
+    controller.text = normalized;
+    widget.onChanged(normalized);
+  }
+
   @override
   void didUpdateWidget(covariant _LiveText old) {
     super.didUpdateWidget(old);
@@ -255,6 +290,7 @@ class _LiveTextState extends State<_LiveText> {
 
   @override
   void dispose() {
+    focus.removeListener(_onFocusChanged);
     focus.dispose();
     controller.dispose();
     super.dispose();
@@ -276,6 +312,7 @@ class _LiveTextState extends State<_LiveText> {
         hintText: widget.hint,
       ),
       onChanged: widget.onChanged,
+      onSubmitted: (_) => _commit(),
     ),
   );
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include <QByteArray>
 #include <QJsonObject>
 #include <QHash>
@@ -10,6 +12,8 @@
 
 #include "mediareader.h"
 #include <QTimer>
+
+class AudioOutput;
 
 // NetClient speaks the NyaDesk local IPC protocol (proto/protocol.md §2)
 // to the nyadesk-net daemon: a control connection (JSON-RPC + input events)
@@ -34,6 +38,11 @@ public:
     // Registers a thread-safe direct sink called from the Media IO thread
     // (zero GUI-thread hops for incoming video frames).
     void setVideoPacketSink(quint64 sessionId, MediaReaderWorker::VideoSink sink);
+
+    // Remote system audio is played by a single AudioOutput owned here. Mute
+    // state is shared by every control window (latest one wins).
+    void setAudioMuted(bool muted);
+    bool audioMuted() const;
 
     // Low-level request; returns the request id used in the response signal.
     QString sendRequest(const QString &method, const QJsonObject &params);
@@ -97,4 +106,5 @@ private:
 
     QThread m_mediaThread;
     MediaReaderWorker *m_mediaWorker = nullptr;
+    std::unique_ptr<AudioOutput> m_audio;
 };

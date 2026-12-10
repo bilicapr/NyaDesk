@@ -145,6 +145,61 @@ u8  nal[...]        # Annex-B H.264 / HEVC / AV1 access unit
 - `bit 6 (0x40)`：`FLAG_COLOR_FULL_RANGE`（`0`=Limited, `1`=Full）
 - `bit 7 (0x80)`：reserved (0)
 
+### 2.4 音频帧（QUIC 音频流，host → ui，二进制；流序见 §4）
+
+音频是观看向能力：会话有 `view` 权限即可接收，`session.control{action:"audio", enabled:bool}`
+由控制端请求开关（默认开启）。host 采集本机系统声音，按 20ms 一块编码为 PCM 后写入音频流；
+控制端只读该流。
+
+```
+u32 LE length        # 头 + payload 的总字节数（length - 16 为 PCM 字节数）
+u64    seq           # 帧序号，单调递增
+u32    sample_rate   # 16000
+u16    channels      # 1
+u8     format        # 0 = s16le 交错采样
+u8     reserved      # 0
+s16    pcm[...]
+```
+
+- 首版固定 16 kHz 单声道 s16le（32 KB/s ≈ 256 kbps），后续可在同一流内按帧头字段升级。
+- host 侧没有音频设备或采集失败时不写流；控制端 `audio` 开关关闭时忽略收到的帧。
+- 丢帧策略：控制端 `ReadAudio` 缓冲有界，拥塞时丢弃整帧而不是阻塞视频流。
+
+### 2.5 剪贴板（QUIC 控制流，JSON）
+
+文本剪贴板走既有 `session.control` 消息，双向：
+
+```json
+{"session_id":"...","action":"clipboard","text":"..."}
+{"session_id":"...","action":"clipboard_sync","enabled":true}
+```
+
+- 只有会话具备有效 `control` 权限且 `clipboard_sync` 开启时才参与同步（view-only 不发送、不接收）。
+- 文本上限 64 KiB（`MAX_CLIPBOARD_BYTES`）；由于控制帧整体上限 64 KiB，实际发送方应将
+  UTF-8 文本截断到 48 KiB，避免 JSON 包装后超限。
+- 发送方按内容哈希去重，避免写回环。
+- 富文本/图片剪贴板预留为后协商流（见 §4），首版不实现。
+
+### 2.6 文件传输（控制面 JSON + 数据面 QUIC 流，二进制）
+
+控制端（`ui`）向被控端（`host`）发送文件，需要有效 `control` 权限：
+
+```json
+{"action":"file_send","transfer_id":"...","name":"报告.pdf","size":123456,"sha256":"..."}
+{"action":"file_accept","transfer_id":"..."}
+{"action":"file_reject","transfer_id":"...","reason":"..."}
+{"action":"file_cancel","transfer_id":"..."}
+{"action":"file_done","transfer_id":"...","ok":true,"saved_name":"报告.pdf"}
+```
+
+- `file_send`/`file_accept`/`file_reject`/`file_cancel`/`file_done` 均为 `session.control` 消息。
+- 数据面：`file_accept` 后由控制端按 §4 的顺序约定打开一条新的双向流作为文件数据流，
+  按顺序写入文件字节，写完关闭发送方向；被控端校验 `size` 与 `sha256` 后回复 `file_done`。
+- `transfer_id` 为发送端生成的随机标识（≤64 字节），同会话内唯一；同一时间只允许一个进行中的传输。
+- `name` 只取基名：被控端清洗路径分隔符与控制字符，重名时追加 ` (n)`；
+  拒绝绝对路径、`..`、空名与超过 255 字节的名字。
+- 单文件上限 2 GiB；`size` 必须为正整数。被控端保存到用户下载目录下的 `NyaDesk` 子目录。
+
 ## 3. 信令（Cloudflare Worker）
 
 ### 3.1 HTTP API
@@ -217,13 +272,17 @@ u8  nal[...]        # Annex-B H.264 / HEVC / AV1 access unit
 一个会话一个 QUIC 连接。双方 `tls.Config.NextProtos = ["nyadesk/1"]`，TLS 1.3，自签证书，
 0-RTT 关闭。流分配：
 
-| stream id | 用途 |
+| 顺序（打开顺序决定 stream id） | 用途 |
 |---|---|
-| 0 | 控制（双向 JSON 行，每行一个对象） |
-| 4 | 视频（控制端打开并立即发空 FIN 表示只接收；被控端写帧） |
-| 8 | 输入（控制端写 `{"event":{...}}` JSON 行；被控端读） |
-| 12 | 文件（后续） |
-| 16 | 剪贴板（后续） |
+| 1 | 控制（双向 JSON 行，每行一个对象；客户端首条流，id=0） |
+| 2 | 视频（控制端打开并立即发空 FIN 表示只接收；被控端写帧，id=4） |
+| 3 | 输入（仅当协商权限含 control 且控制端不是本地 view-only 时创建；控制端写 `{"event":{...}}` JSON 行；被控端读） |
+| 4 | 音频（仅当 caps 含 `audio` 时创建；控制端打开并立即发空 FIN；被控端写帧 §2.4） |
+| 预留 | 文件（`file_accept` 后控制端打开，单向写文件字节） |
+| 预留 | 剪贴板富文本（文本走控制流 §2.5） |
+
+stream id 由 quic-go 按打开顺序分配（客户端发起的双向流为 0,4,8,...），双方必须按上表顺序
+打开/接受；接收方校验 id 为偶数且严格递增，不硬编码具体数值。
 
 视频流上的帧格式：`u32 LE length` + **30 字节帧头** + H.264 NAL；帧头字段与 §2.3 完全一致
 （8+8+1+1+2+2+8 = 30）。整个 payload 与本地媒体连接 type 2 的 payload 相同（不含 IPC 的
@@ -233,21 +292,26 @@ u8  nal[...]        # Annex-B H.264 / HEVC / AV1 access unit
 控制流首条消息：
 
 ```json
-{"type":"auth","session_id":"...","password":"...","caps":["bin_input","deflate_ctrl"]}
+{"type":"auth","session_id":"...","password":"...","caps":["bin_input","deflate_ctrl","audio"]}
 ```
 
 被控端回复：
 
 ```json
-{"type":"auth_ok","permission":{"view":true,"control":true},"caps":["bin_input","deflate_ctrl"]}
+{"type":"auth_ok","permission":{"view":true,"control":true},"caps":["bin_input","deflate_ctrl","audio"]}
 {"type":"auth_fail","reason":"..."}
 ```
 
-`permission.control=false` 时仅传输视频，输入流不创建。
+`permission.control=false` 时仅传输视频。请求端的 local view-only 状态作为内部提示字段
+`view_only:true` 出现在 `auth` 中（不出现在 `auth_ok`），供被控端判断是否需要等待输入流；
+第三方实现可忽略，但协商 `audio` 且本端 view-only 时建议发送，避免流顺序歧义。
 
 - **能力协商（`caps`）**：
   - `bin_input`：流 8 上支持紧凑二进制输入帧（`0x01` mouse_move 6B、`0x02` mouse_button 3B、`0x03` key 4B、`0x04` wheel 5B），复杂/浮点/文本事件自动回退 JSON 行。
   - `deflate_ctrl`：流 0 上 ≥ 512 字节的控制消息可用 raw deflate + base64 封装为 `{"type":"control_z","z":"..."}`（解压上限 1 MiB）。
+  - `audio`：会话期间额外创建音频流（§2.4）；不协商则不打开/不接受该流。
+- **音频开关**：控制端可用 `session.control{action:"audio","enabled":bool}` 请求暂停/恢复被控端采集；
+  被控端未实现该开关时应持续发送，控制端本地忽略即可。
 - **流 0 心跳与 RTT 回传**：客户端每秒发送 `{"type":"ping","t":<ms>,"rtt_ms":<last_rtt_ms>}`，服务端回 `{"type":"pong","t":<ms>}` 并同步获取实时 `rtt_ms` 用于驱动 `session.net_feedback` ABR。
 - **对称 NAT Relay 兜底**：直连 UDP 打洞或拨号失败时，控制端发送 `kind:"relay"` 信令，双方连接 `/v1/relay` 建立二进制 WebSocket 隧道并作为 `net.PacketConn` 运行完全相同的端到端 TLS 1.3 + SPKI 钉扎 QUIC 会话（`transport:"relay"`）。
 

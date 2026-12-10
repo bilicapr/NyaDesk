@@ -8,6 +8,7 @@ package mobile
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +36,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.65"
+	Version = "0.2.66"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -45,6 +46,7 @@ const (
 	eventQueueCap = 256
 	videoQueueCap = 8
 	inputQueueCap = 256
+	audioQueueCap = 8
 )
 
 // Config configures a mobile Engine instance.
@@ -112,6 +114,19 @@ type Callbacks interface {
 	// eventJSON uses protocol.md §2.2 JSON format:
 	// {"session_id":"...","event":{...}}.
 	OnInputEvent(eventJSON []byte)
+
+	// OnAudio delivers one received audio frame for the controller ("ui") role.
+	// pcm is s16le interleaved audio; sampleRate is 16000 and channels is 1 for
+	// the first version. The slice is only valid for the duration of the call.
+	OnAudio(sessionId uint64, pcm []byte, sampleRate int, channels int)
+
+	// OnFileEvent delivers one protocol.md §2.6 file transfer control message
+	// for the controller ("ui") role. action is one of file_accept,
+	// file_reject, file_done or file_cancel; payloadJSON is the complete
+	// session.control object forwarded from the peer. On file_accept the engine
+	// has already opened the QUIC file stream and moved to Streaming, so the
+	// caller may start SendFileChunk immediately.
+	OnFileEvent(sessionId uint64, action string, payloadJSON []byte)
 }
 
 // CallbackFuncs is a convenience implementation of Callbacks using function fields.
@@ -119,6 +134,8 @@ type CallbackFuncs struct {
 	Event      func(role, event string, dataJSON []byte)
 	VideoFrame func(frame []byte)
 	InputEvent func(eventJSON []byte)
+	Audio      func(sessionId uint64, pcm []byte, sampleRate int, channels int)
+	FileEvent  func(sessionId uint64, action string, payloadJSON []byte)
 }
 
 func (c CallbackFuncs) OnEvent(role, event string, dataJSON []byte) {
@@ -136,6 +153,18 @@ func (c CallbackFuncs) OnVideoFrame(frame []byte) {
 func (c CallbackFuncs) OnInputEvent(eventJSON []byte) {
 	if c.InputEvent != nil {
 		c.InputEvent(eventJSON)
+	}
+}
+
+func (c CallbackFuncs) OnAudio(sessionId uint64, pcm []byte, sampleRate int, channels int) {
+	if c.Audio != nil {
+		c.Audio(sessionId, pcm, sampleRate, channels)
+	}
+}
+
+func (c CallbackFuncs) OnFileEvent(sessionId uint64, action string, payloadJSON []byte) {
+	if c.FileEvent != nil {
+		c.FileEvent(sessionId, action, payloadJSON)
 	}
 }
 
@@ -179,10 +208,22 @@ type Engine struct {
 
 	eventOut    chan eventItem
 	videoOut    chan []byte
+	audioOut    chan []byte
 	inputOut    chan []byte
+	fileOut     chan fileEvent
 	mouseMu     sync.Mutex
 	latestMouse []byte
 	mouseNotify chan struct{}
+
+	// Controller-side file transfer state machine (protocol.md §2.6). All
+	// fields are guarded by fileMu; only one transfer may be active at a time.
+	fileMu          sync.Mutex
+	fileState       fileSendState
+	fileTransferID  string
+	fileSessionID   string
+	fileSize        uint64
+	fileSender      *quicx.FileSender
+	activeUISession string
 
 	bgWG      sync.WaitGroup
 	closeOnce sync.Once
@@ -298,7 +339,9 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 		pairingMaintenance: pairing.NewMaintenance(),
 		eventOut:           make(chan eventItem, eventQueueCap),
 		videoOut:           make(chan []byte, videoQueueCap),
+		audioOut:           make(chan []byte, audioQueueCap),
 		inputOut:           make(chan []byte, inputQueueCap),
+		fileOut:            make(chan fileEvent, eventQueueCap),
 		mouseNotify:        make(chan struct{}, 1),
 		cfg:                settings,
 		pins:               pins,
@@ -326,10 +369,12 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 	e.sessions.Store(sm)
 
 	// Start dispatcher loops before signaling/sessions so callbacks are ready immediately.
-	e.bgWG.Add(3)
+	e.bgWG.Add(5)
 	go e.eventDispatchLoop()
 	go e.videoDispatchLoop()
+	go e.audioDispatchLoop()
 	go e.inputDispatchLoop()
+	go e.fileDispatchLoop()
 
 	if e.enableSignal {
 		// Pre-warm STUN mappings asynchronously so the first connection does not stall.
@@ -541,6 +586,29 @@ func (e *Engine) SendInput(eventJSON []byte) bool {
 	return true
 }
 
+// SendAudioFrame enqueues one audio frame captured by the local Android Host.
+// The payload starts with the u64 LE session number followed by a
+// protocol.md §2.4 audio frame (u32 LE length + 16-byte header + PCM), exactly
+// as carried on the local media IPC connection. The frame is copied, so the
+// caller may immediately reuse the buffer.
+func (e *Engine) SendAudioFrame(frame []byte) bool {
+	if e == nil || len(frame) < ipc.AudioFrameOverhead ||
+		len(frame) > ipc.AudioSessionPrefix+4+ipc.MaxAudioFrame {
+		return false
+	}
+	if _, err := quicx.DecodeAudioFrame(frame[ipc.AudioSessionPrefix:]); err != nil {
+		return false
+	}
+	sm := e.sessions.Load()
+	if sm == nil {
+		return false
+	}
+	cp := make([]byte, len(frame))
+	copy(cp, frame)
+	sm.Frame(RoleHost, ipc.Audio, cp)
+	return true
+}
+
 // CallJSON executes a protocol.md §2.1 RPC method and returns a marshaled
 // CallEnvelope (`{"ok":true,"result":...}` or `{"ok":false,"error":{...}}`).
 func (e *Engine) CallJSON(ctx context.Context, role, method string, paramsJSON []byte) []byte {
@@ -698,6 +766,9 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 		if err != nil {
 			return f("SIGNAL_REJECTED", err)
 		}
+		// File transfer methods carry no session id: they act on the most
+		// recently started controller session.
+		e.setActiveUISession(id)
 		return map[string]string{"session_id": id}, nil
 
 	case "session.accept", "session.reject", "session.close":
@@ -789,6 +860,7 @@ func (e *Engine) Event(role, name string, data any) {
 	if err != nil {
 		return
 	}
+	e.handleSessionEvent(role, name, data, b)
 	select {
 	case e.eventOut <- eventItem{role: role, event: name, data: b}:
 	case <-e.ctx.Done():
@@ -812,6 +884,14 @@ func (e *Engine) Broadcast(role string, kind byte, data []byte) {
 			if sm := e.sessions.Load(); sm != nil {
 				sm.VideoDropped(RoleUI, data)
 			}
+		}
+	case role == RoleUI && kind == ipc.Audio:
+		select {
+		case e.audioOut <- data:
+		case <-e.ctx.Done():
+		default:
+			// Audio is lossy by contract: a slow callback drops frames, never blocks.
+			e.log.Debug("mobile audio queue full; dropping audio frame")
 		}
 	case role == RoleHost && kind == ipc.Input:
 		select {
@@ -874,6 +954,37 @@ func (e *Engine) videoDispatchLoop() {
 			e.invokeCallback(func() { e.cb.OnVideoFrame(frame) })
 		}
 	}
+}
+
+// audioDispatchLoop hands received audio to the controller callback. Payloads
+// are `u64 LE session number + QUIC audio frame` as broadcast by the manager.
+func (e *Engine) audioDispatchLoop() {
+	defer e.bgWG.Done()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case payload := <-e.audioOut:
+			if e.ctx.Err() != nil {
+				return
+			}
+			e.dispatchAudio(payload)
+		}
+	}
+}
+
+func (e *Engine) dispatchAudio(payload []byte) {
+	if len(payload) < ipc.AudioFrameOverhead {
+		return
+	}
+	sessionID := binary.LittleEndian.Uint64(payload[:ipc.AudioSessionPrefix])
+	f, err := quicx.DecodeAudioFrame(payload[ipc.AudioSessionPrefix:])
+	if err != nil || f.Format != ipc.AudioFormatS16LE {
+		return
+	}
+	e.invokeCallback(func() {
+		e.cb.OnAudio(sessionID, f.PCM, int(f.SampleRate), int(f.Channels))
+	})
 }
 
 func (e *Engine) inputDispatchLoop() {

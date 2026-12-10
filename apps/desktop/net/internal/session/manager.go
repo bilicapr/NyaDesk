@@ -24,6 +24,9 @@ const (
 	probeTimeout    = 4 * time.Second
 	maxSessions     = 8
 	inputQueueCap   = 256
+	// audioQueueCap bounds per-session audio buffering (4 x 20 ms frames).
+	// Overflow drops whole frames; audio never applies backpressure to video.
+	audioQueueCap = 4
 )
 
 const (
@@ -102,6 +105,7 @@ type entry struct {
 	videoCodecs                         []string
 	viewOnly                            bool
 	controlRevoked                      atomic.Bool // 任一端撤销键鼠后输入双向停发，仅保留画面
+	lastForceIDR                        time.Time   // 观看向关键帧请求限频
 	relayEnabled                        bool
 	relayURL                            string
 	initial                             []signal.Candidate
@@ -122,6 +126,9 @@ type entry struct {
 	localApproval                       *quicx.Permission
 	link                                *quicx.Session
 	video                               chan []byte
+	audio                               chan []byte
+	audioDropped                        atomic.Uint64
+	audioOff                            atomic.Bool // audio stream failed; drop frames, keep the session
 	input                               chan queuedInput
 	mouseMu                             sync.Mutex
 	latestMouse                         *queuedInput
@@ -231,6 +238,7 @@ func (m *Manager) add(e *entry) error {
 	e.updates = make(chan signal.Candidate, punch.MaxCandidates)
 	e.relayReq = make(chan struct{}, 1)
 	e.video = make(chan []byte, 4)
+	e.audio = make(chan []byte, audioQueueCap)
 	e.input = make(chan queuedInput, inputQueueCap)
 	e.mouseNotify = make(chan struct{}, 1)
 	e.pressed = make(map[button]struct{})

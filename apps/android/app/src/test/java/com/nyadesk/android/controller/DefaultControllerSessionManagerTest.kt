@@ -114,6 +114,7 @@ class DefaultControllerSessionManagerTest {
         }
 
         override fun sendVideoFrameRaw(rawPacket: ByteArray): Boolean = true
+        override fun setRoleActive(role: String, active: Boolean) {}
     }
 
     private class FakeDecoderPort(
@@ -124,6 +125,7 @@ class DefaultControllerSessionManagerTest {
         var lastExpectedSessionId: ULong? = null
         val enqueuedFrames = mutableListOf<VideoFrame>()
         var resetCount = 0
+        var detachCount = 0
         var released = false
 
         override fun setExpectedSessionId(sessionId: ULong?) {
@@ -132,6 +134,7 @@ class DefaultControllerSessionManagerTest {
 
         override fun attachSurface(surface: Surface) {}
         override fun detachSurface() {
+            detachCount++
             mutableStats.value = VideoDecoderStats()
         }
         override fun enqueueFrame(frame: VideoFrame) {
@@ -204,7 +207,8 @@ class DefaultControllerSessionManagerTest {
             SessionStatsEvent(sessionId = "123456789", rttMs = 18.5),
         )
         managerScope.advanceUntilIdle()
-        manager.attachSurface(Surface(SurfaceTexture(0)), expectedSessionId = "123456789")
+        val firstSurface = Surface(SurfaceTexture(0))
+        manager.attachSurface(firstSurface, expectedSessionId = "123456789")
 
         fakeDecoder.mutableStats.value = VideoDecoderStats(
             videoWidth = 1920,
@@ -276,10 +280,20 @@ class DefaultControllerSessionManagerTest {
         manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
         assertTrue(transport.sentInputs.isEmpty())
 
+        // A stale platform view (disposed after Activity/engine recreation) must not
+        // detach the surface that a newer view has already attached.
+        val staleSurface = Surface(SurfaceTexture(1))
+        manager.detachSurfaceIfCurrent(staleSurface, expectedSessionId = "123456789")
+        managerScope.advanceUntilIdle()
+        assertTrue(manager.state.value.videoReady)
+        assertEquals(0, fakeDecoder.detachCount)
+
         manager.detachSurface(expectedSessionId = "999999999")
         assertTrue(manager.state.value.videoReady)
-        manager.detachSurface(expectedSessionId = "123456789")
+        manager.detachSurfaceIfCurrent(firstSurface, expectedSessionId = "123456789")
+        managerScope.advanceUntilIdle()
         assertFalse(manager.state.value.videoReady)
+        assertEquals(1, fakeDecoder.detachCount)
 
         // Disconnect closes session and resets state
         manager.disconnect()

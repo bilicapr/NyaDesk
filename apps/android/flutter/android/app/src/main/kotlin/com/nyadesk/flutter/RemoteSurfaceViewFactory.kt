@@ -64,8 +64,24 @@ internal class RemoteSurfaceViewFactory(
     fun scrollMouse(sessionId: String, direction: Int): Boolean =
         viewForSession(sessionId)?.scrollMouse(direction) ?: false
 
+    fun setMouseBar(sessionId: String, visible: Boolean): Boolean {
+        val view = viewForSession(sessionId) ?: return false
+        view.setMouseBarVisible(visible)
+        return true
+    }
+
     fun releaseInputs(sessionId: String?) {
         if (sessionId == null || sessionId == activeSessionId) active?.releaseInputs()
+    }
+
+    /** Stops decoder rendering while the app is backgrounded; the session stays alive. */
+    fun suspendVideoSurface() {
+        active?.suspendSurface()
+    }
+
+    /** Reattaches the decoder after returning to the foreground (or expanding PiP). */
+    fun resumeVideoSurface() {
+        active?.resumeSurface()
     }
 
     private fun viewForSession(sessionId: String): RemoteSurfaceView? =

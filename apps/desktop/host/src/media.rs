@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use nyadesk_core::frame::{ColorRange, ColorSpace};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Notify, watch};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::timeout;
 
+use crate::audio::AudioPacket;
 use crate::ipc::{self, IO_TIMEOUT, VIDEO};
 
 /// Drop queued frames older than 200 ms so interactive latency never balloons
@@ -319,30 +320,101 @@ impl Queue {
 pub async fn write_stream(
     writer: &mut (impl AsyncWrite + Unpin),
     mut active: watch::Receiver<Option<Arc<Queue>>>,
+    mut audio: mpsc::Receiver<AudioPacket>,
 ) -> Result<()> {
     let mut last_screen = None;
+    let mut audio_open = true;
     loop {
         let queue = active.borrow_and_update().clone();
         if let Some(queue) = queue {
-            while let Some(mut packet) = queue.next().await {
-                let payload = &mut packet.framed[IPC_HEADER_LEN..];
-                let mut screen = [0; 13];
-                screen[..8].copy_from_slice(&payload[..8]);
-                screen[8..].copy_from_slice(&payload[17..22]);
-                if last_screen != Some(screen) {
-                    payload[16] |= FLAG_SCREEN_CHANGED;
+            loop {
+                tokio::select! {
+                    biased;
+                    packet = queue.next() => {
+                        let Some(mut packet) = packet else { break };
+                        let payload = &mut packet.framed[IPC_HEADER_LEN..];
+                        let mut screen = [0; 13];
+                        screen[..8].copy_from_slice(&payload[..8]);
+                        screen[8..].copy_from_slice(&payload[17..22]);
+                        if last_screen != Some(screen) {
+                            payload[16] |= FLAG_SCREEN_CHANGED;
+                        }
+                        let payload_len = payload.len();
+                        // Single coalesced write_all for 5B IPC header + 30B video header + Annex-B.
+                        let write_start = Instant::now();
+                        timeout(IO_TIMEOUT, writer.write_all(&packet.framed)).await??;
+                        queue.record_tx(payload_len, write_start.elapsed());
+                        last_screen = Some(screen);
+                    }
+                    // Audio is pre-framed by the capture thread; drop-order is handled there.
+                    packet = audio.recv(), if audio_open => match packet {
+                        Some(packet) => {
+                            timeout(IO_TIMEOUT, writer.write_all(&packet.framed)).await??;
+                        }
+                        None => audio_open = false,
+                    },
                 }
-                let payload_len = payload.len();
-                // Single coalesced write_all for 5B IPC header + 30B video header + Annex-B.
-                let write_start = Instant::now();
-                timeout(IO_TIMEOUT, writer.write_all(&packet.framed)).await??;
-                queue.record_tx(payload_len, write_start.elapsed());
-                last_screen = Some(screen);
             }
         }
-        if active.changed().await.is_err() {
+        // No active video queue (or it just closed): wait for the next session and
+        // discard any audio queued by the previous one.
+        if audio_open {
+            tokio::select! {
+                biased;
+                changed = active.changed() => {
+                    if changed.is_err() {
+                        writer.shutdown().await?;
+                        return Ok(());
+                    }
+                }
+                packet = audio.recv() => {
+                    if packet.is_none() {
+                        audio_open = false;
+                    }
+                }
+            }
+        } else if active.changed().await.is_err() {
             writer.shutdown().await?;
             return Ok(());
+        }
+    }
+}
+
+/// Reads the media connection's inbound frames. `nyadesk-net` pushes verified
+/// file-stream chunks here as type 6 frames; anything else is discarded so a
+/// newer peer never breaks the host.
+pub async fn read_stream(
+    reader: &mut (impl AsyncRead + Unpin),
+    files: crate::file_transfer::Sender,
+) -> Result<()> {
+    let mut unknown = 0u64;
+    loop {
+        let Some((kind, payload)) = ipc::read_frame(reader).await? else {
+            anyhow::bail!("media IPC disconnected");
+        };
+        match kind {
+            ipc::FILE => {
+                let Some((session, data)) = crate::file_transfer::parse_frame(&payload) else {
+                    tracing::debug!(bytes = payload.len(), "discarding malformed file IPC frame");
+                    continue;
+                };
+                if data.is_empty() {
+                    files
+                        .send(crate::file_transfer::Command::Eof { session })
+                        .await;
+                } else {
+                    files
+                        .send(crate::file_transfer::Command::Data {
+                            session,
+                            chunk: data.to_vec(),
+                        })
+                        .await;
+                }
+            }
+            kind => {
+                unknown += 1;
+                tracing::debug!(kind, unknown, "discarding unknown media IPC frame");
+            }
         }
     }
 }
@@ -412,5 +484,34 @@ mod tests {
         assert_eq!(queue.next().await.unwrap().payload(), &[5]);
         queue.close();
         assert!(queue.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn routes_file_frames_to_the_transfer_worker_and_ignores_unknown_kinds() {
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let (files, mut commands) = crate::file_transfer::Sender::test_channel();
+        let reader = tokio::spawn(async move { read_stream(&mut rx, files).await });
+
+        let mut chunk = 42u64.to_le_bytes().to_vec();
+        chunk.extend_from_slice(b"payload");
+        ipc::write_frame(&mut tx, ipc::FILE, &chunk).await.unwrap();
+        ipc::write_frame(&mut tx, ipc::FILE, &42u64.to_le_bytes())
+            .await
+            .unwrap();
+        ipc::write_frame(&mut tx, 99, b"ignored").await.unwrap();
+        ipc::write_frame(&mut tx, ipc::FILE, b"short").await.unwrap();
+        drop(tx);
+        assert!(reader.await.unwrap().is_err());
+
+        assert!(matches!(
+            commands.recv().await,
+            Some(crate::file_transfer::Command::Data { session: 42, chunk })
+                if chunk == b"payload"
+        ));
+        assert!(matches!(
+            commands.recv().await,
+            Some(crate::file_transfer::Command::Eof { session: 42 })
+        ));
+        assert!(commands.recv().await.is_none());
     }
 }

@@ -171,6 +171,12 @@
     <string name="host_notification_title">NyaDesk 遠端協助進行中</string>
     <string name="host_notification_text">本裝置已準備好與授權的控制端分享螢幕。</string>
     <string name="host_notification_stop">停止分享</string>
+    <string name="controller_notification_channel_name">遠端工作階段</string>
+    <string name="controller_notification_channel_desc">應用程式退到背景時保持 NyaDesk 遠端工作階段連線。</string>
+    <string name="controller_notification_title">NyaDesk 遠端工作階段</string>
+    <string name="controller_notification_text">正在背景保持遠端工作階段連線。</string>
+    <string name="controller_notification_connected">已連線到 %1$s</string>
+    <string name="controller_notification_disconnect">中斷連線</string>
     <string name="notification_viewers">正在分享螢幕 · 觀看人數：%1$d</string>
     <string name="favorites_recents">收藏與最近使用的裝置</string>
     <string name="favorite">收藏裝置</string>

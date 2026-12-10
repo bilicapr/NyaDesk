@@ -26,6 +26,11 @@ typedef struct {
     jmethodID on_event;
     jmethodID on_video;
     jmethodID on_input;
+    // Audio has its own target object; both are guarded by g_ctx_mu.
+    jobject audio_ref;
+    jmethodID on_audio;
+    jobject file_ref;
+    jmethodID on_file;
     int64_t go_handle;
     int refcount;
     int closing;
@@ -125,6 +130,12 @@ typedef int32_t (*fn_send_input)(int64_t, char*, int32_t);
 typedef void (*fn_notify_net)(int64_t);
 typedef void (*fn_set_role)(int64_t, char*, int32_t);
 typedef void (*fn_notify_drop)(int64_t, uint8_t*, int32_t);
+typedef void (*fn_set_audio_cb)(int64_t, nyadesk_audio_cb);
+typedef void (*fn_set_file_cb)(int64_t, nyadesk_file_cb);
+typedef int32_t (*fn_file_begin)(int64_t, char*, char*, uint64_t, char*);
+typedef int32_t (*fn_file_chunk)(int64_t, uint8_t*, int32_t);
+typedef int32_t (*fn_file_end)(int64_t);
+typedef int32_t (*fn_file_cancel)(int64_t);
 typedef void (*fn_free)(void*);
 
 typedef struct {
@@ -138,6 +149,12 @@ typedef struct {
     fn_notify_net notify_net;
     fn_set_role set_role;
     fn_notify_drop notify_drop;
+    fn_set_audio_cb set_audio_cb;
+    fn_set_file_cb set_file_cb;
+    fn_file_begin file_begin;
+    fn_file_chunk file_chunk;
+    fn_file_end file_end;
+    fn_file_cancel file_cancel;
     fn_free free_mem;
 } go_api_table;
 
@@ -160,6 +177,12 @@ static int ensure_go_api_loaded(char* err_buf, size_t err_buf_len) {
     g_api.notify_net = nyadesk_notify_network_changed;
     g_api.set_role = nyadesk_set_role_active;
     g_api.notify_drop = nyadesk_notify_video_dropped;
+    g_api.set_audio_cb = nyadesk_set_audio_callback;
+    g_api.set_file_cb = nyadesk_set_file_callback;
+    g_api.file_begin = nyadesk_file_send_begin;
+    g_api.file_chunk = nyadesk_file_send_chunk;
+    g_api.file_end = nyadesk_file_send_end;
+    g_api.file_cancel = nyadesk_file_send_cancel;
     g_api.free_mem = nyadesk_free;
     g_api.loaded = 1;
     pthread_mutex_unlock(&g_api_mu);
@@ -189,6 +212,14 @@ static int ensure_go_api_loaded(char* err_buf, size_t err_buf_len) {
     g_api.notify_net = (fn_notify_net)dlsym(handle, "nyadesk_notify_network_changed");
     g_api.set_role = (fn_set_role)dlsym(handle, "nyadesk_set_role_active");
     g_api.notify_drop = (fn_notify_drop)dlsym(handle, "nyadesk_notify_video_dropped");
+    // Optional symbol: older shared libraries predate controller audio playback.
+    g_api.set_audio_cb = (fn_set_audio_cb)dlsym(handle, "nyadesk_set_audio_callback");
+    // Optional symbols: file transfer was added after the original C ABI.
+    g_api.set_file_cb = (fn_set_file_cb)dlsym(handle, "nyadesk_set_file_callback");
+    g_api.file_begin = (fn_file_begin)dlsym(handle, "nyadesk_file_send_begin");
+    g_api.file_chunk = (fn_file_chunk)dlsym(handle, "nyadesk_file_send_chunk");
+    g_api.file_end = (fn_file_end)dlsym(handle, "nyadesk_file_send_end");
+    g_api.file_cancel = (fn_file_cancel)dlsym(handle, "nyadesk_file_send_cancel");
     g_api.free_mem = (fn_free)dlsym(handle, "nyadesk_free");
 
     if (!g_api.start || !g_api.stop || !g_api.call || !g_api.send_video ||
@@ -326,6 +357,89 @@ static void c_on_input(void* user_data, const char* event_json, int32_t json_len
     (*env)->DeleteLocalRef(env, j_input);
 }
 
+static void c_on_audio(
+    void* user_data,
+    uint64_t session_id,
+    const uint8_t* pcm,
+    int32_t pcm_len,
+    int32_t sample_rate,
+    int32_t channels
+) {
+    (void)session_id;
+    jni_bridge_ctx* ctx = (jni_bridge_ctx*)user_data;
+    if (ctx == NULL || pcm == NULL || pcm_len <= 0) {
+        return;
+    }
+
+    // The audio target is swapped/cleared under g_ctx_mu; snapshot it first.
+    jobject target = NULL;
+    jmethodID on_audio = NULL;
+    pthread_mutex_lock(&g_ctx_mu);
+    target = ctx->audio_ref;
+    on_audio = ctx->on_audio;
+    pthread_mutex_unlock(&g_ctx_mu);
+    if (target == NULL || on_audio == NULL) {
+        return;
+    }
+
+    JNIEnv* env = get_jni_env();
+    if (env == NULL) {
+        return;
+    }
+
+    // pcm is owned by the Go callback stack and only valid during this call.
+    jbyteArray j_pcm = (*env)->NewByteArray(env, pcm_len);
+    if (j_pcm == NULL) {
+        clear_exception_if_any(env, "NewByteArray(audio)");
+        return;
+    }
+    (*env)->SetByteArrayRegion(env, j_pcm, 0, pcm_len, (const jbyte*)pcm);
+    (*env)->CallVoidMethod(env, target, on_audio, j_pcm, sample_rate, channels);
+    clear_exception_if_any(env, "onNativeAudio");
+    (*env)->DeleteLocalRef(env, j_pcm);
+}
+
+static void c_on_file(
+    void* user_data,
+    uint64_t session_id,
+    const char* action,
+    const char* payload_json,
+    int32_t payload_len
+) {
+    jni_bridge_ctx* ctx = (jni_bridge_ctx*)user_data;
+    if (ctx == NULL) {
+        return;
+    }
+
+    jobject target = NULL;
+    jmethodID on_file = NULL;
+    pthread_mutex_lock(&g_ctx_mu);
+    target = ctx->file_ref;
+    on_file = ctx->on_file;
+    pthread_mutex_unlock(&g_ctx_mu);
+    if (target == NULL || on_file == NULL) {
+        return;
+    }
+
+    JNIEnv* env = get_jni_env();
+    if (env == NULL) {
+        return;
+    }
+
+    jstring j_action = (*env)->NewStringUTF(env, action ? action : "");
+    jbyteArray j_payload = (*env)->NewByteArray(env, payload_len > 0 ? payload_len : 0);
+    if (j_action != NULL && j_payload != NULL) {
+        if (payload_json != NULL && payload_len > 0) {
+            (*env)->SetByteArrayRegion(env, j_payload, 0, payload_len, (const jbyte*)payload_json);
+        }
+        (*env)->CallVoidMethod(env, target, on_file, (jlong)session_id, j_action, j_payload);
+        clear_exception_if_any(env, "onNativeFileEvent");
+    }
+
+    if (j_payload != NULL) (*env)->DeleteLocalRef(env, j_payload);
+    if (j_action != NULL) (*env)->DeleteLocalRef(env, j_action);
+}
+
 static void throw_runtime_exception(JNIEnv* env, const char* message) {
     jclass ex_cls = (*env)->FindClass(env, "java/lang/IllegalStateException");
     if (ex_cls != NULL) {
@@ -438,10 +552,260 @@ Java_com_nyadesk_android_net_NativeNetBridge_nativeStop(JNIEnv* env, jobject thi
     }
     // Wait until any concurrent JNI threads holding ctx finish before freeing memory.
     wait_ctx_drained(ctx);
+    if (ctx->audio_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, ctx->audio_ref);
+        ctx->audio_ref = NULL;
+        ctx->on_audio = NULL;
+    }
+    if (ctx->file_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, ctx->file_ref);
+        ctx->file_ref = NULL;
+        ctx->on_file = NULL;
+    }
     if (ctx->callback_ref != NULL) {
         (*env)->DeleteGlobalRef(env, ctx->callback_ref);
     }
     free(ctx);
+}
+
+// Registers (or replaces, when non-null) the Java audio target on an existing
+// engine handle. Passing null detaches and silences the callback.
+JNIEXPORT void JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeSetAudioCallback(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id,
+    jobject audio_obj
+) {
+    (void)thiz;
+    if (!g_api.loaded || g_api.set_audio_cb == NULL) {
+        return;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return;
+    }
+
+    jobject new_ref = NULL;
+    jmethodID on_audio = NULL;
+    if (audio_obj != NULL) {
+        jclass audio_cls = (*env)->GetObjectClass(env, audio_obj);
+        if (audio_cls == NULL) {
+            clear_exception_if_any(env, "GetObjectClass(audio)");
+            release_ctx(ctx);
+            return;
+        }
+        on_audio = (*env)->GetMethodID(env, audio_cls, "onNativeAudio", "([BII)V");
+        (*env)->DeleteLocalRef(env, audio_cls);
+        if (on_audio == NULL) {
+            clear_exception_if_any(env, "GetMethodID(onNativeAudio)");
+            release_ctx(ctx);
+            return;
+        }
+        new_ref = (*env)->NewGlobalRef(env, audio_obj);
+        if (new_ref == NULL) {
+            clear_exception_if_any(env, "NewGlobalRef(audio)");
+            release_ctx(ctx);
+            return;
+        }
+    }
+
+    jobject old_ref = NULL;
+    pthread_mutex_lock(&g_ctx_mu);
+    old_ref = ctx->audio_ref;
+    ctx->audio_ref = new_ref;
+    ctx->on_audio = on_audio;
+    pthread_mutex_unlock(&g_ctx_mu);
+    if (old_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, old_ref);
+    }
+
+    g_api.set_audio_cb(ctx->go_handle, audio_obj != NULL ? c_on_audio : NULL);
+    release_ctx(ctx);
+}
+
+// Registers (or replaces, when non-null) the Java file transfer target on an
+// existing engine handle. Passing null detaches the callback.
+JNIEXPORT void JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeSetFileCallback(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id,
+    jobject file_obj
+) {
+    (void)thiz;
+    if (!g_api.loaded || g_api.set_file_cb == NULL) {
+        return;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return;
+    }
+
+    jobject new_ref = NULL;
+    jmethodID on_file = NULL;
+    if (file_obj != NULL) {
+        jclass file_cls = (*env)->GetObjectClass(env, file_obj);
+        if (file_cls == NULL) {
+            clear_exception_if_any(env, "GetObjectClass(file)");
+            release_ctx(ctx);
+            return;
+        }
+        on_file = (*env)->GetMethodID(env, file_cls, "onNativeFileEvent", "(JLjava/lang/String;[B)V");
+        (*env)->DeleteLocalRef(env, file_cls);
+        if (on_file == NULL) {
+            clear_exception_if_any(env, "GetMethodID(onNativeFileEvent)");
+            release_ctx(ctx);
+            return;
+        }
+        new_ref = (*env)->NewGlobalRef(env, file_obj);
+        if (new_ref == NULL) {
+            clear_exception_if_any(env, "NewGlobalRef(file)");
+            release_ctx(ctx);
+            return;
+        }
+    }
+
+    jobject old_ref = NULL;
+    pthread_mutex_lock(&g_ctx_mu);
+    old_ref = ctx->file_ref;
+    ctx->file_ref = new_ref;
+    ctx->on_file = on_file;
+    pthread_mutex_unlock(&g_ctx_mu);
+    if (old_ref != NULL) {
+        (*env)->DeleteGlobalRef(env, old_ref);
+    }
+
+    g_api.set_file_cb(ctx->go_handle, file_obj != NULL ? c_on_file : NULL);
+    release_ctx(ctx);
+}
+
+// Copies a NUL-terminated UTF-8 byte array into a malloc'ed C string.
+static char* dup_utf8_bytes(JNIEnv* env, jbyteArray arr) {
+    if (arr == NULL) {
+        return NULL;
+    }
+    jsize len = (*env)->GetArrayLength(env, arr);
+    char* out = (char*)malloc((size_t)len + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        (*env)->GetByteArrayRegion(env, arr, 0, len, (jbyte*)out);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeFileSendBegin(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id,
+    jbyteArray j_transfer_id,
+    jbyteArray j_name,
+    jlong j_size,
+    jbyteArray j_sha256
+) {
+    (void)thiz;
+    if (!g_api.loaded || g_api.file_begin == NULL || j_size <= 0) {
+        return JNI_FALSE;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    char* transfer_id = dup_utf8_bytes(env, j_transfer_id);
+    char* name = dup_utf8_bytes(env, j_name);
+    char* sha256_hex = dup_utf8_bytes(env, j_sha256);
+    jboolean ok = JNI_FALSE;
+    if (transfer_id != NULL && name != NULL && sha256_hex != NULL) {
+        int32_t result = g_api.file_begin(
+            ctx->go_handle,
+            transfer_id,
+            name,
+            (uint64_t)j_size,
+            sha256_hex
+        );
+        ok = result ? JNI_TRUE : JNI_FALSE;
+    }
+    free(sha256_hex);
+    free(name);
+    free(transfer_id);
+    release_ctx(ctx);
+    return ok;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeFileSendChunk(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id,
+    jbyteArray j_data,
+    jint length
+) {
+    (void)thiz;
+    if (!g_api.loaded || g_api.file_chunk == NULL || j_data == NULL || length <= 0) {
+        return JNI_FALSE;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    jsize total_len = (*env)->GetArrayLength(env, j_data);
+    if (length > total_len) {
+        release_ctx(ctx);
+        return JNI_FALSE;
+    }
+    jbyte* elems = (*env)->GetByteArrayElements(env, j_data, NULL);
+    if (elems == NULL) {
+        release_ctx(ctx);
+        return JNI_FALSE;
+    }
+    int32_t ok = g_api.file_chunk(ctx->go_handle, (uint8_t*)elems, (int32_t)length);
+    (*env)->ReleaseByteArrayElements(env, j_data, elems, JNI_ABORT);
+    release_ctx(ctx);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeFileSendEnd(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id
+) {
+    (void)env;
+    (void)thiz;
+    if (!g_api.loaded || g_api.file_end == NULL) {
+        return JNI_FALSE;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    int32_t ok = g_api.file_end(ctx->go_handle);
+    release_ctx(ctx);
+    return ok ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_nyadesk_android_net_NativeNetBridge_nativeFileSendCancel(
+    JNIEnv* env,
+    jobject thiz,
+    jlong ctx_id
+) {
+    (void)env;
+    (void)thiz;
+    if (!g_api.loaded || g_api.file_cancel == NULL) {
+        return JNI_FALSE;
+    }
+    jni_bridge_ctx* ctx = acquire_ctx(ctx_id);
+    if (ctx == NULL) {
+        return JNI_FALSE;
+    }
+    int32_t ok = g_api.file_cancel(ctx->go_handle);
+    release_ctx(ctx);
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jbyteArray JNICALL

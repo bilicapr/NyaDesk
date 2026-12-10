@@ -103,6 +103,30 @@ func (m *Manager) Frame(role string, kind byte, data []byte) {
 		}
 		m.enqueueHostVideo(e, data)
 		return
+	case role == ipc.Host && kind == ipc.Audio && len(data) >= ipc.AudioFrameOverhead:
+		n := binary.LittleEndian.Uint64(data)
+		var (
+			e       *entry
+			audioOK bool
+		)
+		m.mu.Lock()
+		for _, cand := range m.sessions {
+			if cand.number == n && cand.role == role && cand.state == Connected {
+				e = cand
+				audioOK = cand.link != nil && cand.link.AudioAvailable() && !cand.audioOff.Load()
+				break
+			}
+		}
+		m.mu.Unlock()
+		if e == nil {
+			return
+		}
+		if !audioOK {
+			e.audioDropped.Add(1)
+			return
+		}
+		m.enqueueHostAudio(e, data[ipc.AudioSessionPrefix:])
+		return
 	case role == ipc.UI && kind == ipc.Input:
 		var frame inputFrameDirect
 		if json.Unmarshal(data, &frame) != nil || !validateInput(&frame.Event) {
@@ -182,6 +206,36 @@ func (m *Manager) enqueueHostVideo(e *entry, data []byte) {
 	e.hostAwaitIDR.Store(true)
 	m.requestHostIDR(e)
 	m.emitImmediateCongestion(e)
+}
+
+// enqueueHostAudio queues one QUIC audio frame (length prefix + header + PCM)
+// for the session's audio writer. The queue is small and lossy by design: a
+// slow audio stream drops whole frames and never blocks the video path.
+func (m *Manager) enqueueHostAudio(e *entry, frame []byte) {
+	drop := func() {
+		n := e.audioDropped.Add(1)
+		if n == 1 || n%100 == 0 {
+			m.log.Debug("host audio frame dropped", "session_id", e.id, "total_dropped", n)
+		}
+	}
+	if len(frame) < 4+ipc.AudioHeader {
+		drop()
+		return
+	}
+	size := binary.LittleEndian.Uint32(frame[:4])
+	if size < ipc.AudioHeader || size > ipc.MaxAudioFrame || int(size) != len(frame)-4 {
+		drop()
+		return
+	}
+	if e.audioOff.Load() {
+		drop()
+		return
+	}
+	select {
+	case e.audio <- frame:
+	default:
+		drop()
+	}
 }
 
 func (m *Manager) requestHostIDR(e *entry) {
@@ -426,6 +480,7 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 					"vid_kbps", int64(float64(bytes)*8.0/1000.0),
 					"q_len", qLen,
 					"dropped", totalDropped,
+					"audio_dropped", e.audioDropped.Load(),
 					"rtt_ms", math.Round(rttMs*10)/10,
 					"quic_wr_avg_ms", math.Round(avgMs*10)/10,
 					"quic_wr_max_ms", math.Round(maxMs*10)/10,
@@ -462,6 +517,25 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				return
 			}
 			payload["session_id"] = e.id
+			// File transfer is control-level (protocol.md §2.6): a view-only
+			// grant must not reach the local host, and a controller cancel must
+			// abort the stream that is currently being read.
+			if e.role == ipc.Host {
+				action := controlActionName(raw)
+				if isFileAction(action) {
+					if !link.Permission.Control {
+						m.log.Debug("dropped file control without control permission",
+							"session_id", e.id, "action", action)
+						return
+					}
+					if action == "file_cancel" || action == "file_reject" {
+						link.AbortFileStream()
+					}
+				} else if action == "control_revoked" {
+					// Input permission is gone: stop any in-flight file transfer.
+					link.AbortFileStream()
+				}
+			}
 			m.sink.Event(e.role, "session.control", payload)
 		})
 	})
@@ -473,6 +547,16 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				m.deliverVideo(e, data)
 			})
 		})
+		if link.AudioAvailable() {
+			// Audio is view-level: a broken audio stream must never end the
+			// session, so this worker reports nothing to failures.
+			m.workers.Go(func() {
+				err := link.ReadAudio(func(frame []byte) { m.deliverAudio(e, frame) })
+				if err != nil && e.ctx.Err() == nil && link.Conn.Context().Err() == nil {
+					m.log.Warn("ui audio stream ended", "session_id", e.id, "error", err)
+				}
+			})
+		}
 		m.mu.Lock()
 		inputAllowed := link.Permission.Control && !e.viewOnly && !e.controlRevoked.Load()
 		m.mu.Unlock()
@@ -504,8 +588,43 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				return err
 			})
 		})
-		if link.Permission.Control {
+		if link.AudioAvailable() {
+			m.workers.Go(func() { m.writeHostAudio(e, link) })
+		}
+		if link.Permission.Control && link.AudioAvailable() && !e.viewOnly {
+			// The file stream is the first post-negotiation stream, so this loop
+			// only starts once every fixed media stream (including audio) has
+			// been accepted and can never reorder them.
+			m.workers.Go(func() { m.readHostFile(e, link) })
+		}
+		if link.Permission.Control && link.InputExpected() {
 			m.workers.Go(func() { failures <- link.ReadInput(e.ctx, func(data json.RawMessage) { m.deliverInput(e, data) }) })
+		}
+	}
+}
+
+// writeHostAudio drains the per-session audio queue into the QUIC audio stream.
+// Failures disable audio for this session only: video and control keep running.
+func (m *Manager) writeHostAudio(e *entry, link *quicx.Session) {
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-link.Conn.Context().Done():
+			return
+		case frame := <-e.audio:
+			if e.audioOff.Load() {
+				continue
+			}
+			if err := link.WriteAudio(frame); err != nil {
+				e.audioOff.Store(true)
+				if e.ctx.Err() != nil || link.Conn.Context().Err() != nil {
+					return
+				}
+				m.log.Warn("host audio stream write failed; audio disabled for session",
+					"session_id", e.id, "error", err)
+				return
+			}
 		}
 	}
 }
@@ -557,13 +676,17 @@ func writeInputLoop(e *entry, link *quicx.Session) error {
 
 // controlClassActions change the host encoder or input surface. They require an
 // actual keyboard/mouse control grant; a view-only session must not be able to
-// reconfigure the encoder or trigger IDR storms.
+// reconfigure the encoder or switch displays.
 var controlClassActions = map[string]struct{}{
 	"quality":       {},
 	"screen":        {},
 	"list_monitors": {},
-	"force_idr":     {},
 }
+
+// forceIDRMinInterval rate-limits view-level key-frame requests. A viewer must
+// be able to ask for a key frame (first frame after connect/rotate/reconnect),
+// but an unmetered force_idr stream would let any viewer trigger IDR storms.
+const forceIDRMinInterval = time.Second
 
 // controlActionName extracts the normalized action from a session.control body.
 // Bodies without a readable action string yield "".
@@ -577,21 +700,14 @@ func controlActionName(data json.RawMessage) string {
 	return strings.ToLower(strings.TrimSpace(probe.Action))
 }
 
-// controlClassAction reports the normalized action name and whether it belongs
-// to the control-class set. Bodies without a readable action string are left to
-// the endpoints (clipboard, stats, ... stay view-level).
-func controlClassAction(data json.RawMessage) (string, bool) {
-	action := controlActionName(data)
-	_, control := controlClassActions[action]
-	return action, control
-}
-
 func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
+	action := controlActionName(data)
 	m.mu.Lock()
 	e := m.sessions[id]
 	var link *quicx.Session
 	viewOnly := false
 	revokedNow := false
+	throttled := false
 	if e != nil && e.role == role && e.state == Connected {
 		link = e.link
 		viewOnly = e.viewOnly
@@ -599,10 +715,20 @@ func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
 		// (controller stops driving) or the local host (controlled side takes
 		// the input surface back). Latch it so no input crosses the link in
 		// either direction from now on, then keep forwarding it to the peer.
-		if controlActionName(data) == "control_revoked" && !e.controlRevoked.Swap(true) {
+		if action == "control_revoked" && !e.controlRevoked.Swap(true) {
 			revokedNow = true
 			if role == ipc.UI {
 				e.viewOnly = true
+			}
+		}
+		// force_idr is view-level: a viewer must be able to ask for a key frame
+		// after connect, rotation or reconnect. Meter it instead of denying.
+		if action == "force_idr" {
+			now := time.Now()
+			if !e.lastForceIDR.IsZero() && now.Sub(e.lastForceIDR) < forceIDRMinInterval {
+				throttled = true
+			} else {
+				e.lastForceIDR = now
 			}
 		}
 	}
@@ -610,16 +736,47 @@ func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
 	if link == nil {
 		return errors.New("session not connected")
 	}
+	if throttled {
+		m.log.Debug("force_idr rate-limited", "session_id", id, "role", role)
+		return nil
+	}
 	if revokedNow {
 		m.log.Info("local control revoked; input path closed", "session_id", id, "role", role)
+		if role == ipc.Host {
+			link.AbortFileStream()
+		}
 		m.sink.Event(role, "session.permission", struct {
 			SessionID string `json:"session_id"`
 			quicx.Permission
 		}{id, quicx.Permission{View: true, Control: false}})
 	}
-	if action, control := controlClassAction(data); control && (viewOnly || !link.Permission.Control) {
+	if _, control := controlClassActions[action]; control && (viewOnly || !link.Permission.Control) {
 		m.log.Warn("session.control denied: view-only session", "session_id", id, "role", role, "action", action)
 		return errors.New("session is view-only; control action denied")
+	}
+	if isFileAction(action) {
+		if !fileControlAllowed(link, viewOnly) {
+			// protocol.md §2.6: file transfer requires an effective control
+			// grant. Drop locally (never forward) and tell the caller.
+			m.log.Debug("file control denied: session lacks control permission",
+				"session_id", id, "role", role, "action", action)
+			return errors.New("file transfer is disabled for this session")
+		}
+		if role == ipc.Host {
+			switch action {
+			case "file_accept":
+				// Arm the stream accept loop before the peer can possibly open
+				// the file stream (it learns of the accept only through this
+				// very control message).
+				if err := link.ExpectFileStream(); err != nil {
+					m.log.Debug("file_accept dropped: file stream unavailable",
+						"session_id", id, "error", err)
+					return nil
+				}
+			case "file_reject", "file_cancel", "file_done":
+				link.AbortFileStream()
+			}
+		}
 	}
 	return link.SendControl(data)
 }
@@ -652,6 +809,23 @@ func (m *Manager) deliverVideo(e *entry, data []byte) {
 	m.mu.Unlock()
 	if connected {
 		m.sink.Broadcast(ipc.UI, ipc.Video, data)
+	}
+}
+
+// deliverAudio prefixes one received QUIC audio frame with the session number
+// and forwards it to the controller UI over the media IPC connection.
+func (m *Manager) deliverAudio(e *entry, frame []byte) {
+	if len(frame) < 4+ipc.AudioHeader || len(frame) > 4+ipc.MaxAudioFrame {
+		return
+	}
+	payload := make([]byte, ipc.AudioSessionPrefix+len(frame))
+	binary.LittleEndian.PutUint64(payload[:ipc.AudioSessionPrefix], e.number)
+	copy(payload[ipc.AudioSessionPrefix:], frame)
+	m.mu.Lock()
+	connected := e.state == Connected
+	m.mu.Unlock()
+	if connected {
+		m.sink.Broadcast(ipc.UI, ipc.Audio, payload)
 	}
 }
 

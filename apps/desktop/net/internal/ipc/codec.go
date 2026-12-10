@@ -11,9 +11,30 @@ const (
 	Video       byte = 2
 	Input       byte = 3
 	Clipboard   byte = 4
+	Audio       byte = 5
+	File        byte = 6
 	MaxFrame         = 16 << 20
 	MaxControl       = 64 << 10
 	VideoHeader      = 30
+
+	// File frame constants (protocol.md §2.6). One file frame on the media IPC
+	// connection is a u64 session number followed by a raw file chunk. An empty
+	// chunk (payload length == FileSessionPrefix) marks end-of-file for that
+	// session's in-flight transfer.
+	FileSessionPrefix = 8
+	MaxFileChunk      = 64 << 10
+
+	// Audio frame constants (protocol.md §2.4). One audio frame on the media
+	// IPC connection is a u64 session number followed by the QUIC audio frame
+	// (u32 LE length + 16-byte header + PCM).
+	AudioSessionPrefix = 8
+	AudioHeader        = 16
+	MaxAudioFrame      = 24 << 10
+	AudioFormatS16LE   = 0
+
+	// AudioFrameOverhead is the smallest valid media IPC audio payload:
+	// session number + length prefix + frame header, with an empty PCM payload.
+	AudioFrameOverhead = AudioSessionPrefix + 4 + AudioHeader
 
 	// 30-byte video frame header flags (offset 16, u8) per protocol contract.
 	FlagKeyframe       byte = 1 << 0 // 0x01: IDR / keyframe
@@ -79,7 +100,19 @@ func WriteFrame(w io.Writer, kind byte, p []byte) error {
 }
 
 func validSize(kind byte, n int) bool {
-	return n < MaxFrame && ((kind != Control && kind != Input) || n <= MaxControl)
+	if n < 0 || n >= MaxFrame {
+		return false
+	}
+	switch kind {
+	case Control, Input:
+		return n <= MaxControl
+	case Audio:
+		return n <= AudioSessionPrefix+4+MaxAudioFrame
+	case File:
+		return n >= FileSessionPrefix && n <= FileSessionPrefix+MaxFileChunk
+	default:
+		return true
+	}
 }
 
 func WriteAll(w io.Writer, p []byte) error {

@@ -22,12 +22,16 @@ class FakeNativePort implements NativePort {
 
   final calls = <(String, Object?)>[];
   final changes = StreamController<Object?>.broadcast(sync: true);
+  final fileTransferEvents = StreamController<Snapshot>.broadcast(sync: true);
   final Snapshot state;
   Completer<Object?>? pendingGet;
   PlatformException? connectFailure;
 
   @override
   Stream<Object?> get events => changes.stream;
+
+  @override
+  Stream<Snapshot> get fileTransfers => fileTransferEvents.stream;
 
   void publish(Snapshot updates) {
     state.addAll(updates);
@@ -71,6 +75,7 @@ Future<NyaApp> start(WidgetTester tester, FakeNativePort port) async {
     await tester.pumpWidget(const SizedBox());
     app.dispose();
     await port.changes.close();
+    await port.fileTransferEvents.close();
   });
   await tester.pumpWidget(NyaDeskPhone(app: app));
   await tester.pumpAndSettle();

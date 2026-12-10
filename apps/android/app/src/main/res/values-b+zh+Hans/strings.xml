@@ -171,6 +171,12 @@
     <string name="host_notification_title">NyaDesk 远程协助进行中</string>
     <string name="host_notification_text">本设备已准备好与授权的控制端共享屏幕。</string>
     <string name="host_notification_stop">停止共享</string>
+    <string name="controller_notification_channel_name">远程会话</string>
+    <string name="controller_notification_channel_desc">应用退到后台时保持 NyaDesk 远程会话连接。</string>
+    <string name="controller_notification_title">NyaDesk 远程会话</string>
+    <string name="controller_notification_text">正在后台保持远程会话连接。</string>
+    <string name="controller_notification_connected">已连接到 %1$s</string>
+    <string name="controller_notification_disconnect">断开连接</string>
     <string name="notification_viewers">正在共享屏幕 · 观看人数：%1$d</string>
     <string name="favorites_recents">收藏与最近设备</string>
     <string name="favorite">收藏设备</string>

@@ -1,6 +1,8 @@
+mod audio;
 #[cfg(windows)]
 mod capture;
 mod daemon;
+mod file_transfer;
 mod input;
 mod ipc;
 mod media;

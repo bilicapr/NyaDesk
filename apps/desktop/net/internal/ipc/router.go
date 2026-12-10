@@ -99,7 +99,17 @@ func (s *Server) read(p *peer) {
 
 func (s *Server) acceptsFrame(p *peer, kind byte, size int) bool {
 	if p.media {
-		return p.role == Host && kind == Video && size > VideoHeader && s.hasControl(Host)
+		if p.role != Host || !s.hasControl(Host) {
+			return false
+		}
+		switch kind {
+		case Video:
+			return size > VideoHeader
+		case Audio:
+			return size >= AudioFrameOverhead
+		default:
+			return false
+		}
 	}
 	return kind == Control || (p.role == UI && kind == Input && size > 0)
 }

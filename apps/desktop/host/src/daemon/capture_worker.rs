@@ -192,6 +192,11 @@ impl Host<'_> {
     }
 
     pub(super) async fn stop_capture(&mut self) {
+        if let Some(worker) = self.audio.take() {
+            // Join the WASAPI thread off the async loop; a wedged audio driver
+            // must not stall session teardown or permission updates.
+            let _ = tokio::task::spawn_blocking(move || worker.stop()).await;
+        }
         if let Some(mut worker) = self.capture.take() {
             worker.stop(&self.active_queue);
             #[cfg(any(target_os = "linux", target_os = "macos"))]

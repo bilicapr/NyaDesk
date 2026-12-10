@@ -26,6 +26,11 @@ import (
 const (
 	capBinInput    = "bin_input"
 	capDeflateCtrl = "deflate_ctrl"
+	capAudio       = "audio"
+	// capViewOnly is only ever sent in the auth request (never negotiated into
+	// auth_ok): it tells the host that this controller will not open the input
+	// stream, so the host must not wait for one before accepting audio.
+	capViewOnly = "view_only"
 
 	binInputMouseMove   byte = 0x01
 	binInputMouseButton byte = 0x02
@@ -36,7 +41,7 @@ const (
 	maxDecompressedCtrl = 1 << 20
 )
 
-var supportedCaps = []string{capBinInput, capDeflateCtrl}
+var supportedCaps = []string{capBinInput, capDeflateCtrl, capAudio}
 
 var ErrVideoWriteTimeout = errors.New("QUIC video write timed out")
 
@@ -83,9 +88,31 @@ type Session struct {
 	video         *quic.Stream
 	videoWriteBuf []byte
 	input         *quic.Stream
-	controlMu     sync.Mutex
-	onClose       func()
-	closeOnce     sync.Once
+	audio         *quic.Stream
+	// lastStreamID is the highest client-initiated bidirectional stream ID that
+	// was opened (ui) or accepted (host). Every later media stream must have a
+	// larger even ID; fixed IDs are deliberately not assumed. The file stream
+	// shares this ordering and is accepted after the fixed media streams.
+	lastStreamID quic.StreamID
+	// File transfer state (protocol.md §2.6). fileWant marks a pending
+	// file_accept on the host; fileCur is the stream being read; fileActive
+	// reserves the single controller-side sender slot.
+	fileMu     sync.Mutex
+	fileWant   bool
+	fileCur    *quic.Stream
+	fileActive bool
+	// inputAbsent records that the peer announced a view-only session, so no
+	// input stream exists after the audio stream took the next ID.
+	inputAbsent bool
+	controlMu   sync.Mutex
+	onClose     func()
+	closeOnce   sync.Once
+}
+
+// nextClientStreamID reports whether id is a plausible successor of prev for a
+// client-initiated bidirectional stream: even and strictly increasing.
+func nextClientStreamID(prev, id quic.StreamID) bool {
+	return id%2 == 0 && id > prev
 }
 
 func (s *Session) logger() *slog.Logger {
@@ -157,10 +184,16 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 		return fail("control stream id", ErrAuth)
 	}
 	stream.SetDeadline(time.Now().Add(streamTimeout))
-	if err := writeJSON(stream, controlMessage{Type: "auth", SessionID: id, Password: password, Caps: supportedCaps}); err != nil {
+	requestCaps := supportedCaps
+	if viewOnly {
+		// Advertised once, request-only: the host uses it to know that no input
+		// stream will follow the video stream.
+		requestCaps = append(append([]string(nil), supportedCaps...), capViewOnly)
+	}
+	if err := writeJSON(stream, controlMessage{Type: "auth", SessionID: id, Password: password, Caps: requestCaps}); err != nil {
 		return fail("write auth request", err)
 	}
-	log.Debug("quic auth request sent", "caps", supportedCaps)
+	log.Debug("quic auth request sent", "caps", requestCaps)
 	r := lineReader(stream)
 	var reply controlMessage
 	if err := readJSON(r, &reply); err != nil {
@@ -171,15 +204,16 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 	}
 	stream.SetDeadline(time.Time{})
 	s := &Session{
-		Conn:        c,
-		Permission:  *reply.Permission,
-		log:         log,
-		sessionID:   id,
-		client:      true,
-		binInput:    hasCap(reply.Caps, capBinInput),
-		deflateCtrl: hasCap(reply.Caps, capDeflateCtrl),
-		control:     stream,
-		reader:      r,
+		Conn:         c,
+		Permission:   *reply.Permission,
+		log:          log,
+		sessionID:    id,
+		client:       true,
+		binInput:     hasCap(reply.Caps, capBinInput),
+		deflateCtrl:  hasCap(reply.Caps, capDeflateCtrl),
+		control:      stream,
+		reader:       r,
+		lastStreamID: stream.StreamID(),
 	}
 	log.Info("quic authorization accepted", "permission_view", reply.Permission.View,
 		"permission_control", reply.Permission.Control, "caps", reply.Caps,
@@ -188,9 +222,10 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 	if err != nil {
 		return fail("open video stream", err)
 	}
-	if video.StreamID() != 4 {
+	if !nextClientStreamID(s.lastStreamID, video.StreamID()) {
 		return fail("video stream id", ErrAuth)
 	}
+	s.lastStreamID = video.StreamID()
 	if err := video.Close(); err != nil {
 		return fail("close video stream send side", err)
 	}
@@ -203,10 +238,27 @@ func AuthorizeClient(ctx context.Context, c *quic.Conn, id, password string, vie
 		if err != nil {
 			return fail("open input stream", err)
 		}
-		if input.StreamID() != 8 {
+		if !nextClientStreamID(s.lastStreamID, input.StreamID()) {
 			return fail("input stream id", ErrAuth)
 		}
+		s.lastStreamID = input.StreamID()
 		s.input = input
+	}
+	// Audio is a view-level stream: it follows video, and input when this
+	// controller was granted control, regardless of the local view-only switch.
+	if hasCap(reply.Caps, capAudio) {
+		audio, err := c.OpenStreamSync(ctx)
+		if err != nil {
+			return fail("open audio stream", err)
+		}
+		if !nextClientStreamID(s.lastStreamID, audio.StreamID()) {
+			return fail("audio stream id", ErrAuth)
+		}
+		s.lastStreamID = audio.StreamID()
+		if err := audio.Close(); err != nil {
+			return fail("close audio stream send side", err)
+		}
+		s.audio = audio
 	}
 	log.Info("quic session ready", "permission_view", s.Permission.View,
 		"permission_control", s.Permission.Control, "caps", reply.Caps,
@@ -263,7 +315,7 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 	if err != nil {
 		return fail("accept video stream", err)
 	}
-	if video.StreamID() != 4 {
+	if !nextClientStreamID(h.stream.StreamID(), video.StreamID()) {
 		return fail("video stream id", ErrAuth)
 	}
 	// Stream 4 opens with an empty client FIN. Its reverse direction carries video.
@@ -273,21 +325,66 @@ func AuthorizeHost(ctx context.Context, h handshake, allow Permission, expectedP
 		return fail("video stream FIN", ErrAuth)
 	}
 	s := &Session{
-		Conn:        h.conn,
-		Permission:  allow,
-		log:         log,
-		sessionID:   h.request.SessionID,
-		binInput:    hasCap(negotiated, capBinInput),
-		deflateCtrl: hasCap(negotiated, capDeflateCtrl),
-		control:     h.stream,
-		reader:      h.reader,
-		video:       video,
+		Conn:         h.conn,
+		Permission:   allow,
+		log:          log,
+		sessionID:    h.request.SessionID,
+		binInput:     hasCap(negotiated, capBinInput),
+		deflateCtrl:  hasCap(negotiated, capDeflateCtrl),
+		control:      h.stream,
+		reader:       h.reader,
+		video:        video,
+		lastStreamID: video.StreamID(),
+	}
+	// The audio stream is opened last: after video, and after input when the
+	// controller sends input. A view-only controller skips input entirely, so
+	// audio takes the next stream ID; it announces that in the auth request.
+	if hasCap(negotiated, capAudio) {
+		expectInput := allow.Control && !hasCap(h.request.Caps, capViewOnly)
+		if expectInput {
+			input, err := h.conn.AcceptStream(ctx)
+			if err != nil {
+				return fail("accept input stream", err)
+			}
+			if !nextClientStreamID(s.lastStreamID, input.StreamID()) {
+				return fail("input stream id", ErrAuth)
+			}
+			s.lastStreamID = input.StreamID()
+			s.input = input
+		} else {
+			s.inputAbsent = true
+		}
+		audio, err := h.conn.AcceptStream(ctx)
+		if err != nil {
+			return fail("accept audio stream", err)
+		}
+		if !nextClientStreamID(s.lastStreamID, audio.StreamID()) {
+			return fail("audio stream id", ErrAuth)
+		}
+		s.lastStreamID = audio.StreamID()
+		// Audio, like video, opens with an empty client FIN; only the reverse
+		// direction carries frames.
+		audio.SetReadDeadline(time.Now().Add(streamTimeout))
+		if n, err := audio.Read(unexpected[:]); n != 0 || err != io.EOF {
+			return fail("audio stream FIN", ErrAuth)
+		}
+		s.audio = audio
 	}
 	log.Info("quic session ready", "permission_view", s.Permission.View,
 		"permission_control", s.Permission.Control, "caps", negotiated,
+		"audio", s.AudioAvailable(), "input_expected", s.InputExpected(),
 		"elapsed_ms", time.Since(start).Milliseconds())
 	return s, nil
 }
+
+// AudioAvailable reports whether this session negotiated and established the
+// QUIC audio stream (protocol.md §2.4).
+func (s *Session) AudioAvailable() bool { return s != nil && s.audio != nil }
+
+// InputExpected reports whether an input stream is (or may still be) present.
+// It is false only when the peer announced a view-only session before audio
+// took the next stream ID.
+func (s *Session) InputExpected() bool { return s != nil && !s.inputAbsent }
 
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
@@ -543,12 +640,23 @@ func (s *Session) WriteInputEvent(in *InputEvent, raw json.RawMessage) error {
 }
 
 func (s *Session) ReadInput(ctx context.Context, deliver func(json.RawMessage)) error {
-	stream, err := s.Conn.AcceptStream(ctx)
-	if err != nil {
-		return err
-	}
-	if !s.Permission.Control || stream.StreamID() != 8 {
-		return ErrAuth
+	stream := s.input
+	if stream == nil {
+		// Legacy path (peer did not negotiate audio): the input stream is
+		// accepted lazily on its first frame.
+		if s.inputAbsent || !s.Permission.Control {
+			return ErrAuth
+		}
+		st, err := s.Conn.AcceptStream(ctx)
+		if err != nil {
+			return err
+		}
+		if !nextClientStreamID(s.lastStreamID, st.StreamID()) {
+			return ErrAuth
+		}
+		s.lastStreamID = st.StreamID()
+		s.input = st
+		stream = st
 	}
 	r := lineReader(stream)
 	for {

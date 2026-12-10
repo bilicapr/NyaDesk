@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../domain/connect_error.dart';
 import '../domain/connection_target.dart';
+import '../domain/signaling_endpoint.dart';
 import 'channel_port.dart';
 
 class NyaRecent {
@@ -26,6 +28,17 @@ class NyaNotice {
   final bool isKey, error;
 }
 
+/// Progress of the one controller-side file transfer currently in flight.
+class NyaFileTransfer {
+  const NyaFileTransfer(this.phase, this.sent, this.total);
+  final String phase;
+  final int sent, total;
+
+  bool get preparing => phase == 'preparing';
+  double get progress =>
+      total > 0 ? (sent / total).clamp(0.0, 1.0).toDouble() : 0;
+}
+
 /// Presentation state. Native owners validate and persist settings and devices;
 /// pages never call platform channels directly.
 class NyaApp extends ChangeNotifier {
@@ -33,6 +46,7 @@ class NyaApp extends ChangeNotifier {
 
   final NativePort _port;
   StreamSubscription<Object?>? _subscription;
+  StreamSubscription<Snapshot>? _fileSubscription;
   Snapshot _state = const {};
   final _settingsTimers = <String, Timer>{};
   bool _disposed = false;
@@ -40,8 +54,12 @@ class NyaApp extends ChangeNotifier {
   bool _firstState = false;
   bool _initialized = false;
   String? _themeDraft, _languageDraft;
+  DateTime? _connectStartedAt;
   int _themeRevision = 0, _languageRevision = 0;
+  bool _audioMuted = false;
+  String _audioSessionId = '';
   NyaNotice? notice;
+  NyaFileTransfer? _fileTransfer;
   NyaRecent? selectedRecent;
 
   Snapshot get device => readMap(_state['device']);
@@ -73,6 +91,7 @@ class NyaApp extends ChangeNotifier {
   String get phase => '${controller['state'] ?? 'idle'}';
   bool get online => _state['serverOnline'] == true;
   bool get engineRunning => _state['engineRunning'] == true;
+  bool get inPip => _state['inPip'] == true;
   bool get connected => phase == 'connected';
   bool get sessionEnded => phase == 'failed' || phase == 'closed';
   bool get sessionActive =>
@@ -80,6 +99,8 @@ class NyaApp extends ChangeNotifier {
       const {'connecting', 'authorizing', 'connected'}.contains(phase);
   bool get canView => connected && controller['view'] == true;
   bool get hasControl => canView && controller['control'] == true;
+  bool get clipboardSync => controller['clipboardSync'] == true;
+  bool get audioMuted => _audioMuted;
   bool get videoReady => canView && controller['videoReady'] == true;
   bool get connecting => _starting || _state['connecting'] == true;
   bool get captureGranted => host['capture'] == true;
@@ -95,6 +116,20 @@ class NyaApp extends ChangeNotifier {
   bool get canShare => _state['canShare'] == true;
   String get version => '${_state['version'] ?? ''}';
   String get statusError => '${_state['statusError'] ?? ''}';
+  NyaFileTransfer? get fileTransfer => _fileTransfer;
+
+  /// Device info arrives asynchronously; server checks wait for it so the
+  /// first-run notice does not flash before the snapshot is loaded.
+  bool get deviceInfoLoaded => deviceId.isNotEmpty;
+  String get serverUrl => '${settings['serverUrl'] ?? ''}';
+  bool get serverNeedsSetup =>
+      deviceInfoLoaded && SignalingEndpoint.needsSetup(serverUrl);
+
+  DateTime? get connectStartedAt => connecting ? _connectStartedAt : null;
+  Duration? get connectElapsed {
+    final started = connectStartedAt;
+    return started == null ? null : DateTime.now().difference(started);
+  }
 
   Future<void> init() async {
     if (_initialized) return;
@@ -105,6 +140,7 @@ class NyaApp extends ChangeNotifier {
         _showError(error);
       },
     );
+    _fileSubscription = _port.fileTransfers.listen(_receiveFileTransfer);
     try {
       final initial = readMap(await _port.invoke('getState'));
       if (!_disposed && !_firstState) {
@@ -124,13 +160,65 @@ class NyaApp extends ChangeNotifier {
         if (event['state'] is! Map) return;
         _state = readMap(event['state']);
         _firstState = true;
+        final session = '${controller['sessionId'] ?? ''}';
+        if (session != _audioSessionId) {
+          _audioSessionId = session;
+          _audioMuted = false;
+          _fileTransfer = null;
+        }
+        if (_starting || _state['connecting'] == true) {
+          _connectStartedAt ??= DateTime.now();
+        } else {
+          _connectStartedAt = null;
+        }
         notifyListeners();
       case 'notice':
+        final message = '${event['key'] ?? event['message'] ?? ''}';
+        final key = event['key'] is String
+            ? message
+            : connectErrorKey(message);
         _notice(
-          '${event['key'] ?? event['message'] ?? ''}',
-          key: event['key'] is String,
+          key ?? message,
+          key: key != null,
           error: event['error'] == true,
         );
+    }
+  }
+
+  void _receiveFileTransfer(Snapshot event) {
+    if (_disposed) return;
+    final phase = '${event['phase'] ?? ''}';
+    if (!const {
+      'preparing',
+      'sending',
+      'success',
+      'error',
+      'cancelled',
+    }.contains(phase)) {
+      return;
+    }
+    if (phase == 'preparing' || phase == 'sending') {
+      _fileTransfer = NyaFileTransfer(
+        phase,
+        (event['sent'] as num?)?.toInt() ?? 0,
+        (event['total'] as num?)?.toInt() ?? 0,
+      );
+      notifyListeners();
+      return;
+    }
+    _fileTransfer = null;
+    final message = event['message']?.toString() ?? '';
+    switch (phase) {
+      case 'success':
+        _notice('fileTransferSuccess', key: true);
+      case 'cancelled':
+        _notice('fileTransferCancelled', key: true);
+      default:
+        if (message.isNotEmpty) {
+          _notice(message, error: true);
+        } else {
+          _notice('fileTransferFailed', key: true, error: true);
+        }
     }
   }
 
@@ -152,7 +240,8 @@ class NyaApp extends ChangeNotifier {
       }.contains(error.code)) {
         _notice(error.code, key: true, error: true);
       } else if (error.message?.isNotEmpty == true) {
-        _notice(error.message!, error: true);
+        final key = connectErrorKey(error.message!);
+        _notice(key ?? error.message!, key: key != null, error: true);
       } else {
         _notice('actionFailed', key: true, error: true);
       }
@@ -181,10 +270,12 @@ class NyaApp extends ChangeNotifier {
       return;
     }
     if (!online) {
-      _notice('signalingOffline', key: true, error: true);
+      final key = statusError.isEmpty ? null : connectErrorKey(statusError);
+      _notice(key ?? 'signalingOffline', key: true, error: true);
       return;
     }
     _starting = true;
+    _connectStartedAt ??= DateTime.now();
     notifyListeners();
     await _action('connect', {
       'target': target.value,
@@ -192,6 +283,7 @@ class NyaApp extends ChangeNotifier {
       'viewOnly': viewOnly,
     });
     _starting = false;
+    if (!connecting) _connectStartedAt = null;
     if (!_disposed) notifyListeners();
   }
 
@@ -226,6 +318,21 @@ class NyaApp extends ChangeNotifier {
           'sessionId': sessionId,
         })
       : Future.value(false);
+  Future<bool> setClipboardSync(bool value) => !isIOS && hasControl
+      ? _action('clipboardSync', {'enabled': value, 'sessionId': sessionId})
+      : Future.value(false);
+
+  /// Opens the system file picker, then streams the chosen file to the host.
+  Future<bool> pickAndSendFile() => hasControl
+      ? _action('pickAndSendFile', {'sessionId': sessionId})
+      : Future.value(false);
+
+  /// Local playback toggle; the native player owns the only audio sink.
+  Future<bool> setAudioMuted(bool value) {
+    _audioMuted = value;
+    notifyListeners();
+    return _action('setAudioMuted', {'enabled': value});
+  }
   Future<bool> sendText(String value) => hasControl
       ? _action('keyboard', {'text': value, 'sessionId': sessionId})
       : Future.value(false);
@@ -234,6 +341,9 @@ class NyaApp extends ChangeNotifier {
       : Future.value(false);
   Future<bool> mouseScroll(int direction) => !isIOS && videoReady && hasControl
       ? _action('mouseScroll', {'direction': direction, 'sessionId': sessionId})
+      : Future.value(false);
+  Future<bool> setMouseBar(bool visible) => !isIOS && videoReady && hasControl
+      ? _action('mouseBar', {'visible': visible, 'sessionId': sessionId})
       : Future.value(false);
   Future<bool> key(int code) => combo([code]);
   Future<bool> combo(List<int> codes) => hasControl
@@ -248,11 +358,13 @@ class NyaApp extends ChangeNotifier {
   Future<bool> retry() async {
     if (!sessionEnded || connecting || !online) return false;
     _starting = true;
+    _connectStartedAt ??= DateTime.now();
     notifyListeners();
     try {
       return await _action('retry');
     } finally {
       _starting = false;
+      if (!connecting) _connectStartedAt = null;
       if (!_disposed) notifyListeners();
     }
   }
@@ -260,12 +372,15 @@ class NyaApp extends ChangeNotifier {
   Future<bool> keyframe() => canView
       ? _action('forceIdr', {'sessionId': sessionId})
       : Future.value(false);
+
+  // Encoder reconfiguration requires the keyboard/mouse control grant; a
+  // view-only session keeps the stream as configured by the host.
   Future<bool> quality({
     String? resolution,
     String? codec,
     int? fps,
     int? bitrateKbps,
-  }) => canView
+  }) => hasControl
       ? _action('quality', {
           'sessionId': sessionId,
           'resolution': ?resolution,
@@ -314,6 +429,7 @@ class NyaApp extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     unawaited(_subscription?.cancel());
+    unawaited(_fileSubscription?.cancel());
     for (final timer in _settingsTimers.values) {
       timer.cancel();
     }

@@ -10,8 +10,11 @@ use tokio::time::timeout;
 pub const CONTROL: u8 = 1;
 pub const VIDEO: u8 = 2;
 pub const INPUT: u8 = 3;
+pub const FILE: u8 = 6;
 pub const MAX_FRAME: usize = 16 << 20;
 const MAX_CONTROL: usize = 64 << 10;
+/// File frames carry an 8-byte session header plus at most 64 KiB of data.
+const MAX_FILE_DATA: usize = 64 << 10;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
@@ -174,7 +177,10 @@ fn check_pipe_peer(client: &Connection) -> Result<()> {
 }
 
 fn check_size(kind: u8, length: usize) -> io::Result<()> {
-    if length >= MAX_FRAME || (matches!(kind, CONTROL | INPUT) && length > MAX_CONTROL) {
+    if length >= MAX_FRAME
+        || (matches!(kind, CONTROL | INPUT) && length > MAX_CONTROL)
+        || (kind == FILE && length > 8 + MAX_FILE_DATA)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid IPC payload length",
@@ -203,7 +209,7 @@ pub async fn read_frame(
         })?;
         let kind = header[4];
         check_size(kind, payload_len)?;
-        if !matches!(kind, CONTROL | VIDEO | INPUT) {
+        if !matches!(kind, CONTROL | VIDEO | INPUT | FILE) {
             // Drain unknown types without allocating up to 16 MiB for them.
             let mut remaining = payload_len;
             let mut scratch = [0; 8192];
@@ -398,5 +404,26 @@ mod tests {
             read_frame(&mut bytes).await.unwrap(),
             Some((CONTROL, vec![]))
         );
+    }
+
+    #[tokio::test]
+    async fn reads_file_frames_and_limits_chunks_to_64_kib() {
+        let (mut tx, mut rx) = duplex(256);
+        let mut payload = 42u64.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[1, 2, 3]);
+        let expected = payload.clone();
+        write_frame(&mut tx, FILE, &payload).await.unwrap();
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some((FILE, expected))
+        );
+        // EOF markers carry only the session header.
+        write_frame(&mut tx, FILE, &42u64.to_le_bytes()).await.unwrap();
+        assert_eq!(
+            read_frame(&mut rx).await.unwrap(),
+            Some((FILE, 42u64.to_le_bytes().to_vec()))
+        );
+        assert!(check_size(FILE, 8 + MAX_FILE_DATA).is_ok());
+        assert!(check_size(FILE, 8 + MAX_FILE_DATA + 1).is_err());
     }
 }

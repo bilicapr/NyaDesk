@@ -156,6 +156,22 @@
             <translation>音量</translation>
         </message>
         <message>
+            <source>静音</source>
+            <translation>ミュート</translation>
+        </message>
+        <message>
+            <source>已开启远程声音</source>
+            <translation>リモート音声をオンにしました</translation>
+        </message>
+        <message>
+            <source>已静音远程声音</source>
+            <translation>リモート音声をミュートしました</translation>
+        </message>
+        <message>
+            <source>开启或关闭远程声音</source>
+            <translation>リモート音声のオン・オフを切り替えます</translation>
+        </message>
+        <message>
             <source>安全</source>
             <translation>セキュリティ</translation>
         </message>

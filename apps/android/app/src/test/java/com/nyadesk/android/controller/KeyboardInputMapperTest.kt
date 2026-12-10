@@ -88,6 +88,18 @@ class KeyboardInputMapperTest {
     }
 
     @Test
+    fun comboOrderingMovesModifiersFirstAndDropsDuplicates() {
+        assertEquals(
+            listOf(HidKeyMap.HID_LEFT_CTRL, HidKeyMap.HID_LEFT_SHIFT, HidKeyMap.HID_C),
+            KeyboardInputMapper.orderCombo(
+                listOf(HidKeyMap.HID_C, HidKeyMap.HID_LEFT_SHIFT, HidKeyMap.HID_LEFT_CTRL, HidKeyMap.HID_C),
+            ),
+        )
+        // Invalid codes are discarded and an empty result emits nothing.
+        assertTrue(KeyboardInputMapper.orderCombo(listOf(0, -1)).isEmpty())
+    }
+
+    @Test
     fun emitsKeyComboInPressOrderAndReverseReleaseOrder() {
         val mapper = KeyboardInputMapper()
         val events = mutableListOf<InputEvent>()

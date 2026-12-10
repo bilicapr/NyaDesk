@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -10,6 +11,8 @@
 #include <QObject>
 #include <QString>
 #include <QTimer>
+
+class AudioOutput;
 
 // Zero-extra-copy parsed video frame packet produced on the dedicated Media IO
 // thread. `buffer` owns the raw IPC payload and the Annex-B/OBU bitstream
@@ -49,6 +52,12 @@ public:
     void clearVideoSinks();
     void dispatchVideo(const char *payload, qsizetype size);
 
+    // Single remote-audio sink owned by NetClient. Set before the media thread
+    // starts; the pointer outlives the worker.
+    void setAudioOutput(AudioOutput *output);
+    // Only audio frames of this session are forwarded to the sink. 0 detaches.
+    void setAudioSession(quint64 sessionId);
+
 public slots:
     void startConnection(const QString &serverName);
     void stopConnection();
@@ -66,6 +75,7 @@ private slots:
 private:
     void processMediaBuffer();
     void sendMediaHello();
+    void dispatchAudio(const char *payload, qsizetype size);
     void failMediaHandshake(const QString &error);
     void scheduleReconnect();
     void connectSocket();
@@ -85,9 +95,16 @@ private:
     quint64 m_rxBytes = 0;
     quint64 m_rxFramesWindow = 0;
     quint64 m_rxBytesWindow = 0;
+    quint64 m_audioFrames = 0;
+    quint64 m_audioBytes = 0;
+    quint64 m_audioFramesWindow = 0;
+    quint64 m_audioBytesWindow = 0;
     qint64 m_lastStatsUs = 0;
     qint64 m_connectStartedUs = 0;
 
     std::mutex m_sinkMutex;
     QHash<quint64, VideoSink> m_videoSinks;
+
+    std::atomic<AudioOutput *> m_audioOutput{nullptr};
+    std::atomic<quint64> m_audioSessionId{0};
 };

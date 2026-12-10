@@ -249,6 +249,7 @@ mod tests {
         ActiveSession {
             state,
             deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            audio_enabled: true,
             clock: Arc::new(Clock::default()),
             options,
             live_options,
@@ -261,6 +262,7 @@ mod tests {
                 last_hash: None,
                 last_seq: 0,
             },
+            file_transfer: None,
         }
     }
 

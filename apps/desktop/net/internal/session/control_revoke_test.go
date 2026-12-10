@@ -80,9 +80,19 @@ func TestControlRevokedLatchStopsInput(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	// Control-class actions are denied on the latched view-only session.
-	if err := m.SendControl(ipc.UI, "802", json.RawMessage(`{"action":"force_idr"}`)); err == nil {
-		t.Fatal("control action after revocation was not denied")
+	// Encoder reconfiguration is still denied on the latched view-only session.
+	if err := m.SendControl(ipc.UI, "802", json.RawMessage(`{"action":"quality","value":"high"}`)); err == nil {
+		t.Fatal("quality after revocation was not denied")
+	}
+
+	// Key-frame requests remain available to viewers so a view-only session can
+	// recover its first frame after connect/rotate; an immediate repeat is
+	// metered at the manager (dropped quietly, never forwarded).
+	if err := m.SendControl(ipc.UI, "802", json.RawMessage(`{"action":"force_idr"}`)); err != nil {
+		t.Fatalf("view-level force_idr denied: %v", err)
+	}
+	if err := m.SendControl(ipc.UI, "802", json.RawMessage(`{"action":"force_idr"}`)); err != nil {
+		t.Fatalf("rate-limited force_idr must be dropped quietly, got %v", err)
 	}
 
 	// The revocation does not tear the session down: video keeps flowing.

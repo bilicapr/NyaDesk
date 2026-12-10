@@ -7,6 +7,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.nyadesk.android.AppLanguage
 import com.nyadesk.android.R
+import com.nyadesk.android.controller.ControllerForegroundService
 import com.nyadesk.android.core.AppContainer
 import com.nyadesk.android.core.ConnectRequest
 import com.nyadesk.android.core.ControllerSessionManager
@@ -234,6 +235,11 @@ class NyaDeskViewModel(
             return
         }
 
+        // Start the keep-alive service before the handshake: the transport and decoder
+        // must survive the Activity going to the background. It stops itself when the
+        // session reaches a terminal state.
+        ControllerForegroundService.start(container.appContext)
+
         _uiState.update {
             it.copy(
                 isConnecting = true,
@@ -278,6 +284,7 @@ class NyaDeskViewModel(
                     )
                 }
             }.onFailure { err ->
+                ControllerForegroundService.stop(container.appContext)
                 _uiState.update { it.copy(isConnecting = false) }
                 emitSnackbar(text(R.string.connect_failed, err.message ?: text(R.string.unknown_error)), isError = true)
             }
@@ -301,6 +308,7 @@ class NyaDeskViewModel(
     fun disconnectController() {
         viewModelScope.launch {
             controllerSessionManager.disconnect()
+            ControllerForegroundService.stop(container.appContext)
             _uiState.update { it.copy(isConnecting = false) }
         }
     }
@@ -422,6 +430,10 @@ class NyaDeskViewModel(
 
     fun setTouchMode(mode: TouchInputMode) {
         controllerSessionManager.setTouchMode(mode)
+    }
+
+    fun setClipboardSync(enabled: Boolean) {
+        controllerSessionManager.setClipboardSync(enabled)
     }
 
     fun sendKeyTap(hidCode: Int) {

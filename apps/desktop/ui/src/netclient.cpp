@@ -1,4 +1,5 @@
 #include "netclient.h"
+#include "audiooutput.h"
 #include "ipcwire.h"
 #include "localipc.h"
 #include "nyadesk_core.h"
@@ -27,7 +28,10 @@ NetClient::NetClient(QObject *parent) : QObject(parent) {
         }
     });
 
+    m_audio = std::make_unique<AudioOutput>();
+
     m_mediaWorker = new MediaReaderWorker();
+    m_mediaWorker->setAudioOutput(m_audio.get());
     m_mediaWorker->moveToThread(&m_mediaThread);
     connect(&m_mediaThread, &QThread::finished, m_mediaWorker, &QObject::deleteLater);
     connect(m_mediaWorker, &MediaReaderWorker::mediaError, this, &NetClient::errorOccurred,
@@ -45,8 +49,33 @@ NetClient::~NetClient() {
 }
 
 void NetClient::setVideoPacketSink(quint64 sessionId, MediaReaderWorker::VideoSink sink) {
-    if (m_mediaWorker)
+    if (!m_mediaWorker)
+        return;
+    if (sink) {
+        // The single audio output follows the session that owns a registered
+        // video sink (normally the one remote view window on screen).
+        m_mediaWorker->setAudioSession(sessionId);
+        if (m_audio)
+            m_audio->setActiveSession(sessionId);
         m_mediaWorker->setVideoSink(sessionId, std::move(sink));
+        return;
+    }
+    // Only detach audio when this session actually owns the output; another
+    // window may still be streaming audio on a different session.
+    if (m_audio && m_audio->activeSession() == sessionId) {
+        m_audio->stop();
+        m_mediaWorker->setAudioSession(0);
+    }
+    m_mediaWorker->setVideoSink(sessionId, nullptr);
+}
+
+void NetClient::setAudioMuted(bool muted) {
+    if (m_audio)
+        m_audio->setMuted(muted);
+}
+
+bool NetClient::audioMuted() const {
+    return m_audio && m_audio->muted();
 }
 
 void NetClient::connectToDaemonAsync(const QString &profile) {
@@ -135,11 +164,14 @@ void NetClient::shutdown() {
     m_control.abort();
     if (m_mediaWorker) {
         m_mediaWorker->clearVideoSinks();
+        m_mediaWorker->setAudioSession(0);
         if (m_mediaThread.isRunning()) {
             QMetaObject::invokeMethod(m_mediaWorker, &MediaReaderWorker::stopConnection,
                                       Qt::BlockingQueuedConnection);
         }
     }
+    if (m_audio)
+        m_audio->stop();
 }
 
 bool NetClient::isConnected() const {
@@ -353,7 +385,10 @@ void NetClient::onControlDisconnected() {
         return;
     m_state = State::Idle;
     m_controlBuffer.clear();
+    if (m_audio)
+        m_audio->stop();
     if (m_mediaWorker) {
+        m_mediaWorker->setAudioSession(0);
         QMetaObject::invokeMethod(m_mediaWorker, &MediaReaderWorker::stopConnection,
                                   Qt::QueuedConnection);
     }

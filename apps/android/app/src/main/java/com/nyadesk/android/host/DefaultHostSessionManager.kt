@@ -254,6 +254,11 @@ class DefaultHostSessionManager(
         // Observe MediaProjection token availability from HostForegroundService.
         scope.launch {
             HostServiceBridge.mediaProjection.collect { projection ->
+                // Keep the engine's host role in lockstep with the actual
+                // projection token. The engine starts with host inactive, so
+                // without this call every incoming offer is rejected as "host
+                // unavailable"; a revoked token must also drop host sessions.
+                transport.setRoleActive("host", projection != null)
                 mutex.withLock {
                     val granted = projection != null
                     _state.update {
@@ -541,10 +546,8 @@ class DefaultHostSessionManager(
 
             when (control.action) {
                 ControlAction.ACTION_FORCE_IDR -> {
-                    if (!session.effectivePermission().control) {
-                        Log.w(TAG, "Ignoring force_idr from view-only session=${session.sessionId}")
-                        return
-                    }
+                    // View-level: viewers must be able to recover the first frame
+                    // after connect/rotate. The controller's net meters repeats.
                     Log.d(TAG, "force_idr requested for session=${session.sessionId}")
                     activeEncoder?.requestKeyFrame()
                 }

@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::audio::{AudioPacket, AudioWorker};
 use crate::input::InputState;
 use crate::ipc::{self, CONTROL, INPUT, Response};
 use crate::media::{self, Queue};
@@ -129,6 +130,8 @@ async fn serve(
     let (frames, mut inbox) = mpsc::channel(256);
     let (stats_tx, mut stats_rx) = mpsc::channel(16);
     let (active_queue, queue_rx) = watch::channel(None);
+    let (audio_tx, audio_rx) = mpsc::channel(crate::audio::QUEUE_FRAMES);
+    let (files, mut file_events, file_worker) = crate::file_transfer::spawn();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = options;
     let mut host = Host {
@@ -142,32 +145,35 @@ async fn serve(
         session: None,
         pending_offer: None,
         capture: None,
+        audio: None,
+        audio_tx,
         inputs: InputState::default(),
         active_queue,
         stats_tx,
+        files: files.clone(),
     };
     let result = tokio::select! {
         result = forward_control(&mut control_reader, frames) => {
             tracing::debug!("forward_control finished");
             result.context("read control IPC")
         }
-        result = media::write_stream(&mut media_writer, queue_rx) => {
+        result = media::write_stream(&mut media_writer, queue_rx, audio_rx) => {
             tracing::debug!("media write_stream finished");
             result.context("write media IPC")
         }
-        result = media_reader.read_u8() => {
-            tracing::debug!(?result, "media read finished");
-            match result {
-                Ok(_) => bail!("unexpected data on media IPC after handshake"),
-                Err(error) => Err(error).context("media IPC disconnected"),
-            }
+        result = media::read_stream(&mut media_reader, files) => {
+            tracing::debug!("media read_stream finished");
+            result.context("read media IPC")
         }
-        result = host.control_loop(&mut control_writer, &mut inbox, &mut stats_rx, shutdown) => {
+        result = host.control_loop(&mut control_writer, &mut inbox, &mut stats_rx, &mut file_events, shutdown) => {
             tracing::debug!("control_loop finished");
             result
         }
     };
     host.teardown().await;
+    drop(host);
+    drop(file_events);
+    let _ = file_worker.await;
     result
 }
 
@@ -186,6 +192,8 @@ async fn forward_control(
 struct ActiveSession {
     state: Session,
     deadline: Instant,
+    /// Remote `session.control{action:"audio"}` switch; audio starts enabled.
+    audio_enabled: bool,
     #[cfg(windows)]
     clock: Arc<crate::capture::Clock>,
     /// Effective capture quality for this session (CLI override, then the
@@ -206,6 +214,8 @@ struct ActiveSession {
     clipboard_sync: clipboard::ClipboardSync,
     #[cfg(windows)]
     clipboard: clipboard::ClipboardState,
+    /// `transfer_id` of the single in-flight file transfer, if any.
+    file_transfer: Option<String>,
 }
 
 struct Host<'a> {
@@ -219,9 +229,12 @@ struct Host<'a> {
     session: Option<ActiveSession>,
     pending_offer: Option<Incoming>,
     capture: Option<CaptureWorker>,
+    audio: Option<AudioWorker>,
+    audio_tx: mpsc::Sender<AudioPacket>,
     inputs: InputState,
     active_queue: watch::Sender<Option<Arc<Queue>>>,
     stats_tx: mpsc::Sender<Value>,
+    files: crate::file_transfer::Sender,
 }
 
 impl Host<'_> {
@@ -230,12 +243,14 @@ impl Host<'_> {
         writer: &mut (impl AsyncWrite + Unpin),
         inbox: &mut mpsc::Receiver<(u8, Vec<u8>)>,
         stats_rx: &mut mpsc::Receiver<Value>,
+        file_events: &mut mpsc::Receiver<crate::file_transfer::Event>,
         shutdown: impl Future<Output = std::io::Result<()>>,
     ) -> Result<()> {
         tokio::pin!(shutdown);
         let mut stats_seq: u64 = 0;
         let mut clipboard = ClipboardPoller::new();
         let mut pending_control: VecDeque<Vec<u8>> = VecDeque::new();
+        let mut files_open = true;
         let mut permission_tick = tokio::time::interval(Duration::from_millis(500));
         permission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -277,6 +292,10 @@ impl Host<'_> {
                     tracing::warn!("incoming session timed out");
                     self.close_session(writer).await?;
                 }
+                event = file_events.recv(), if files_open => match event {
+                    Some(event) => self.handle_file_event(writer, event).await?,
+                    None => files_open = false,
+                },
                 frame = inbox.recv() => {
                     let (kind, payload) = frame.context("control IPC disconnected")?;
                     match kind {

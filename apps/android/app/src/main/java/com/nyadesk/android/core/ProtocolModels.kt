@@ -219,6 +219,8 @@ data class ControlAction(
     @SerialName("bitrate_kbps")
     val bitrateKbps: Int? = null,
     val screen: Int? = null,
+    val text: String? = null,
+    val enabled: Boolean? = null,
 ) {
     companion object {
         const val ACTION_FORCE_IDR = "force_idr"
@@ -226,8 +228,16 @@ data class ControlAction(
         const val ACTION_SET_QUALITY = "set_quality"
         const val ACTION_SWITCH_SCREEN = "switch_screen"
         const val ACTION_LOCK_SCREEN = "lock_screen"
+        const val ACTION_CLIPBOARD = "clipboard"
+        const val ACTION_CLIPBOARD_SYNC = "clipboard_sync"
 
         fun forceIdr(): ControlAction = ControlAction(action = ACTION_FORCE_IDR)
+
+        fun clipboard(text: String): ControlAction =
+            ControlAction(action = ACTION_CLIPBOARD, text = text)
+
+        fun clipboardSync(enabled: Boolean): ControlAction =
+            ControlAction(action = ACTION_CLIPBOARD_SYNC, enabled = enabled)
     }
 }
 
@@ -242,6 +252,8 @@ data class SessionControlEvent(
     @SerialName("bitrate_kbps")
     val bitrateKbps: Int? = null,
     val screen: Int? = null,
+    val text: String? = null,
+    val enabled: Boolean? = null,
 )
 
 @Serializable

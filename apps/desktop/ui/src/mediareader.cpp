@@ -1,4 +1,5 @@
 #include "mediareader.h"
+#include "audiooutput.h"
 #include "ipcwire.h"
 #include "localipc.h"
 
@@ -11,6 +12,12 @@
 
 namespace {
 constexpr int kVideoHeaderSize = 30;
+// Media audio payload: u64 session prefix, then the QUIC audio frame header
+// (u32 frame length + u64 seq + u32 sample rate + u16 channels + u8 format +
+// u8 reserved) followed by s16le PCM.
+constexpr qsizetype kAudioSessionPrefix = 8;
+constexpr qsizetype kAudioHeaderSize = 16;
+constexpr quint32 kAudioSampleRate = 16000;
 constexpr qsizetype kMediaBufferReserve = 256 * 1024;
 constexpr qsizetype kMediaBufferShrinkThreshold = 4 * 1024 * 1024;
 constexpr auto kMediaHelloId = "ui-media-hello";
@@ -35,6 +42,14 @@ void MediaReaderWorker::setVideoSink(quint64 sessionId, VideoSink sink) {
 void MediaReaderWorker::clearVideoSinks() {
     std::lock_guard<std::mutex> lock(m_sinkMutex);
     m_videoSinks.clear();
+}
+
+void MediaReaderWorker::setAudioOutput(AudioOutput *output) {
+    m_audioOutput.store(output, std::memory_order_release);
+}
+
+void MediaReaderWorker::setAudioSession(quint64 sessionId) {
+    m_audioSessionId.store(sessionId, std::memory_order_release);
 }
 
 void MediaReaderWorker::dispatchVideo(const char *payload, qsizetype size) {
@@ -63,6 +78,41 @@ void MediaReaderWorker::dispatchVideo(const char *payload, qsizetype size) {
     pkt.nalLength = int(size - kVideoHeaderSize);
     pkt.rxSteadyUs = IpcWire::steadyNowUs();
     sink(std::move(pkt));
+}
+
+void MediaReaderWorker::dispatchAudio(const char *payload, qsizetype size) {
+    // u64 session + u32 frame length + 16-byte header + at least one sample.
+    if (size < kAudioSessionPrefix + 4 + kAudioHeaderSize + 2)
+        return;
+    const quint64 sessionId = qFromLittleEndian<quint64>(payload);
+    if (sessionId == 0)
+        return;
+    if (m_audioSessionId.load(std::memory_order_acquire) != sessionId)
+        return;
+    AudioOutput *output = m_audioOutput.load(std::memory_order_acquire);
+    if (!output)
+        return;
+
+    const qsizetype frameLen = qsizetype(qFromLittleEndian<quint32>(payload + kAudioSessionPrefix));
+    // frameLen covers the 16-byte audio header plus PCM and must fit exactly
+    // in the payload after the 8-byte session prefix and the length field.
+    if (frameLen < kAudioHeaderSize + 2 || frameLen > size - kAudioSessionPrefix - 4)
+        return;
+    const char *header = payload + kAudioSessionPrefix + 4;
+    const quint32 sampleRate = qFromLittleEndian<quint32>(header + 8);
+    const quint16 channels = qFromLittleEndian<quint16>(header + 12);
+    const quint8 format = static_cast<quint8>(header[14]);
+    // Fixed first-release format; mismatches are dropped instead of resampled.
+    if (sampleRate != kAudioSampleRate || channels != 1 || format != 0)
+        return;
+
+    AudioFrame frame;
+    frame.pcm = header + kAudioHeaderSize;
+    frame.pcmBytes = int(frameLen - kAudioHeaderSize);
+    frame.sampleRate = int(sampleRate);
+    frame.channels = int(channels);
+    frame.format = int(format);
+    output->enqueue(sessionId, frame);
 }
 
 void MediaReaderWorker::startConnection(const QString &serverName) {
@@ -108,10 +158,14 @@ void MediaReaderWorker::stopConnection() {
     if (m_helloTimer)
         m_helloTimer->stop();
     if (m_socket && m_socket->state() == QLocalSocket::ConnectedState) {
-        qInfo().noquote() << QStringLiteral("[net-media] stop server=%1 rx_frames=%2 rx_bytes=%3")
+        qInfo().noquote() << QStringLiteral(
+                                 "[net-media] stop server=%1 rx_frames=%2 rx_bytes=%3 "
+                                 "audio_frames=%4 audio_bytes=%5")
                                  .arg(m_serverName)
                                  .arg(m_rxFrames)
-                                 .arg(m_rxBytes);
+                                 .arg(m_rxBytes)
+                                 .arg(m_audioFrames)
+                                 .arg(m_audioBytes);
     }
     if (m_reconnectTimer)
         m_reconnectTimer->stop();
@@ -206,6 +260,12 @@ void MediaReaderWorker::processMediaBuffer() {
             m_rxFramesWindow++;
             m_rxBytesWindow += quint64(payloadLen);
             dispatchVideo(payloadPtr, payloadLen);
+        } else if (type == IpcWire::Audio) {
+            m_audioFrames++;
+            m_audioBytes += quint64(payloadLen);
+            m_audioFramesWindow++;
+            m_audioBytesWindow += quint64(payloadLen);
+            dispatchAudio(payloadPtr, payloadLen);
         }
     }
 
@@ -234,14 +294,19 @@ void MediaReaderWorker::processMediaBuffer() {
         const double secs = double(windowUs) / 1'000'000.0;
         qInfo().noquote() << QStringLiteral(
                                  "[net-media] rx fps=%1 kbps=%2 total_frames=%3 total_bytes=%4 "
-                                 "pending=%5")
+                                 "pending=%5 audio_fps=%6 audio_kbps=%7 audio_frames=%8")
                                  .arg(double(m_rxFramesWindow) / secs, 0, 'f', 1)
                                  .arg(double(m_rxBytesWindow) * 8.0 / secs / 1000.0, 0, 'f', 1)
                                  .arg(m_rxFrames)
                                  .arg(m_rxBytes)
-                                 .arg(m_buffer.size());
+                                 .arg(m_buffer.size())
+                                 .arg(double(m_audioFramesWindow) / secs, 0, 'f', 1)
+                                 .arg(double(m_audioBytesWindow) * 8.0 / secs / 1000.0, 0, 'f', 1)
+                                 .arg(m_audioFrames);
         m_rxFramesWindow = 0;
         m_rxBytesWindow = 0;
+        m_audioFramesWindow = 0;
+        m_audioBytesWindow = 0;
         m_lastStatsUs = nowUs;
     }
 }

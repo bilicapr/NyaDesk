@@ -31,9 +31,16 @@ class GoNetTransportTest {
         val sentVideos = mutableListOf<ByteArray>()
         val sentInputs = mutableListOf<String>()
         val droppedVideoHeaders = mutableListOf<ByteArray>()
+        var fileCallback: NativeFileCallback? = null
+        val fileBegins = mutableListOf<FileBegin>()
+        val fileChunks = mutableListOf<ByteArray>()
+        var fileEnded = false
+        var fileCancelled = false
         var callHandler: (role: String, method: String, params: String) -> String = { _, _, _ ->
             """{"ok":true,"result":{}}"""
         }
+
+        data class FileBegin(val transferId: String, val name: String, val size: Long, val sha256: String)
 
         override fun start(configJsonUtf8: ByteArray, callback: NativeNetCallback): Long {
             this.callback = callback
@@ -87,6 +94,38 @@ class GoNetTransportTest {
 
         override fun notifyVideoDropped(ctxPtr: Long, header: ByteArray) {
             droppedVideoHeaders += header.copyOf()
+        }
+
+        override fun setAudioCallback(ctxPtr: Long, callback: NativeAudioCallback?) {}
+
+        override fun setFileCallback(ctxPtr: Long, callback: NativeFileCallback?) {
+            fileCallback = callback
+        }
+
+        override fun fileSendBegin(
+            ctxPtr: Long,
+            transferId: String,
+            name: String,
+            size: Long,
+            sha256Hex: String,
+        ): Boolean {
+            fileBegins += FileBegin(transferId, name, size, sha256Hex)
+            return true
+        }
+
+        override fun fileSendChunk(ctxPtr: Long, data: ByteArray, length: Int): Boolean {
+            fileChunks += data.copyOf(length)
+            return true
+        }
+
+        override fun fileSendEnd(ctxPtr: Long): Boolean {
+            fileEnded = true
+            return true
+        }
+
+        override fun fileSendCancel(ctxPtr: Long): Boolean {
+            fileCancelled = true
+            return true
         }
     }
 
@@ -231,6 +270,35 @@ class GoNetTransportTest {
         cb.onNativeEvent("", "network.changed", """{"ok":true}""".encodeToByteArray())
         testScheduler.advanceUntilIdle()
         assertEquals(NetEvent.NetworkChanged, netChangedJob.await())
+
+        transport.stop()
+    }
+
+    @Test
+    fun routesFileTransferCallsAndEvents() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val backend = FakeNativeBackend()
+        val transport = GoNetTransport(backend = backend, networkMonitor = null, ioDispatcher = dispatcher)
+        transport.start("/tmp/nyadesk", "Pixel").getOrThrow()
+
+        val events = mutableListOf<Triple<Long, String, String>>()
+        transport.setFileListener { sessionId, action, payload ->
+            events += Triple(sessionId, action, payload.decodeToString())
+        }
+        val callback = backend.fileCallback ?: error("file callback not registered")
+        callback.onNativeFileEvent(7L, "file_accept", """{"transfer_id":"t1"}""".encodeToByteArray())
+        assertEquals(Triple(7L, "file_accept", """{"transfer_id":"t1"}"""), events.single())
+
+        val sha = "a".repeat(64)
+        assertTrue(transport.fileSendBegin("t1", "a.txt", 3L, sha))
+        assertEquals(FakeNativeBackend.FileBegin("t1", "a.txt", 3L, sha), backend.fileBegins.single())
+        assertTrue(transport.fileSendChunk(byteArrayOf(1, 2, 3), 3))
+        assertArrayEquals(byteArrayOf(1, 2, 3), backend.fileChunks.single())
+        assertFalse(transport.fileSendChunk(byteArrayOf(1), 2))
+        assertTrue(transport.fileSendEnd())
+        assertTrue(backend.fileEnded)
+        assertTrue(transport.fileSendCancel())
+        assertTrue(backend.fileCancelled)
 
         transport.stop()
     }

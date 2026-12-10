@@ -171,6 +171,12 @@
     <string name="host_notification_title">NyaDesk リモートサポート中</string>
     <string name="host_notification_text">承認済みのデバイスと画面を共有できます。</string>
     <string name="host_notification_stop">共有を停止</string>
+    <string name="controller_notification_channel_name">リモートセッション</string>
+    <string name="controller_notification_channel_desc">アプリがバックグラウンドにある間、NyaDesk のリモートセッション接続を維持します。</string>
+    <string name="controller_notification_title">NyaDesk リモートセッション</string>
+    <string name="controller_notification_text">バックグラウンドでリモートセッションの接続を維持しています。</string>
+    <string name="controller_notification_connected">%1$s に接続中</string>
+    <string name="controller_notification_disconnect">切断</string>
     <string name="notification_viewers">画面共有中 · 閲覧者：%1$d 人</string>
     <string name="favorites_recents">お気に入りと最近のデバイス</string>
     <string name="favorite">お気に入りに追加</string>

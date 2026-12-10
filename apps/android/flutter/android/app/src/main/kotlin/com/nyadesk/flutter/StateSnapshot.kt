@@ -7,12 +7,19 @@ import com.nyadesk.android.domain.devices.PairingMode
 import com.nyadesk.android.ui.viewmodel.NyaDeskUiState
 import com.nyadesk.android.ui.viewmodel.SettingsFormState
 
-internal fun encodeState(s: NyaDeskUiState, context: Context, version: String, theme: ThemeMode): Map<String, Any?> {
+internal fun encodeState(
+    s: NyaDeskUiState,
+    context: Context,
+    version: String,
+    theme: ThemeMode,
+    inPip: Boolean,
+): Map<String, Any?> {
     val c = s.controllerState
     val h = s.hostState
     val f = s.settingsForm
     return mapOf(
         "platform" to "android", "canShare" to true, "version" to version,
+        "inPip" to inPip,
         "engineRunning" to s.engineRunning, "serverOnline" to s.serverOnline, "statusError" to s.statusError,
         "device" to mapOf("id" to s.deviceInfo.deviceId, "name" to s.deviceInfo.name),
         "pairingCode" to s.activePairingCode, "pairingRemaining" to s.pairingRemainingSec,
@@ -24,6 +31,7 @@ internal fun encodeState(s: NyaDeskUiState, context: Context, version: String, t
             "width" to c.videoWidth, "height" to c.videoHeight, "codec" to c.codecName,
             "videoReady" to c.videoReady, "decodeFps" to c.decodeFps,
             "touchMode" to if (c.touchMode.name == "TOUCHPAD") "trackpad" else "direct",
+            "clipboardSync" to c.clipboardSyncEnabled,
             "error" to c.errorMessage,
         ),
         "host" to mapOf(

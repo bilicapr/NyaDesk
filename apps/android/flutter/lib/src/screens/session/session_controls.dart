@@ -27,12 +27,16 @@ class SessionControlBar extends StatelessWidget {
     required this.app,
     required this.openPanel,
     required this.togglePointer,
+    required this.mouseBarVisible,
+    required this.toggleMouseBar,
   });
 
   final bool rail;
   final NyaApp app;
   final ValueChanged<SessionPanel> openPanel;
   final VoidCallback togglePointer;
+  final bool mouseBarVisible;
+  final VoidCallback toggleMouseBar;
 
   @override
   Widget build(BuildContext context) {
@@ -48,6 +52,12 @@ class SessionControlBar extends StatelessWidget {
             label: t.text(trackpad ? 'trackpad' : 'directTouch'),
             onTap: togglePointer,
           ),
+        if (!app.isIOS)
+          _ControlButton(
+            icon: mouseBarVisible ? Icons.mouse : Icons.mouse_outlined,
+            label: t.text('mouseBar'),
+            onTap: toggleMouseBar,
+          ),
         _ControlButton(
           icon: Icons.keyboard_outlined,
           label: t.text('keyboard'),
@@ -59,6 +69,30 @@ class SessionControlBar extends StatelessWidget {
           onTap: () => openPanel(SessionPanel.shortcuts),
         ),
       ],
+      if (app.hasControl)
+        _ControlButton(
+          icon: Icons.upload_file_outlined,
+          label: t.text('sendFile'),
+          onTap: () => unawaited(app.pickAndSendFile()),
+        ),
+      if (app.hasControl && !app.isIOS)
+        _ControlButton(
+          icon: app.clipboardSync
+              ? Icons.content_paste
+              : Icons.content_paste_off_outlined,
+          label: t.text(
+            app.clipboardSync ? 'clipboardSyncOn' : 'clipboardSyncOff',
+          ),
+          onTap: () => unawaited(app.setClipboardSync(!app.clipboardSync)),
+        ),
+      if (app.canView)
+        _ControlButton(
+          icon: app.audioMuted
+              ? Icons.volume_off_outlined
+              : Icons.volume_up_outlined,
+          label: t.text(app.audioMuted ? 'unmuteAudio' : 'muteAudio'),
+          onTap: () => unawaited(app.setAudioMuted(!app.audioMuted)),
+        ),
       _ControlButton(
         icon: Icons.tune,
         label: t.text('sessionDisplay'),
@@ -185,6 +219,56 @@ class SessionSheet extends StatelessWidget {
   }
 }
 
+class SessionFileTransferBanner extends StatelessWidget {
+  const SessionFileTransferBanner({super.key, required this.transfer});
+
+  final NyaFileTransfer transfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final theme = Theme.of(context);
+    final preparing = transfer.preparing;
+    final percent = (transfer.progress * 100).round();
+    return Material(
+      color: theme.colorScheme.surfaceContainerHigh,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+        child: Row(
+          children: [
+            Icon(
+              Icons.upload_file_outlined,
+              size: 20,
+              color: theme.colorScheme.primary,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    preparing
+                        ? t.text('filePreparing')
+                        : '${t.text('fileSending')} $percent%',
+                    style: theme.textTheme.labelMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  LinearProgressIndicator(
+                    value: preparing ? null : transfer.progress,
+                    minHeight: 4,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class SessionPointerControls extends StatelessWidget {
   const SessionPointerControls({
     super.key,
@@ -288,20 +372,80 @@ class SessionKeyboard extends StatefulWidget {
 
 class _SessionKeyboardState extends State<SessionKeyboard> {
   final _input = TextEditingController();
-  bool _sending = false;
+  Future<void> _queue = Future.value();
+  String _sent = '';
+  bool _suppress = false;
 
-  Future<void> _send() async {
-    final value = _input.text;
-    if (value.isEmpty || _sending) return;
-    setState(() => _sending = true);
-    final sent = await widget.app.sendText(value);
-    if (!mounted) return;
-    if (sent && _input.text == value) _input.clear();
-    setState(() => _sending = false);
+  @override
+  void initState() {
+    super.initState();
+    _input.addListener(_onInputChanged);
+  }
+
+  /// Text the IME has committed; an active composition (pinyin etc.) stays local
+  /// until a candidate is chosen so we never type half-composed letters remotely.
+  String get _committedText {
+    final value = _input.value;
+    final composing = value.composing;
+    if (!composing.isValid || composing.isCollapsed) return value.text;
+    final start = composing.start.clamp(0, value.text.length);
+    final end = composing.end.clamp(start, value.text.length);
+    return value.text.replaceRange(start, end, '');
+  }
+
+  void _onInputChanged() => _flush();
+
+  void _enqueue(Future<void> Function() action) {
+    _queue = _queue.then((_) => action()).catchError((Object _) {});
+  }
+
+  /// Sends only the delta: backspace for the changed tail, then the new text.
+  /// The host turns key_text into Unicode typing, so deletions must be HID keys.
+  void _flush() {
+    if (_suppress) return;
+    final current = _committedText;
+    if (current == _sent) return;
+
+    var prefix = 0;
+    final limit = current.length < _sent.length ? current.length : _sent.length;
+    while (prefix < limit && current.codeUnitAt(prefix) == _sent.codeUnitAt(prefix)) {
+      prefix++;
+    }
+    final deletions = _sent.length - prefix;
+    final insertion = current.substring(prefix);
+    _sent = current;
+    if (deletions == 0 && insertion.isEmpty) return;
+
+    _enqueue(() async {
+      for (var i = 0; i < deletions; i++) {
+        await widget.app.key(0x2a); // HID Backspace
+      }
+      if (insertion.isNotEmpty) await widget.app.sendText(insertion);
+    });
+  }
+
+  void _sendEnter() {
+    final value = _input.value;
+    if (value.composing.isValid && !value.composing.isCollapsed) {
+      // Commit the current IME composition before the Enter keystroke.
+      _input.value = value.copyWith(composing: TextRange.empty);
+    }
+    _flush();
+    _enqueue(() => widget.app.key(0x28)); // HID Enter
+  }
+
+  /// Clears the local mirror without deleting text on the remote side, so typing
+  /// can continue past the field length limit.
+  void _clearMirror() {
+    _suppress = true;
+    _input.value = TextEditingValue.empty;
+    _sent = '';
+    _suppress = false;
   }
 
   @override
   void dispose() {
+    _input.removeListener(_onInputChanged);
     _input.dispose();
     super.dispose();
   }
@@ -318,20 +462,22 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
           autocorrect: false,
           maxLength: 500,
           textInputAction: TextInputAction.send,
-          onSubmitted: (_) => unawaited(_send()),
+          onSubmitted: (_) => _sendEnter(),
           decoration: InputDecoration(
             labelText: t.text('remoteText'),
             counterText: '',
+            suffixIcon: IconButton(
+              icon: const Icon(Icons.restart_alt),
+              tooltip: t.text('clearText'),
+              onPressed: _clearMirror,
+            ),
           ),
         ),
         const SizedBox(height: 12),
-        ValueListenableBuilder(
-          valueListenable: _input,
-          builder: (context, value, _) => FilledButton.icon(
-            onPressed: value.text.isEmpty || _sending ? null : _send,
-            icon: const Icon(Icons.send_outlined),
-            label: Text(t.text('send')),
-          ),
+        FilledButton.icon(
+          onPressed: _sendEnter,
+          icon: const Icon(Icons.keyboard_return),
+          label: Text(t.text('send')),
         ),
       ],
     );

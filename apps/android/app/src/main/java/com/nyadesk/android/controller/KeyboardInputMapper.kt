@@ -128,15 +128,17 @@ class KeyboardInputMapper {
 
     /**
      * Presses every HID code in [hidCodes] in order, then releases them in reverse order.
+     * Modifiers are moved ahead of regular keys so the host sees Ctrl before C even when
+     * a caller lists the combo in the user's tap order.
      */
     fun emitKeyCombo(hidCodes: List<Int>, emit: (InputEvent) -> Unit) {
-        val valid = hidCodes.filter { it > 0 }
-        if (valid.isEmpty()) return
-        for (code in valid) {
+        val ordered = orderCombo(hidCodes)
+        if (ordered.isEmpty()) return
+        for (code in ordered) {
             emitKey(code, down = true, emit = emit)
         }
-        for (i in valid.lastIndex downTo 0) {
-            emitKey(valid[i], down = false, emit = emit)
+        for (i in ordered.lastIndex downTo 0) {
+            emitKey(ordered[i], down = false, emit = emit)
         }
     }
 
@@ -205,5 +207,27 @@ class KeyboardInputMapper {
         val WIN_L = listOf(HidKeyMap.HID_LEFT_META, HidKeyMap.HID_L)
         val CTRL_ALT_DEL = listOf(HidKeyMap.HID_LEFT_CTRL, HidKeyMap.HID_LEFT_ALT, HidKeyMap.HID_DELETE)
         val CTRL_SHIFT_ESC = listOf(HidKeyMap.HID_LEFT_CTRL, HidKeyMap.HID_LEFT_SHIFT, HidKeyMap.HID_ESC)
+    }
+
+    companion object {
+        /**
+         * Drops invalid and duplicate codes, then moves modifiers ahead of regular keys
+         * (relative order preserved) so a combo is pressed in a host-friendly order.
+         */
+        fun orderCombo(hidCodes: List<Int>): List<Int> {
+            val valid = hidCodes.filter { it > 0 }.distinct()
+            // Fixed modifier order so the same chord always presses in the same
+            // sequence regardless of the order the caller listed it.
+            val modifiers = valid.filter { HidKeyMap.isModifier(it) }.sortedBy(::modifierRank)
+            val regular = valid.filterNot { HidKeyMap.isModifier(it) }
+            return modifiers + regular
+        }
+
+        private fun modifierRank(code: Int): Int = when (code) {
+            HidKeyMap.HID_LEFT_CTRL, HidKeyMap.HID_RIGHT_CTRL -> 0
+            HidKeyMap.HID_LEFT_SHIFT, HidKeyMap.HID_RIGHT_SHIFT -> 1
+            HidKeyMap.HID_LEFT_ALT, HidKeyMap.HID_RIGHT_ALT -> 2
+            else -> 3
+        }
     }
 }

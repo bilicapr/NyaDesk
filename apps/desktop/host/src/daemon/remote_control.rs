@@ -4,13 +4,13 @@ use anyhow::Result;
 #[cfg(windows)]
 use nyadesk_core::encode::h264::Codec;
 use serde_json::Value;
-#[cfg(windows)]
 use serde_json::json;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 #[cfg(windows)]
 use crate::input;
+use crate::file_transfer;
 use crate::input::{Event, InputFrame};
 #[cfg(windows)]
 use crate::ipc;
@@ -141,6 +141,7 @@ impl Host<'_> {
             return Ok(());
         };
         let sid_owned = sid.to_owned();
+        let files = self.files.clone();
         let Some(session) = self.matching_session(&sid_owned) else {
             return Ok(());
         };
@@ -245,6 +246,16 @@ impl Host<'_> {
                     worker.request_idr();
                 }
             }
+            "audio" => {
+                if session.state.effective().view
+                    && let Some(enabled) = data.get("enabled").and_then(Value::as_bool)
+                {
+                    session.audio_enabled = enabled;
+                    if let Some(worker) = &self.audio {
+                        worker.set_enabled(enabled);
+                    }
+                }
+            }
             "lock_on_disconnect" => {
                 if has_effective_control(&session.state)
                     && let Some(enabled) = data.get("enabled").and_then(Value::as_bool)
@@ -289,10 +300,169 @@ impl Host<'_> {
                     session.clipboard.write_remote_text(text);
                 }
             }
+            "file_send" => {
+                let control = has_effective_control(&session.state);
+                let busy = session.file_transfer.is_some();
+                let session_id = session.state.id;
+                match file_transfer::evaluate_file_send(data, control, busy) {
+                    file_transfer::FileSendOutcome::Ignore => {}
+                    file_transfer::FileSendOutcome::Reject {
+                        transfer_id,
+                        reason,
+                    } => {
+                        tracing::info!(session_id, %transfer_id, reason, "rejecting file transfer request");
+                        file_transfer::send_control(
+                            writer,
+                            session_id,
+                            "file_reject",
+                            json!({"transfer_id": transfer_id, "reason": reason}),
+                        )
+                        .await?;
+                    }
+                    file_transfer::FileSendOutcome::Start(request) => {
+                        tracing::info!(
+                            session_id,
+                            transfer_id = %request.transfer_id,
+                            name = %request.name,
+                            size = request.size,
+                            "accepting file transfer request"
+                        );
+                        session.file_transfer = Some(request.transfer_id.clone());
+                        files
+                            .send(file_transfer::Command::Start {
+                                session: session_id,
+                                transfer_id: request.transfer_id,
+                                name: request.name,
+                                size: request.size,
+                                sha256: request.sha256,
+                            })
+                            .await;
+                    }
+                }
+            }
+            "file_cancel" => {
+                let session_id = session.state.id;
+                let transfer_id = data
+                    .get("transfer_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if transfer_id
+                    .as_deref()
+                    .is_none_or(|id| session.file_transfer.as_deref() == Some(id))
+                {
+                    session.file_transfer = None;
+                }
+                files
+                    .send(file_transfer::Command::Cancel {
+                        session: session_id,
+                        transfer_id,
+                    })
+                    .await;
+            }
             _ => {}
         }
         let _ = writer;
         Ok(())
+    }
+
+    pub(super) async fn handle_file_event(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+        event: file_transfer::Event,
+    ) -> Result<()> {
+        match event {
+            file_transfer::Event::Accepted {
+                session,
+                transfer_id,
+            } => {
+                if self.file_transfer_matches(session, &transfer_id) {
+                    tracing::info!(session, transfer_id = %transfer_id, "file transfer accepted");
+                    file_transfer::send_control(
+                        writer,
+                        session,
+                        "file_accept",
+                        json!({"transfer_id": transfer_id}),
+                    )
+                    .await?;
+                } else {
+                    self.files
+                        .send(file_transfer::Command::Cancel {
+                            session,
+                            transfer_id: Some(transfer_id),
+                        })
+                        .await;
+                }
+            }
+            file_transfer::Event::Rejected {
+                session,
+                transfer_id,
+                reason,
+            } => {
+                if self.clear_file_transfer(session, &transfer_id) {
+                    tracing::info!(session, transfer_id = %transfer_id, reason, "file transfer rejected");
+                    file_transfer::send_control(
+                        writer,
+                        session,
+                        "file_reject",
+                        json!({"transfer_id": transfer_id, "reason": reason}),
+                    )
+                    .await?;
+                }
+            }
+            file_transfer::Event::Cancelled {
+                session,
+                transfer_id,
+                reason,
+            } => {
+                if self.clear_file_transfer(session, &transfer_id) {
+                    tracing::warn!(session, transfer_id = %transfer_id, reason, "file transfer cancelled");
+                    file_transfer::send_control(
+                        writer,
+                        session,
+                        "file_cancel",
+                        json!({"transfer_id": transfer_id}),
+                    )
+                    .await?;
+                }
+            }
+            file_transfer::Event::Done {
+                session,
+                transfer_id,
+                saved_name,
+            } => {
+                if self.clear_file_transfer(session, &transfer_id) {
+                    tracing::info!(session, transfer_id = %transfer_id, saved_name = %saved_name, "file transfer complete");
+                    file_transfer::send_control(
+                        writer,
+                        session,
+                        "file_done",
+                        json!({
+                            "transfer_id": transfer_id,
+                            "ok": true,
+                            "saved_name": saved_name,
+                        }),
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn file_transfer_matches(&self, session: u64, transfer_id: &str) -> bool {
+        self.session.as_ref().is_some_and(|active| {
+            active.state.id == session && active.file_transfer.as_deref() == Some(transfer_id)
+        })
+    }
+
+    fn clear_file_transfer(&mut self, session: u64, transfer_id: &str) -> bool {
+        let matched = self.session.as_mut().is_some_and(|active| {
+            active.state.id == session && active.file_transfer.as_deref() == Some(transfer_id)
+        });
+        if matched && let Some(active) = self.session.as_mut() {
+            active.file_transfer = None;
+        }
+        matched
     }
 }
 

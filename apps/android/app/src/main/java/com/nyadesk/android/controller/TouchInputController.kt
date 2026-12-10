@@ -22,8 +22,8 @@ data class VirtualCursorState(
 )
 
 /**
- * Pure-Kotlin math helpers for touchpad pointer acceleration, fractional wheel accumulation,
- * and hardware mouse button-state diffing (JVM unit-testable without Android dependencies).
+ * Pure-Kotlin math helpers for touchpad pointer acceleration and hardware mouse
+ * button-state diffing (JVM unit-testable without Android dependencies).
  */
 object TouchpadPointerMath {
 
@@ -77,40 +77,16 @@ object TouchpadPointerMath {
     const val BUTTON_MASK_TERTIARY = 1 shl 2  // MotionEvent.BUTTON_TERTIARY (4)
     const val BUTTON_MASK_BACK = 1 shl 3      // MotionEvent.BUTTON_BACK (8)
     const val BUTTON_MASK_FORWARD = 1 shl 4   // MotionEvent.BUTTON_FORWARD (16)
-
-    /**
-     * Fractional scroll accumulator so high-frequency touch/trackpad deltas emit smooth integer
-     * wheel steps without dropping micro-scrolls.
-     */
-    class WheelAccumulator(private val pixelsPerStep: Float = 36f) {
-        private var accumX = 0f
-        private var accumY = 0f
-
-        fun accumulate(dxPx: Float, dyPx: Float): Pair<Int, Int> {
-            accumX += dxPx
-            accumY += dyPx
-            val step = pixelsPerStep.coerceAtLeast(1f)
-            val stepsX = (accumX / step).toInt()
-            val stepsY = (accumY / step).toInt()
-            accumX -= stepsX * step
-            accumY -= stepsY * step
-            return stepsX to stepsY
-        }
-
-        fun reset() {
-            accumX = 0f
-            accumY = 0f
-        }
-    }
 }
 
 /**
  * Unified input controller handling:
- * - **Direct Touch mode**: tap=left click, double-tap=double click, long-press=right click,
- *   1-finger drag=left-button drag, 2-finger parallel drag=scroll wheel, 2-finger pinch=zoom/pan.
+ * - **Direct Touch mode**: tap=left click (rapid repeat=double click), long-press=right click,
+ *   1-finger drag=left-button drag, 2-finger parallel drag=axis-locked scroll wheel,
+ *   2-finger tap=right click, 2-finger pinch=zoom/pan, 3-finger drag=middle-button drag.
  * - **Touchpad mode**: virtual local cursor, relative accelerated movement, tap=left click,
  *   2-finger tap=right click, 3-finger tap=middle click, tap-and-drag=left-button drag,
- *   2-finger scroll=wheel, 2-finger pinch=zoom/pan.
+ *   2-finger scroll=axis-locked wheel, 2-finger pinch=zoom/pan.
  * - **External hardware mouse**: hover move, buttons 1..5, scroll wheel, and API 26+ pointer capture.
  */
 class TouchInputController(
@@ -122,6 +98,7 @@ class TouchInputController(
     private val screenProvider: () -> Int = { 0 },
 ) {
     private val handler = Handler(Looper.getMainLooper())
+    private val density = context.resources.displayMetrics.density.coerceAtLeast(1f)
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat().coerceAtLeast(12f)
     private val longPressTimeoutMs = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(350L, 650L)
     private val doubleTapTimeoutMs = ViewConfiguration.getDoubleTapTimeout().toLong().coerceIn(220L, 400L)
@@ -140,6 +117,14 @@ class TouchInputController(
             if (field == value) return
             field = value
             if (!value) resetState()
+            notifyCursorChanged()
+        }
+
+    /** Keeps the virtual pointer drawn outside touchpad mode (used by the mouse bar). */
+    var cursorRequested: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
             notifyCursorChanged()
         }
 
@@ -165,6 +150,7 @@ class TouchInputController(
         TWO_FINGER_SCROLL,
         TWO_FINGER_ZOOM_PAN,
         THREE_FINGER_PENDING,
+        THREE_FINGER_DRAG,
     }
 
     private var gestureMode = GestureMode.NONE
@@ -190,7 +176,18 @@ class TouchInputController(
     private var twoFingerStart: NormalizedPoint? = null
     private var twoFingerMovedDistance = 0f
 
-    private val wheelAccumulator = TouchpadPointerMath.WheelAccumulator(pixelsPerStep = 34f)
+    private val scrollAxis = TouchGestureMath.ScrollAxisAccumulator(
+        pixelsPerStep = 10f * density,
+        axisLockPx = 6f * density,
+    )
+    private val singleTapSequence = TouchGestureMath.TapSequence(
+        timeoutMs = doubleTapTimeoutMs,
+        slopPx = touchSlop * 4f,
+    )
+    private val twoFingerTapSequence = TouchGestureMath.TapSequence(
+        timeoutMs = doubleTapTimeoutMs,
+        slopPx = touchSlop * 4f,
+    )
     private var hostViewForHaptic: View? = null
 
     private val longPressRunnable = Runnable {
@@ -198,6 +195,7 @@ class TouchInputController(
         if (gestureMode == GestureMode.SINGLE_PENDING && maxPointerCount == 1) {
             val norm = coordinateMapper.viewToNormalized(downX, downY, clampOutside = false) ?: return@Runnable
             hostViewForHaptic?.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            singleTapSequence.reset()
             emitClickAt(norm.x, norm.y, InputEvent.BUTTON_RIGHT)
             gestureMode = GestureMode.NONE
         }
@@ -206,7 +204,7 @@ class TouchInputController(
     fun currentCursorState(): VirtualCursorState = VirtualCursorState(
         x = cursorX,
         y = cursorY,
-        visible = controlEnabled && touchMode == TouchInputMode.TOUCHPAD,
+        visible = controlEnabled && (touchMode == TouchInputMode.TOUCHPAD || cursorRequested),
     )
 
     fun resetState() {
@@ -230,6 +228,19 @@ class TouchInputController(
         return true
     }
 
+    /** Relative pointer movement fed by the floating mouse bar's slide pad. */
+    fun moveCursorRelative(dxPx: Float, dyPx: Float, dtMs: Long) {
+        if (!controlEnabled) return
+        moveVirtualCursor(dxPx, dyPx, dtMs)
+    }
+
+    /** Wheel steps fed by the floating mouse bar; positive scrolls up. */
+    fun scrollWheel(steps: Int) {
+        if (!controlEnabled || steps == 0) return
+        flushPendingMove(forceDrop = false)
+        onInputEvent(InputEvent.Wheel(dx = 0.0, dy = steps.toDouble()))
+    }
+
     private fun canUseToolbarPointer(): Boolean =
         controlEnabled && gestureMode == GestureMode.NONE && lastMouseButtons.isEmpty()
 
@@ -243,7 +254,7 @@ class TouchInputController(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 handler.removeCallbacks(longPressRunnable)
-                wheelAccumulator.reset()
+                scrollAxis.reset()
                 downTimeMs = now
                 downX = event.x
                 downY = event.y
@@ -287,9 +298,15 @@ class TouchInputController(
                     lastFocusY = (event.getY(0) + event.getY(1)) * 0.5f
                     twoFingerStart = coordinateMapper.viewToNormalized(lastFocusX, lastFocusY, clampOutside = false)
                     twoFingerMovedDistance = 0f
-                    wheelAccumulator.reset()
+                    scrollAxis.reset()
                     gestureMode = GestureMode.TWO_FINGER_PENDING
                 } else if (count >= 3) {
+                    val focus = pointerCentroid(event)
+                    lastFocusX = focus.first
+                    lastFocusY = focus.second
+                    lastMoveTimeMs = now
+                    singleTapSequence.reset()
+                    twoFingerTapSequence.reset()
                     gestureMode = GestureMode.THREE_FINGER_PENDING
                 }
                 return true
@@ -305,6 +322,14 @@ class TouchInputController(
                 val remaining = event.pointerCount - 1
                 if (remaining == 1 && gestureMode == GestureMode.TWO_FINGER_ZOOM_PAN) {
                     // Stay neutral until all fingers lift so we don't accidentally click/drag after zoom.
+                    gestureMode = GestureMode.NONE
+                }
+                if (remaining < 3 && gestureMode == GestureMode.THREE_FINGER_DRAG) {
+                    // End the middle-button drag as soon as the three-finger grip breaks.
+                    if (controlEnabled) {
+                        flushPendingMove(forceDrop = false)
+                        emitMouseButton(InputEvent.BUTTON_MIDDLE, down = false)
+                    }
                     gestureMode = GestureMode.NONE
                 }
                 return true
@@ -422,6 +447,31 @@ class TouchInputController(
     }
 
     private fun handleTouchMove(event: MotionEvent, now: Long) {
+        if (event.pointerCount >= 3 &&
+            (gestureMode == GestureMode.THREE_FINGER_PENDING || gestureMode == GestureMode.THREE_FINGER_DRAG)
+        ) {
+            val (focusX, focusY) = pointerCentroid(event)
+            val dx = focusX - lastFocusX
+            val dy = focusY - lastFocusY
+            if (gestureMode == GestureMode.THREE_FINGER_PENDING) {
+                if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                    gestureMode = GestureMode.THREE_FINGER_DRAG
+                    if (controlEnabled) {
+                        flushPendingMove(forceDrop = false)
+                        sendMouseMoveImmediate(cursorX, cursorY)
+                        emitMouseButton(InputEvent.BUTTON_MIDDLE, down = true)
+                    }
+                }
+            }
+            if (gestureMode == GestureMode.THREE_FINGER_DRAG) {
+                moveVirtualCursor(dx, dy, now - lastMoveTimeMs)
+            }
+            lastFocusX = focusX
+            lastFocusY = focusY
+            lastMoveTimeMs = now
+            return
+        }
+
         if (event.pointerCount >= 2 &&
             (gestureMode == GestureMode.TWO_FINGER_PENDING ||
                 gestureMode == GestureMode.TWO_FINGER_SCROLL ||
@@ -444,6 +494,10 @@ class TouchInputController(
                 } else if (twoFingerMovedDistance > scrollThreshold) {
                     gestureMode = GestureMode.TWO_FINGER_SCROLL
                 }
+                if (gestureMode != GestureMode.TWO_FINGER_PENDING) {
+                    // A committed scroll/zoom is not a tap sequence.
+                    twoFingerTapSequence.reset()
+                }
             }
 
             when (gestureMode) {
@@ -459,15 +513,17 @@ class TouchInputController(
                 GestureMode.TWO_FINGER_SCROLL -> {
                     val anchor = twoFingerStart
                     if (controlEnabled && (touchMode == TouchInputMode.TOUCHPAD || anchor != null)) {
-                        val (stepsX, stepsY) = wheelAccumulator.accumulate(dx, dy)
-                        if (stepsX != 0 || stepsY != 0) {
+                        val delta = scrollAxis.accumulate(dx, dy)
+                        if (delta.hasSteps) {
                             if (touchMode == TouchInputMode.DIRECT_TOUCH && anchor != null) {
                                 moveCursorImmediately(anchor.x, anchor.y)
                             } else {
                                 flushPendingMove(forceDrop = false)
                             }
                             // Natural two-finger scroll: dragging down scrolls up (+dy), dragging up scrolls down (-dy)
-                            onInputEvent(InputEvent.Wheel(dx = stepsX.toDouble(), dy = stepsY.toDouble()))
+                            onInputEvent(
+                                InputEvent.Wheel(dx = delta.stepsX.toDouble(), dy = delta.stepsY.toDouble())
+                            )
                         }
                     }
                 }
@@ -493,6 +549,7 @@ class TouchInputController(
             GestureMode.SINGLE_PENDING -> {
                 if (distFromDown > touchSlop) {
                     handler.removeCallbacks(longPressRunnable)
+                    singleTapSequence.reset()
                     if (touchMode == TouchInputMode.DIRECT_TOUCH) {
                         if (controlEnabled) {
                             val startNorm = coordinateMapper.viewToNormalized(downX, downY, clampOutside = false)
@@ -553,7 +610,20 @@ class TouchInputController(
             GestureMode.SINGLE_PENDING -> {
                 if (controlEnabled && elapsed <= longPressTimeoutMs) {
                     if (touchMode == TouchInputMode.DIRECT_TOUCH) {
-                        val norm = coordinateMapper.viewToNormalized(event.x, event.y, clampOutside = false)
+                        val taps = singleTapSequence.register(now, event.x, event.y)
+                        val tapped = coordinateMapper.viewToNormalized(event.x, event.y, clampOutside = false)
+                        // Rapid repeat taps click the first tap's spot so the OS sees a
+                        // true double-click even if the finger drifted a little.
+                        val anchored = if (taps >= 2) {
+                            coordinateMapper.viewToNormalized(
+                                singleTapSequence.anchorX,
+                                singleTapSequence.anchorY,
+                                clampOutside = false,
+                            )
+                        } else {
+                            null
+                        }
+                        val norm = anchored ?: tapped
                         if (norm != null) {
                             emitClickAt(norm.x, norm.y, InputEvent.BUTTON_LEFT)
                         }
@@ -586,10 +656,21 @@ class TouchInputController(
             }
 
             GestureMode.TWO_FINGER_PENDING -> {
-                // Two-finger tap -> right click!
+                // Two-finger tap -> right click. A quick second two-finger tap
+                // anchors on the first tap, giving a clean double right-click.
                 if (controlEnabled && elapsed <= tapTimeoutMs && twoFingerMovedDistance <= touchSlop * 2f) {
+                    val taps = twoFingerTapSequence.register(now, lastFocusX, lastFocusY)
+                    val anchor = if (taps >= 2) {
+                        coordinateMapper.viewToNormalized(
+                            twoFingerTapSequence.anchorX,
+                            twoFingerTapSequence.anchorY,
+                            clampOutside = false,
+                        )
+                    } else {
+                        null
+                    }
                     if (touchMode == TouchInputMode.DIRECT_TOUCH) {
-                        val norm = twoFingerStart
+                        val norm = anchor ?: twoFingerStart
                         if (norm != null) {
                             emitClickAt(norm.x, norm.y, InputEvent.BUTTON_RIGHT)
                         }
@@ -606,13 +687,20 @@ class TouchInputController(
                 }
             }
 
+            GestureMode.THREE_FINGER_DRAG -> {
+                if (controlEnabled) {
+                    flushPendingMove(forceDrop = false)
+                    emitMouseButton(InputEvent.BUTTON_MIDDLE, down = false)
+                }
+            }
+
             else -> Unit
         }
 
         gestureMode = GestureMode.NONE
         pendingTouchpadTapDrag = false
         maxPointerCount = 0
-        wheelAccumulator.reset()
+        scrollAxis.reset()
     }
 
     private fun moveVirtualCursor(dxPx: Float, dyPx: Float, dtMs: Long) {
@@ -750,16 +838,21 @@ class TouchInputController(
 
     private fun cancelActiveTouchGestures() {
         handler.removeCallbacks(longPressRunnable)
-        if (gestureMode == GestureMode.DIRECT_DRAG || gestureMode == GestureMode.TOUCHPAD_DRAG) {
-            if (controlEnabled) {
+        if (controlEnabled) {
+            if (gestureMode == GestureMode.DIRECT_DRAG || gestureMode == GestureMode.TOUCHPAD_DRAG) {
                 emitMouseButton(InputEvent.BUTTON_LEFT, down = false)
+            }
+            if (gestureMode == GestureMode.THREE_FINGER_DRAG) {
+                emitMouseButton(InputEvent.BUTTON_MIDDLE, down = false)
             }
         }
         gestureMode = GestureMode.NONE
         pendingTouchpadTapDrag = false
         maxPointerCount = 0
         twoFingerStart = null
-        wheelAccumulator.reset()
+        singleTapSequence.reset()
+        twoFingerTapSequence.reset()
+        scrollAxis.reset()
     }
 
     private fun notifyCursorChanged() {
@@ -772,6 +865,18 @@ class TouchInputController(
             (event.getX(0) - event.getX(1)).toDouble(),
             (event.getY(0) - event.getY(1)).toDouble(),
         ).toFloat()
+    }
+
+    /** Mean position of all active pointers, used by three-finger drag. */
+    private fun pointerCentroid(event: MotionEvent): Pair<Float, Float> {
+        val count = event.pointerCount.coerceAtLeast(1)
+        var sumX = 0f
+        var sumY = 0f
+        for (index in 0 until count) {
+            sumX += event.getX(index)
+            sumY += event.getY(index)
+        }
+        return (sumX / count) to (sumY / count)
     }
 
     companion object {

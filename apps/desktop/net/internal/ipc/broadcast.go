@@ -3,17 +3,28 @@ package ipc
 import (
 	"encoding/json"
 	"log/slog"
+	"time"
 )
+
+// isMediaKind reports whether kind travels on a media connection rather than a
+// control connection (video, audio and file data share the media pipe).
+func isMediaKind(kind byte) bool { return kind == Video || kind == Audio || kind == File }
+
+// reliableSendTimeout bounds how long a file frame may wait for room in a media
+// peer's outgoing queue. File data must not be silently dropped like video or
+// audio; a stalled host costs one slow chunk, not a corrupted transfer.
+const reliableSendTimeout = 10 * time.Second
 
 func (s *Server) Broadcast(role string, kind byte, data []byte) {
 	var videoDropped bool
+	media := isMediaKind(kind)
 	s.mu.Lock()
-	if kind == Video && !s.hasControlLocked(role) {
+	if media && !s.hasControlLocked(role) {
 		s.mu.Unlock()
 		return
 	}
 	for p := range s.peers {
-		if p.role != "" && (role == "" || p.role == role) && p.media == (kind == Video) {
+		if p.role != "" && (role == "" || p.role == role) && p.media == media {
 			if !p.send(kind, data) {
 				n := s.Dropped.Add(1)
 				if kind == Video {
@@ -22,7 +33,7 @@ func (s *Server) Broadcast(role string, kind byte, data []byte) {
 						slog.Warn("ipc video frame dropped (receiver queue full)", "role", p.role, "queue_cap", cap(p.queue), "total_dropped", n)
 					}
 				} else if n == 1 || n%20 == 0 {
-					slog.Warn("ipc frame dropped (control/input queue full)", "role", p.role, "kind", kind, "queue_cap", cap(p.queue), "total_dropped", n)
+					slog.Warn("ipc frame dropped (receiver queue full)", "role", p.role, "kind", kind, "queue_cap", cap(p.queue), "total_dropped", n)
 				}
 			}
 		}
@@ -30,6 +41,34 @@ func (s *Server) Broadcast(role string, kind byte, data []byte) {
 	s.mu.Unlock()
 	if videoDropped && s.dropHandler != nil {
 		s.dropHandler.VideoDropped(role, data)
+	}
+}
+
+// BroadcastReliable delivers a media frame that must not be dropped when a
+// peer's outgoing queue is momentarily full (file transfer). It blocks each
+// recipient up to reliableSendTimeout and is never called while holding the
+// server lock, so a slow host never stalls video or control broadcasts.
+func (s *Server) BroadcastReliable(role string, kind byte, data []byte) {
+	s.mu.Lock()
+	if isMediaKind(kind) && !s.hasControlLocked(role) {
+		s.mu.Unlock()
+		return
+	}
+	peers := make([]*peer, 0, len(s.peers))
+	for p := range s.peers {
+		if p.role != "" && (role == "" || p.role == role) && p.media {
+			peers = append(peers, p)
+		}
+	}
+	s.mu.Unlock()
+	for _, p := range peers {
+		if !p.sendReliable(kind, data, reliableSendTimeout) {
+			n := s.Dropped.Add(1)
+			if n == 1 || n%20 == 0 {
+				slog.Warn("ipc reliable frame dropped", "role", p.role, "kind", kind,
+					"queue_cap", cap(p.queue), "total_dropped", n)
+			}
+		}
 	}
 }
 

@@ -2,6 +2,7 @@ package com.nyadesk.android.net
 
 import android.content.Context
 import android.util.Log
+import com.nyadesk.android.controller.AudioPlayer
 import com.nyadesk.android.core.ConnectRequest
 import com.nyadesk.android.core.ControlAction
 import com.nyadesk.android.core.DeviceInfo
@@ -75,7 +76,7 @@ class GoNetTransport internal constructor(
     private val backend: NativeBackend,
     private val networkMonitor: AndroidNetworkMonitor?,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-) : NetTransport {
+) : NetTransport, FileTransferTransport {
 
     /**
      * Public constructor invoked by [com.nyadesk.android.core.AppContainer].
@@ -196,6 +197,23 @@ class GoNetTransport internal constructor(
         }
     }
 
+    // Runs on a Go dispatcher thread: stay allocation-light and never block.
+    private val nativeAudioCallback = object : NativeAudioCallback {
+        override fun onNativeAudio(pcm: ByteArray, sampleRate: Int, channels: Int) {
+            AudioPlayer.shared().onPcm(pcm, sampleRate, channels)
+        }
+    }
+
+    @Volatile
+    private var fileListener: FileTransferListener? = null
+
+    // Runs on a Go dispatcher thread; the listener queues the event for its worker.
+    private val nativeFileCallback = object : NativeFileCallback {
+        override fun onNativeFileEvent(sessionId: Long, action: String, payloadJsonUtf8: ByteArray) {
+            fileListener?.onFileEvent(sessionId, action, payloadJsonUtf8)
+        }
+    }
+
     override suspend fun start(dataDir: String, deviceName: String): Result<DeviceInfo> =
         lifecycleMutex.withLock {
             if (nativeHandle.get() != 0L) {
@@ -213,6 +231,8 @@ class GoNetTransport internal constructor(
                         .encodeToByteArray()
                     val h = backend.start(cfgBytes, nativeCallback)
                     check(h != 0L) { "Native nyadesk_start returned null handle" }
+                    backend.setAudioCallback(h, nativeAudioCallback)
+                    backend.setFileCallback(h, nativeFileCallback)
                     nativeHandle.set(h)
                     _isRunning.value = true
                 }
@@ -236,6 +256,7 @@ class GoNetTransport internal constructor(
                     runCatching { backend.stop(h) }
                         .onFailure { Log.w(TAG, "Error stopping Go engine: ${it.message}") }
                 }
+                AudioPlayer.shared().clearQueue()
             }
             _isRunning.value = false
             _deviceStatus.value = DeviceStatusEvent(online = false)
@@ -253,7 +274,7 @@ class GoNetTransport internal constructor(
      * Marks the given role (`"ui"` or `"host"`) active/inactive in the Go engine.
      * For example, setting `"host"` inactive immediately closes active host sessions.
      */
-    fun setRoleActive(role: String, active: Boolean) {
+    override fun setRoleActive(role: String, active: Boolean) {
         val h = nativeHandle.get()
         if (h != 0L) {
             backend.setRoleActive(h, role, active)
@@ -316,6 +337,8 @@ class GoNetTransport internal constructor(
                 fps = action.fps,
                 bitrateKbps = action.bitrateKbps,
                 screen = action.screen,
+                text = action.text,
+                enabled = action.enabled,
             ),
         )
         return callRpcUnit("", "session.control", params)
@@ -346,6 +369,39 @@ class GoNetTransport internal constructor(
         val h = nativeHandle.get()
         if (h == 0L || !buffer.isDirect || length < VideoFrame.HEADER_SIZE) return false
         return backend.sendVideoFrameDirect(h, buffer, offset, length)
+    }
+
+    override fun setFileListener(listener: FileTransferListener?) {
+        fileListener = listener
+    }
+
+    override fun fileSendBegin(
+        transferId: String,
+        name: String,
+        size: Long,
+        sha256Hex: String,
+    ): Boolean {
+        val h = nativeHandle.get()
+        if (h == 0L) return false
+        return backend.fileSendBegin(h, transferId, name, size, sha256Hex)
+    }
+
+    override fun fileSendChunk(data: ByteArray, length: Int): Boolean {
+        val h = nativeHandle.get()
+        if (h == 0L || length <= 0 || length > data.size) return false
+        return backend.fileSendChunk(h, data, length)
+    }
+
+    override fun fileSendEnd(): Boolean {
+        val h = nativeHandle.get()
+        if (h == 0L) return false
+        return backend.fileSendEnd(h)
+    }
+
+    override fun fileSendCancel(): Boolean {
+        val h = nativeHandle.get()
+        if (h == 0L) return false
+        return backend.fileSendCancel(h)
     }
 
     private suspend fun <T> callRpc(
@@ -411,6 +467,13 @@ class GoNetTransport internal constructor(
                         return
                     }
                     val normalized = if (decoded.role.isEmpty()) decoded.copy(role = role) else decoded
+                    // Audio is per controller session: drop leftovers and restore the default.
+                    if (normalized.isTerminal) {
+                        AudioPlayer.shared().apply {
+                            clearQueue()
+                            setMuted(false)
+                        }
+                    }
                     _sessionStates.tryEmit(normalized)
                     _events.tryEmit(NetEvent.SessionState(normalized))
                 }
@@ -540,6 +603,8 @@ class GoNetTransport internal constructor(
         @SerialName("bitrate_kbps")
         val bitrateKbps: Int? = null,
         val screen: Int? = null,
+        val text: String? = null,
+        val enabled: Boolean? = null,
     )
 
     companion object {

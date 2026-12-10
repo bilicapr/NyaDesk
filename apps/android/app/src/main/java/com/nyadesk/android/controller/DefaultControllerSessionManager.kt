@@ -15,6 +15,7 @@ import com.nyadesk.android.core.SessionStateEvent
 import com.nyadesk.android.core.TouchInputMode
 import com.nyadesk.android.core.VideoFrame
 import com.nyadesk.android.domain.devices.isPairingCode
+import com.nyadesk.android.net.FileTransferTransport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,19 +62,22 @@ class DefaultControllerSessionManager internal constructor(
     private val transport: NetTransport,
     private val scope: CoroutineScope,
     decoderFactory: (onForceIdrNeeded: () -> Unit) -> VideoDecoderPort,
+    private val appContext: Context? = null,
+    clipboardSyncOverride: ClipboardSyncPort? = null,
 ) : ControllerSessionManager {
 
     /**
      * Standard constructor discovered reflectively by [com.nyadesk.android.core.AppContainer].
      */
     constructor(
-        @Suppress("UNUSED_PARAMETER") context: Context,
+        context: Context,
         transport: NetTransport,
         scope: CoroutineScope,
     ) : this(
         transport = transport,
         scope = scope,
         decoderFactory = { onForceIdr -> MediaCodecVideoDecoderPort(onForceIdr) },
+        appContext = context,
     )
 
     private val _state = MutableStateFlow(ControllerSessionState())
@@ -84,7 +88,7 @@ class DefaultControllerSessionManager internal constructor(
         activeSessionId?.let { sid -> scope.launch { requestForceIdr(sid) } }
     }
 
-    private val collectorJobs = ArrayList<Job>(5)
+    private val collectorJobs = ArrayList<Job>(6)
     private val sessionLock = Any()
 
     @Volatile
@@ -93,11 +97,40 @@ class DefaultControllerSessionManager internal constructor(
     @Volatile
     private var surfaceSessionId: String? = null
 
+    // Identity of the Surface currently handed to the decoder; used to reject stale
+    // platform views that are disposed after a newer surface has been attached.
+    @Volatile
+    private var attachedSurface: Surface? = null
+
     @Volatile
     var currentScreen: Int = 0
         private set
 
+    @Volatile
+    private var clipboardSyncAnnounced = false
+
+    /**
+     * Created only when an Android context is available, keeping the JVM-only
+     * constructor free of platform classes. The predicate reads live session state.
+     */
+    private val clipboardSync: ClipboardSyncPort? = clipboardSyncOverride ?: appContext?.let { ctx ->
+        ClipboardSyncManager(
+            context = ctx,
+            isSyncAllowed = {
+                val state = _state.value
+                state.clipboardSyncEnabled && state.canControl
+            },
+            publish = ::publishClipboardText,
+        )
+    }
+
+    /** Controller-side file sender; null when the transport lacks §2.6 support. */
+    val fileTransfer: FileTransferManager? = appContext?.let { ctx ->
+        (transport as? FileTransferTransport)?.let { FileTransferManager(ctx, it) }
+    }
+
     init {
+        clipboardSync?.setEnabled(_state.value.clipboardSyncEnabled)
         startEventCollectors()
     }
 
@@ -112,6 +145,8 @@ class DefaultControllerSessionManager internal constructor(
         val label = peerLabel.ifBlank { request.deviceId }
         val requestedControl = request.mode == ConnectRequest.MODE_CONTROL
         val preservedTouchMode = _state.value.touchMode
+        val preservedClipboardSync = _state.value.clipboardSyncEnabled
+        clipboardSyncAnnounced = false
 
         _state.value = ControllerSessionState(
             sessionId = null,
@@ -120,6 +155,7 @@ class DefaultControllerSessionManager internal constructor(
             connectionState = SessionStateEvent.STATE_CONNECTING,
             permission = SessionPermission(view = true, control = requestedControl),
             touchMode = preservedTouchMode,
+            clipboardSyncEnabled = preservedClipboardSync,
         )
 
         val result = transport.connect(request)
@@ -159,9 +195,12 @@ class DefaultControllerSessionManager internal constructor(
         }
 
         val preservedTouchMode = _state.value.touchMode
+        val preservedClipboardSync = _state.value.clipboardSyncEnabled
+        clipboardSyncAnnounced = false
         _state.value = ControllerSessionState(
             connectionState = SessionStateEvent.STATE_CONNECTING,
             touchMode = preservedTouchMode,
+            clipboardSyncEnabled = preservedClipboardSync,
         )
 
         val lookup = transport.joinPairing(trimmedCode, password)
@@ -192,10 +231,17 @@ class DefaultControllerSessionManager internal constructor(
             val sessionId = activeSessionId
             releaseAllInputs()
             activeSessionId = null
-            detachSurface()
+            detachSurfaceLocked(null)
+            attachedSurface = null
             decoder.setExpectedSessionId(null)
             decoder.resetSession()
-            _state.value = ControllerSessionState(touchMode = _state.value.touchMode)
+            clipboardSyncAnnounced = false
+            clipboardSync?.setSessionActive(false)
+            fileTransfer?.onSessionEnded()
+            _state.value = ControllerSessionState(
+                touchMode = _state.value.touchMode,
+                clipboardSyncEnabled = _state.value.clipboardSyncEnabled,
+            )
             sessionId
         }
 
@@ -208,6 +254,7 @@ class DefaultControllerSessionManager internal constructor(
         val sid = synchronized(sessionLock) {
             val sessionId = permittedSession(expectedSessionId) ?: return false
             surfaceSessionId = sessionId
+            attachedSurface = surface
             decoder.attachSurface(surface)
             sessionId
         }
@@ -216,14 +263,24 @@ class DefaultControllerSessionManager internal constructor(
     }
 
     override fun detachSurface(expectedSessionId: String?) {
+        synchronized(sessionLock) { detachSurfaceLocked(expectedSessionId) }
+    }
+
+    override fun detachSurfaceIfCurrent(surface: Surface, expectedSessionId: String?) {
         synchronized(sessionLock) {
-            val sid = surfaceSessionId ?: return
-            if (expectedSessionId != null && expectedSessionId != sid) return
-            surfaceSessionId = null
-            decoder.detachSurface()
-            _state.update {
-                if (it.sessionId == sid) it.copy(videoReady = false, decodeFps = 0f) else it
-            }
+            if (attachedSurface !== surface) return
+            detachSurfaceLocked(expectedSessionId)
+        }
+    }
+
+    private fun detachSurfaceLocked(expectedSessionId: String?) {
+        val sid = surfaceSessionId ?: return
+        if (expectedSessionId != null && expectedSessionId != sid) return
+        surfaceSessionId = null
+        attachedSurface = null
+        decoder.detachSurface()
+        _state.update {
+            if (it.sessionId == sid) it.copy(videoReady = false, decodeFps = 0f) else it
         }
     }
 
@@ -232,6 +289,53 @@ class DefaultControllerSessionManager internal constructor(
             if (expectedSessionId != null && permittedSession(expectedSessionId, control = true) == null) return
             _state.update { it.copy(touchMode = mode) }
         }
+    }
+
+    override fun setClipboardSync(enabled: Boolean) {
+        val changed = synchronized(sessionLock) {
+            val previous = _state.value.clipboardSyncEnabled
+            if (previous != enabled) {
+                _state.update { it.copy(clipboardSyncEnabled = enabled) }
+            }
+            previous != enabled
+        }
+        if (!changed) return
+        clipboardSync?.setEnabled(enabled)
+        if (enabled) {
+            startClipboardSyncIfAllowed(forceAnnounce = true)
+        } else {
+            clipboardSync?.setSessionActive(false)
+            announceClipboardSync(false, force = true)
+        }
+    }
+
+    /** Starts local listening and tells the host the switch state when control is held. */
+    private fun startClipboardSyncIfAllowed(forceAnnounce: Boolean = false) {
+        val state = _state.value
+        if (!state.clipboardSyncEnabled || !state.canControl) return
+        val sync = clipboardSync ?: return
+        sync.setSessionActive(true)
+        announceClipboardSync(true, force = forceAnnounce)
+    }
+
+    private fun stopClipboardSyncForSession() {
+        clipboardSyncAnnounced = false
+        clipboardSync?.setSessionActive(false)
+    }
+
+    private fun announceClipboardSync(enabled: Boolean, force: Boolean = false) {
+        if (clipboardSync == null) return
+        if (!force && clipboardSyncAnnounced == enabled) return
+        val sid = synchronized(sessionLock) { permittedSession(null, control = true) } ?: return
+        clipboardSyncAnnounced = enabled
+        scope.launch { transport.sendControl(sid, ControlAction.clipboardSync(enabled)) }
+    }
+
+    /** Sends one local clipboard payload; returns false when the session lost control. */
+    private fun publishClipboardText(text: String): Boolean {
+        val sid = synchronized(sessionLock) { permittedSession(null, control = true) } ?: return false
+        scope.launch { transport.sendControl(sid, ControlAction.clipboard(text)) }
+        return true
     }
 
     override fun sendInput(event: InputEvent, expectedSessionId: String?) {
@@ -285,9 +389,10 @@ class DefaultControllerSessionManager internal constructor(
     }
 
     override suspend fun requestForceIdr(expectedSessionId: String?): Result<Unit> {
-        // force_idr mutates host encoder state, so view-only sessions must not send it.
-        val sid = permittedSession(expectedSessionId, control = true)
-            ?: return Result.failure(SecurityException("Control permission is required for force_idr"))
+        // A key-frame request is view-level (first frame after connect/rotate or
+        // a stalled decoder); the peer meters repeats, so viewers may send it.
+        val sid = permittedSession(expectedSessionId, control = false)
+            ?: return Result.failure(SecurityException("View permission is required for force_idr"))
         return runCatching { transport.sendControl(sid, ControlAction.forceIdr()) }
             .getOrElse { Result.failure(it) }
     }
@@ -320,6 +425,8 @@ class DefaultControllerSessionManager internal constructor(
         }
         collectorJobs.forEach { it.cancel() }
         collectorJobs.clear()
+        clipboardSync?.close()
+        fileTransfer?.close()
         decoder.release()
     }
 
@@ -351,6 +458,13 @@ class DefaultControllerSessionManager internal constructor(
                     }
                 }
 
+                if (event.isTerminal) {
+                    stopClipboardSyncForSession()
+                    fileTransfer?.onSessionEnded()
+                } else if (event.state == SessionStateEvent.STATE_CONNECTED) {
+                    startClipboardSyncIfAllowed()
+                }
+
                 if (event.state == SessionStateEvent.STATE_CONNECTED && surfaceSessionId == event.sessionId) {
                     requestForceIdr(event.sessionId)
                 }
@@ -359,12 +473,37 @@ class DefaultControllerSessionManager internal constructor(
 
         collectorJobs += scope.launch {
             transport.sessionPermissions.collect { event ->
+                var grantedControl = false
                 synchronized(sessionLock) {
                     if (event.sessionId != activeSessionId) return@collect
                     val nextPerm = event.toPermission()
                     _state.update { it.copy(permission = nextPerm, videoReady = it.videoReady && nextPerm.view) }
+                    grantedControl = nextPerm.view && nextPerm.control
                     if (!nextPerm.view || !nextPerm.control) releaseAllInputs(event.sessionId)
                     if (!nextPerm.view) decoder.resetSession()
+                }
+                if (grantedControl) {
+                    // Re-announce: the host ignores clipboard_sync sent without control.
+                    startClipboardSyncIfAllowed(forceAnnounce = true)
+                }
+            }
+        }
+
+        // Remote clipboard events mirrored by the host (control permission is enforced host-side).
+        collectorJobs += scope.launch {
+            transport.sessionControls.collect { control ->
+                synchronized(sessionLock) {
+                    if (control.sessionId != activeSessionId) return@collect
+                }
+                when (control.action) {
+                    ControlAction.ACTION_CLIPBOARD -> {
+                        val text = control.text
+                        val state = _state.value
+                        if (!text.isNullOrEmpty() && state.clipboardSyncEnabled && state.canControl) {
+                            clipboardSync?.onRemoteClipboard(text)
+                        }
+                    }
+                    // Other host-bound actions will be consumed here as they gain ui-role meaning.
                 }
             }
         }

@@ -14,6 +14,16 @@ internal interface NativeNetCallback {
     fun onNativeInputEvent(inputJsonUtf8: ByteArray)
 }
 
+/** Receives decoded controller audio frames (s16le interleaved) on a Go thread. */
+internal interface NativeAudioCallback {
+    fun onNativeAudio(pcm: ByteArray, sampleRate: Int, channels: Int)
+}
+
+/** Receives protocol.md §2.6 file transfer control messages on a Go thread. */
+internal interface NativeFileCallback {
+    fun onNativeFileEvent(sessionId: Long, action: String, payloadJsonUtf8: ByteArray)
+}
+
 /**
  * Abstraction over JNI calls so [GoNetTransport] is fully unit-testable on the JVM.
  */
@@ -27,6 +37,18 @@ internal interface NativeBackend {
     fun notifyNetworkChanged(ctxPtr: Long)
     fun setRoleActive(ctxPtr: Long, role: String, active: Boolean)
     fun notifyVideoDropped(ctxPtr: Long, header: ByteArray)
+    fun setAudioCallback(ctxPtr: Long, callback: NativeAudioCallback?)
+    fun setFileCallback(ctxPtr: Long, callback: NativeFileCallback?)
+    fun fileSendBegin(
+        ctxPtr: Long,
+        transferId: String,
+        name: String,
+        size: Long,
+        sha256Hex: String,
+    ): Boolean
+    fun fileSendChunk(ctxPtr: Long, data: ByteArray, length: Int): Boolean
+    fun fileSendEnd(ctxPtr: Long): Boolean
+    fun fileSendCancel(ctxPtr: Long): Boolean
 }
 
 /**
@@ -106,6 +128,50 @@ internal object NativeNetBridge : NativeBackend {
         nativeNotifyVideoDropped(ctxPtr, header)
     }
 
+    override fun setAudioCallback(ctxPtr: Long, callback: NativeAudioCallback?) {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return
+        nativeSetAudioCallback(ctxPtr, callback)
+    }
+
+    override fun setFileCallback(ctxPtr: Long, callback: NativeFileCallback?) {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return
+        nativeSetFileCallback(ctxPtr, callback)
+    }
+
+    override fun fileSendBegin(
+        ctxPtr: Long,
+        transferId: String,
+        name: String,
+        size: Long,
+        sha256Hex: String,
+    ): Boolean {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return false
+        // Strings cross JNI as explicit UTF-8 bytes: GetStringUTFChars uses
+        // Modified UTF-8, which breaks names containing supplementary characters.
+        return nativeFileSendBegin(
+            ctxPtr,
+            transferId.encodeToByteArray(),
+            name.encodeToByteArray(),
+            size,
+            sha256Hex.encodeToByteArray(),
+        )
+    }
+
+    override fun fileSendChunk(ctxPtr: Long, data: ByteArray, length: Int): Boolean {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return false
+        return nativeFileSendChunk(ctxPtr, data, length)
+    }
+
+    override fun fileSendEnd(ctxPtr: Long): Boolean {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return false
+        return nativeFileSendEnd(ctxPtr)
+    }
+
+    override fun fileSendCancel(ctxPtr: Long): Boolean {
+        if (!librariesLoaded.get() || ctxPtr == 0L) return false
+        return nativeFileSendCancel(ctxPtr)
+    }
+
     private external fun nativeStart(
         configJsonBytes: ByteArray,
         callbackObj: NativeNetCallback,
@@ -151,4 +217,32 @@ internal object NativeNetBridge : NativeBackend {
         ctxPtr: Long,
         header: ByteArray,
     )
+
+    private external fun nativeSetAudioCallback(
+        ctxPtr: Long,
+        callbackObj: NativeAudioCallback?,
+    )
+
+    private external fun nativeSetFileCallback(
+        ctxPtr: Long,
+        callbackObj: NativeFileCallback?,
+    )
+
+    private external fun nativeFileSendBegin(
+        ctxPtr: Long,
+        transferIdUtf8: ByteArray,
+        nameUtf8: ByteArray,
+        size: Long,
+        sha256HexUtf8: ByteArray,
+    ): Boolean
+
+    private external fun nativeFileSendChunk(
+        ctxPtr: Long,
+        data: ByteArray,
+        length: Int,
+    ): Boolean
+
+    private external fun nativeFileSendEnd(ctxPtr: Long): Boolean
+
+    private external fun nativeFileSendCancel(ctxPtr: Long): Boolean
 }

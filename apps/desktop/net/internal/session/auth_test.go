@@ -57,9 +57,16 @@ type recordedEvent struct {
 	data any
 }
 
+type recordedFrame struct {
+	role string
+	kind byte
+	data []byte
+}
+
 type fakeSink struct {
 	mu     sync.Mutex
 	events []recordedEvent
+	frames []recordedFrame
 }
 
 func (s *fakeSink) Event(role, name string, data any) {
@@ -68,7 +75,23 @@ func (s *fakeSink) Event(role, name string, data any) {
 	s.mu.Unlock()
 }
 
-func (s *fakeSink) Broadcast(string, byte, []byte) {}
+func (s *fakeSink) Broadcast(role string, kind byte, data []byte) {
+	s.mu.Lock()
+	s.frames = append(s.frames, recordedFrame{role: role, kind: kind, data: append([]byte(nil), data...)})
+	s.mu.Unlock()
+}
+
+func (s *fakeSink) findFrames(role string, kind byte) []recordedFrame {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []recordedFrame
+	for _, frame := range s.frames {
+		if (role == "" || frame.role == role) && frame.kind == kind {
+			out = append(out, frame)
+		}
+	}
+	return out
+}
 
 func (s *fakeSink) findEvents(role, name string) []recordedEvent {
 	s.mu.Lock()

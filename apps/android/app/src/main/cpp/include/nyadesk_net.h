@@ -27,6 +27,23 @@ typedef void (*nyadesk_input_cb)(
     int32_t json_len
 );
 
+typedef void (*nyadesk_audio_cb)(
+    void* user_data,
+    uint64_t session_id,
+    const uint8_t* pcm,
+    int32_t pcm_len,
+    int32_t sample_rate,
+    int32_t channels
+);
+
+typedef void (*nyadesk_file_cb)(
+    void* user_data,
+    uint64_t session_id,
+    const char* action,
+    const char* payload_json,
+    int32_t payload_len
+);
+
 int64_t nyadesk_start(
     char* config_json,
     void* user_data,
@@ -62,6 +79,28 @@ void nyadesk_notify_network_changed(int64_t handle);
 void nyadesk_set_role_active(int64_t handle, char* role, int32_t active);
 
 void nyadesk_notify_video_dropped(int64_t handle, uint8_t* header, int32_t length);
+
+void nyadesk_set_audio_callback(int64_t handle, nyadesk_audio_cb cb);
+
+void nyadesk_set_file_callback(int64_t handle, nyadesk_file_cb cb);
+
+int32_t nyadesk_file_send_begin(
+    int64_t handle,
+    char* transfer_id,
+    char* name,
+    uint64_t size,
+    char* sha256_hex
+);
+
+int32_t nyadesk_file_send_chunk(
+    int64_t handle,
+    uint8_t* data,
+    int32_t length
+);
+
+int32_t nyadesk_file_send_end(int64_t handle);
+
+int32_t nyadesk_file_send_cancel(int64_t handle);
 
 void nyadesk_free(void* ptr);
 

@@ -86,6 +86,19 @@ class CoordinateMapperTest {
     }
 
     @Test
+    fun zoomClampsBetweenOneAndTenTimes() {
+        val mapper = CoordinateMapper(minScale = 1f, maxScale = 10f)
+        mapper.setViewSize(1000f, 1000f)
+        mapper.setVideoSize(1000, 1000)
+
+        mapper.zoomAtFocus(50f, 500f, 500f)
+        assertEquals(10f, mapper.scale, 1e-4f)
+
+        mapper.zoomAtFocus(0.001f, 500f, 500f)
+        assertEquals(1f, mapper.scale, 1e-4f)
+    }
+
+    @Test
     fun panClampsWithinZoomedBoundsAndResetRestoresIdentity() {
         val mapper = CoordinateMapper(minScale = 1f, maxScale = 4f)
         mapper.setViewSize(1000f, 1000f)

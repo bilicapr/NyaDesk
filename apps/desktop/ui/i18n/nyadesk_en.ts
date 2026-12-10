@@ -156,6 +156,22 @@
             <translation>Volume</translation>
         </message>
         <message>
+            <source>静音</source>
+            <translation>Mute</translation>
+        </message>
+        <message>
+            <source>已开启远程声音</source>
+            <translation>Remote audio on</translation>
+        </message>
+        <message>
+            <source>已静音远程声音</source>
+            <translation>Remote audio muted</translation>
+        </message>
+        <message>
+            <source>开启或关闭远程声音</source>
+            <translation>Turn remote audio on or off</translation>
+        </message>
+        <message>
             <source>安全</source>
             <translation>Security</translation>
         </message>

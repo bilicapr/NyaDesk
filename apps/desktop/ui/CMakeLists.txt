@@ -8,6 +8,8 @@ add_executable(nyadesk-ui WIN32
     src/appstyle.cpp
     src/approvalpopup.cpp
     src/approvalpopup.h
+    src/audiooutput.cpp
+    src/audiooutput.h
     src/controlcenter.cpp
     src/controlcenter.h
     src/debuglog.cpp
@@ -100,7 +102,8 @@ if (WIN32)
     # explicitly (Qt6::OpenGL does not guarantee it on every Qt build).
     # dbghelp writes the crash minidump from the unhandled-exception filter.
     # gdi32 provides GetPixel for the frameless window's edge diagnostics.
-    target_link_libraries(nyadesk-ui PRIVATE opengl32 dwmapi dbghelp gdi32 "${NYADESK_CORE_IMPLIB}")
+    # winmm backs AudioOutput's waveOut playback (Qt has no Multimedia module).
+    target_link_libraries(nyadesk-ui PRIVATE opengl32 dwmapi dbghelp gdi32 winmm "${NYADESK_CORE_IMPLIB}")
     add_custom_command(TARGET nyadesk-ui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${NYADESK_CORE_LIBRARY}"

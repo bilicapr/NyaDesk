@@ -60,6 +60,14 @@ interface NetTransport {
 
     /** Zero-copy fast path accepting a pre-encoded 30-byte header + NAL access unit packet. */
     fun sendVideoFrameRaw(rawPacket: ByteArray): Boolean
+
+    /**
+     * Marks the local `ui`/`host` role active in the engine. The engine starts
+     * with the `ui` role active; the `host` role must be activated when screen
+     * sharing starts, otherwise incoming offers are rejected as "host
+     * unavailable" and the host-side session flow never runs.
+     */
+    fun setRoleActive(role: String, active: Boolean)
 }
 
 /**
@@ -122,4 +130,5 @@ class StubNetTransport : NetTransport {
     override suspend fun updateSettings(update: SettingsUpdate): Result<Unit> = unavailable()
     override fun sendInput(sessionId: String, event: InputEvent): Boolean = false
     override fun sendVideoFrameRaw(rawPacket: ByteArray): Boolean = false
+    override fun setRoleActive(role: String, active: Boolean) {}
 }

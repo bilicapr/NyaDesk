@@ -22,7 +22,9 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
   final _elapsed = Stopwatch();
   var _quality = SessionQuality();
   bool _immersive = false;
+  bool _pipImmersive = false;
   bool _pointerOpen = false;
+  bool _mouseBarOpen = false;
   bool _exiting = false;
   bool _changedOrientation = false;
   String _session = '';
@@ -50,8 +52,29 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
       _elapsed.stop();
     }
     if (!app.videoReady) _immersive = false;
+    // Picture-in-Picture shows a tiny window: hide every Flutter/overlay control so
+    // only the video surface remains.
+    if (app.inPip) {
+      _removeSheet();
+      _pointerOpen = false;
+      if (_mouseBarOpen) {
+        _mouseBarOpen = false;
+        unawaited(app.setMouseBar(false));
+      }
+      if (!_immersive) {
+        _immersive = true;
+        _pipImmersive = true;
+      }
+    } else if (_pipImmersive) {
+      _immersive = false;
+      _pipImmersive = false;
+    }
     if (sessionChanged || !app.hasControl || !app.videoReady) {
       _pointerOpen = false;
+      if (_mouseBarOpen) {
+        _mouseBarOpen = false;
+        unawaited(app.setMouseBar(false));
+      }
     }
 
     final panel = _panel;
@@ -79,6 +102,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
   void dispose() {
     app.removeListener(_sessionChanged);
     _removeSheet();
+    if (_mouseBarOpen) unawaited(app.setMouseBar(false));
     if (_session.isNotEmpty && app.sessionId == _session) {
       unawaited(app.releaseInputs());
     }
@@ -170,6 +194,15 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     if (_pointerOpen || (app.hasControl && app.videoReady)) {
       setState(() => _pointerOpen = !_pointerOpen);
     }
+  }
+
+  Future<void> _toggleMouseBar() async {
+    if (!app.hasControl || !app.videoReady) return;
+    final next = !_mouseBarOpen;
+    setState(() => _mouseBarOpen = next);
+    final applied = await app.setMouseBar(next);
+    if (!mounted || applied || _mouseBarOpen != next) return;
+    setState(() => _mouseBarOpen = !next);
   }
 
   Future<void> _rotate() async {
@@ -280,12 +313,18 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                       app: app,
                                       onClose: _togglePointer,
                                     ),
+                                  if (showControls && app.fileTransfer != null)
+                                    SessionFileTransferBanner(
+                                      transfer: app.fileTransfer!,
+                                    ),
                                   if (showControls && !rail)
                                     SessionControlBar(
                                       rail: false,
                                       app: app,
                                       openPanel: _openPanel,
                                       togglePointer: _togglePointer,
+                                      mouseBarVisible: _mouseBarOpen,
+                                      toggleMouseBar: () => unawaited(_toggleMouseBar()),
                                     ),
                                 ],
                               ),
@@ -296,6 +335,8 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                 app: app,
                                 openPanel: _openPanel,
                                 togglePointer: _togglePointer,
+                                mouseBarVisible: _mouseBarOpen,
+                                toggleMouseBar: () => unawaited(_toggleMouseBar()),
                               ),
                           ],
                         ),

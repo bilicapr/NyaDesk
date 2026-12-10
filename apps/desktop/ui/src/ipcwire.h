@@ -12,13 +12,19 @@ namespace IpcWire {
 constexpr quint8 Control = 1;
 constexpr quint8 Video = 2;
 constexpr quint8 Input = 3;
+constexpr quint8 Audio = 5;
 constexpr qsizetype headerSize = 5;
 constexpr quint32 maxFrame = 16u * 1024u * 1024u;
 constexpr quint32 maxControlPayload = 64u * 1024u;
+// Media audio payload: u64 session + u32 frame length + 16-byte audio header
+// + PCM. The 24 KiB PCM cap matches the Go MaxAudioFrame constant.
+constexpr quint32 maxAudioPcm = 24u * 1024u;
+constexpr quint32 maxAudioPayload = 8u + 4u + 16u + maxAudioPcm;
 
 inline bool validFrame(quint8 type, quint32 length) {
     return length > 0 && length <= maxFrame &&
-           ((type != Control && type != Input) || length - 1 <= maxControlPayload);
+           ((type != Control && type != Input) || length - 1 <= maxControlPayload) &&
+           (type != Audio || length - 1 <= maxAudioPayload);
 }
 
 inline bool send(QLocalSocket *socket, quint8 type, const QByteArray &payload) {

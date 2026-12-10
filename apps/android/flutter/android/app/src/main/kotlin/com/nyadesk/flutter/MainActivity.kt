@@ -2,23 +2,35 @@ package com.nyadesk.flutter
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Rational
 import android.view.KeyEvent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.nyadesk.android.NyaDeskApplication
+import com.nyadesk.android.controller.ControllerForegroundService
+import com.nyadesk.android.controller.PipWindowPolicy
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
+import kotlinx.coroutines.launch
 
 class MainActivity : FlutterFragmentActivity() {
     private var bridge: NyaDeskFlutterBridge? = null
     private var remoteViews: RemoteSurfaceViewFactory? = null
     private var capturePending = false
+    private var pendingAfterNotification: (() -> Unit)? = null
+    private var pendingFilePick: ((Uri?) -> Unit)? = null
+
+    // True between entering PiP and resuming full screen; destroying the Activity while
+    // this remains set means the user dismissed the PiP window (session must end).
+    private var pipDismissPending = false
 
     private val capture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         capturePending = false
@@ -30,7 +42,14 @@ class MainActivity : FlutterFragmentActivity() {
         }
     }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        launchCapture()
+        val action = pendingAfterNotification
+        pendingAfterNotification = null
+        action?.invoke()
+    }
+    private val openDocument = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val action = pendingFilePick
+        pendingFilePick = null
+        action?.invoke(uri)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -52,12 +71,26 @@ class MainActivity : FlutterFragmentActivity() {
     internal fun requestScreenCapture() {
         if (capturePending) return
         capturePending = true
+        withNotificationPermission { launchCapture() }
+    }
+
+    /**
+     * Asks for POST_NOTIFICATIONS before a controller session starts so the keep-alive
+     * notification (the only disconnect affordance while backgrounded) is visible on API 33+.
+     */
+    internal fun ensureNotificationPermission() {
+        if (pendingAfterNotification != null) return
+        withNotificationPermission { }
+    }
+
+    private fun withNotificationPermission(action: () -> Unit) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            pendingAfterNotification = action
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            launchCapture()
+            action()
         }
     }
 
@@ -68,9 +101,27 @@ class MainActivity : FlutterFragmentActivity() {
 
     internal fun openAccessibilitySettings() = startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
 
+    /** Opens the system document picker; null is delivered when the user backs out. */
+    internal fun pickFileForSending(onPicked: (Uri?) -> Unit) {
+        if (pendingFilePick != null) return
+        pendingFilePick = onPicked
+        runCatching { openDocument.launch(arrayOf("*/*")) }
+            .onFailure {
+                pendingFilePick = null
+                onPicked(null)
+            }
+    }
+
     override fun onPostResume() {
         super.onPostResume()
         bridge?.resume()
+        remoteViews?.resumeVideoSurface()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Resuming while still in PiP (e.g. after a lock screen) keeps the pending flag.
+        if (!isInPictureInPictureMode) pipDismissPending = false
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -80,7 +131,65 @@ class MainActivity : FlutterFragmentActivity() {
 
     override fun onStop() {
         bridge?.releaseInputs()
+        if (!isInPictureInPictureMode) {
+            if (pipDismissPending && isFinishing) {
+                // PiP was closed (not expanded); onDestroy may follow later.
+                pipDismissPending = false
+                endSessionFromPip()
+            } else if (!pipDismissPending) {
+                // A plain background stop releases the decoder surface while the
+                // foreground service keeps the session itself alive.
+                remoteViews?.suspendVideoSurface()
+            }
+        }
         super.onStop()
+    }
+
+    override fun onUserLeaveHint() {
+        enterPipIfPossible()
+        super.onUserLeaveHint()
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) pipDismissPending = true
+        bridge?.sendState()
+    }
+
+    override fun onDestroy() {
+        if (pipDismissPending && !isChangingConfigurations) {
+            // Closing the PiP window finishes the Activity without onResume: end the session.
+            endSessionFromPip()
+        }
+        super.onDestroy()
+    }
+
+    private fun enterPipIfPossible(): Boolean {
+        if (isInPictureInPictureMode) return false
+        val state = (application as NyaDeskApplication).container.controllerSessionManager.state.value
+        if (!PipWindowPolicy.canEnterPip(state)) return false
+        val (width, height) = PipWindowPolicy.aspectRatio(state.videoWidth, state.videoHeight)
+        val params = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(width, height))
+            .build()
+        // Set before the transition so an onStop() racing the PiP callback does not
+        // release the decoder surface.
+        pipDismissPending = true
+        val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+        if (!entered) pipDismissPending = false
+        return entered
+    }
+
+    private fun endSessionFromPip() {
+        val container = (application as NyaDeskApplication).container
+        // The Activity (and its ViewModel scope) is being destroyed; use the process scope.
+        container.appScope.launch {
+            runCatching { container.controllerSessionManager.disconnect() }
+            ControllerForegroundService.stop(container.appContext)
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

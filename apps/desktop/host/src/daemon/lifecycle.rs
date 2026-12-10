@@ -283,6 +283,7 @@ impl Host<'_> {
         ActiveSession {
             state,
             deadline: Instant::now() + Duration::from_secs(60),
+            audio_enabled: true,
             #[cfg(windows)]
             clock: Arc::new(crate::capture::Clock::default()),
             #[cfg(windows)]
@@ -299,6 +300,7 @@ impl Host<'_> {
             clipboard_sync: super::clipboard::ClipboardSync::default(),
             #[cfg(windows)]
             clipboard: ClipboardState::new(),
+            file_transfer: None,
         }
     }
 
@@ -433,6 +435,12 @@ impl Host<'_> {
             {
                 self.capture = CaptureWorker::start_unix(session, desktop, &self.active_queue);
             }
+            // System audio follows the same view session and defaults to enabled.
+            self.audio = Some(super::AudioWorker::start(
+                session.state.id,
+                session.audio_enabled,
+                self.audio_tx.clone(),
+            ));
         }
     }
 
@@ -452,6 +460,16 @@ impl Host<'_> {
             self.preparation = None;
         }
         let prev = self.session.take();
+        if let Some(session) = &prev
+            && let Some(transfer_id) = &session.file_transfer
+        {
+            self.files
+                .send(crate::file_transfer::Command::Cancel {
+                    session: session.state.id,
+                    transfer_id: Some(transfer_id.clone()),
+                })
+                .await;
+        }
         #[cfg(windows)]
         let lock_after = prev.as_ref().is_some_and(|session| {
             should_lock_after_disconnect(
@@ -510,6 +528,7 @@ mod video_tests {
         let cli = Cli::parse_from(["nyadesk-host"]);
         let (active_queue, _) = watch::channel(None);
         let (stats_tx, _) = mpsc::channel(1);
+        let (audio_tx, _) = mpsc::channel(1);
         let mut host = Host {
             cli: &cli,
             options: CaptureOptions {
@@ -523,9 +542,12 @@ mod video_tests {
             session: None,
             pending_offer: None,
             capture: None,
+            audio: None,
+            audio_tx,
             inputs: Default::default(),
             active_queue,
             stats_tx,
+            files: Default::default(),
         };
 
         for (id, codecs, expected) in [

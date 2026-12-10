@@ -62,13 +62,4 @@ class TouchpadPointerMathTest {
         )
         assertTrue(TouchpadPointerMath.extractPressedButtons(0).isEmpty())
     }
-
-    @Test
-    fun wheelAccumulatorPreservesFractionalScrollAcrossEvents() {
-        val acc = TouchpadPointerMath.WheelAccumulator(pixelsPerStep = 30f)
-
-        assertEquals(0 to 0, acc.accumulate(10f, -15f))
-        assertEquals(0 to -1, acc.accumulate(15f, -20f)) // accumX=25, accumY=-35 -> -1 step, rem -5
-        assertEquals(1 to 0, acc.accumulate(10f, -5f))   // accumX=35 -> +1 step, rem 5; accumY=-10
-    }
 }

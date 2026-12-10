@@ -2,12 +2,16 @@ package com.nyadesk.flutter
 
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
+import android.net.Uri
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.nyadesk.android.AppLanguage
+import com.nyadesk.android.controller.AudioPlayer
+import com.nyadesk.android.controller.DefaultControllerSessionManager
+import com.nyadesk.android.controller.FileTransferState
 import com.nyadesk.android.core.AppContainer
 import com.nyadesk.android.core.InputEvent
 import com.nyadesk.android.core.TouchInputMode
@@ -34,6 +38,7 @@ internal class NyaDeskFlutterBridge(
 ) : EventChannel.StreamHandler {
     private val vm = ViewModelProvider(activity, NyaDeskViewModel.factory(container))[NyaDeskViewModel::class.java]
     private val controller get() = vm.controllerSessionManager
+    private val fileTransfer get() = (controller as? DefaultControllerSessionManager)?.fileTransfer
     private val appearance = AppearancePreferences(activity.applicationContext)
     private val messenger = engine.dartExecutor.binaryMessenger
     private val methods = MethodChannel(messenger, "nyadesk/native")
@@ -44,6 +49,7 @@ internal class NyaDeskFlutterBridge(
     init {
         methods.setMethodCallHandler(::handle)
         states.setStreamHandler(this)
+        fileTransfer?.setListener(::onFileTransferState)
     }
 
     override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
@@ -73,7 +79,13 @@ internal class NyaDeskFlutterBridge(
         collecting = null
     }
 
-    private fun snapshot() = encodeState(vm.uiState.value, activity, BuildConfig.VERSION_NAME, appearance.mode.value)
+    private fun snapshot() = encodeState(
+        vm.uiState.value,
+        activity,
+        BuildConfig.VERSION_NAME,
+        appearance.mode.value,
+        activity.isInPictureInPictureMode,
+    )
 
     fun sendState() { sink?.success(mapOf("type" to "state", "state" to snapshot())) }
 
@@ -85,11 +97,14 @@ internal class NyaDeskFlutterBridge(
                     val target = call.required<String>("target")
                     require(classifyTargetInput(target) in setOf(TargetInputKind.DEVICE_ID, TargetInputKind.PAIRING_CODE))
                     if (!vm.uiState.value.isConnecting && !vm.controllerSessionManager.state.value.isActive) {
+                        // The keep-alive notification is the only disconnect affordance once backgrounded.
+                        activity.ensureNotificationPermission()
                         vm.connectRemote(target, call.required<String>("password"), call.required<Boolean>("viewOnly"))
                     }
                 }
                 "retry" -> if (!vm.uiState.value.isConnecting && !vm.controllerSessionManager.state.value.isActive) vm.retryLastConnection()
                 "disconnect" -> vm.disconnectController()
+                "setAudioMuted" -> AudioPlayer.shared().setMuted(call.required<Boolean>("enabled"))
                 "refreshStatus" -> vm.refreshDeviceInfo()
                 "refreshPairing" -> vm.refreshPairingCode()
                 "addFavorite" -> vm.addFavorite(call.required("target"), call.required("alias"))
@@ -137,6 +152,12 @@ internal class NyaDeskFlutterBridge(
                     result.success(remoteViews.scrollMouse(sessionId, direction))
                     return
                 }
+                "mouseBar" -> {
+                    val sessionId = call.required<String>("sessionId")
+                    val visible = call.required<Boolean>("visible")
+                    result.success(remoteViews.setMouseBar(sessionId, visible))
+                    return
+                }
                 "releaseInputs" -> releaseInputs(call.argument("sessionId"))
                 "forceIdr" -> {
                     val sessionId = sessionFor(call, control = true)
@@ -157,6 +178,24 @@ internal class NyaDeskFlutterBridge(
                         call.argument("fps"), call.argument("bitrateKbps"),
                         expectedSessionId = sessionId,
                     )
+                }
+                "clipboardSync" -> {
+                    if (sessionFor(call, control = true) == null) {
+                        result.error("PERMISSION_DENIED", "Control permission is required for clipboard sync", null)
+                        return
+                    }
+                    vm.setClipboardSync(call.required<Boolean>("enabled"))
+                }
+                "pickAndSendFile" -> {
+                    if (sessionFor(call, control = true) == null) {
+                        result.error("PERMISSION_DENIED", "Control permission is required to send files", null)
+                        return
+                    }
+                    if (fileTransfer == null) {
+                        result.error("UNAVAILABLE", "File transfer is not supported by this transport", null)
+                        return
+                    }
+                    activity.pickFileForSending { uri -> uri?.let(::sendFile) }
                 }
                 "updateSetting" -> vm.updateSettingsForm { applySetting(it, call.required("key"), call.required("value")) }
                 "theme" -> {
@@ -187,6 +226,30 @@ internal class NyaDeskFlutterBridge(
         controller.releaseAllInputs(sessionId)
     }
 
+    private fun sendFile(uri: Uri) {
+        val state = controller.state.value
+        if (!state.canControl || state.sessionId == null) {
+            onFileTransferState(FileTransferState("error", 0, 0, "The remote session is no longer available"))
+            return
+        }
+        fileTransfer?.send(uri)
+    }
+
+    private fun onFileTransferState(state: FileTransferState) {
+        activity.runOnUiThread {
+            if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+            methods.invokeMethod(
+                "fileTransferState",
+                mapOf(
+                    "phase" to state.phase,
+                    "sent" to state.sent,
+                    "total" to state.total,
+                    "message" to state.message,
+                ),
+            )
+        }
+    }
+
     fun resume() {
         val manager = activity.getSystemService(AccessibilityManager::class.java)
         val enabled = manager.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK).any {
@@ -200,6 +263,7 @@ internal class NyaDeskFlutterBridge(
 
     fun close() {
         releaseInputs()
+        fileTransfer?.setListener(null)
         onCancel(null)
         methods.setMethodCallHandler(null)
         states.setStreamHandler(null)

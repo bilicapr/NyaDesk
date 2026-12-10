@@ -15,6 +15,7 @@
 
 class NetClient;
 class RemoteView;
+class QAction;
 class QLabel;
 class QPushButton;
 class QTabBar;
@@ -66,6 +67,8 @@ private:
     void updateSignalIndicator();
     void updatePerfPill();
     void updateMuteIcon();
+    void updateAudioButton();
+    void applyAudioMute(bool muted);
     void updateFloatingBarVisibility();
     void showToast(const QString &message);
     void sendControl(const QJsonObject &params);
@@ -92,6 +95,8 @@ private:
     QLabel *m_signalBars = nullptr;
     QLabel *m_perfPill = nullptr;
     QLabel *m_duration = nullptr;
+    QAction *m_audioAction = nullptr;
+    QPushButton *m_audioButton = nullptr;
     QPushButton *m_muteButton = nullptr;
     QPushButton *m_debugButton = nullptr;
     QPushButton *m_controlCenterButton = nullptr;

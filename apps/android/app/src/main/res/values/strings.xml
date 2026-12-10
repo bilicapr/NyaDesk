@@ -172,6 +172,12 @@
     <string name="host_notification_title">NyaDesk Remote Assistance Active</string>
     <string name="host_notification_text">This device is ready to share its screen with authorized controllers.</string>
     <string name="host_notification_stop">Stop Sharing</string>
+    <string name="controller_notification_channel_name">Remote Session</string>
+    <string name="controller_notification_channel_desc">Keeps an active NyaDesk remote session connected while the app is in the background.</string>
+    <string name="controller_notification_title">NyaDesk Remote Session</string>
+    <string name="controller_notification_text">Keeping the remote session connected in the background.</string>
+    <string name="controller_notification_connected">Connected to %1$s</string>
+    <string name="controller_notification_disconnect">Disconnect</string>
     <string name="notification_viewers">Screen sharing · Viewers: %1$d</string>
     <string name="favorites_recents">Favorites and recent devices</string>
     <string name="favorite">Add to favorites</string>

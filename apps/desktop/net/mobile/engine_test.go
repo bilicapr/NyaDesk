@@ -35,6 +35,21 @@ type testRecorder struct {
 	events chan testEvent
 	videos chan []byte
 	inputs chan map[string]any
+	audios chan testAudio
+	files  chan testFile
+}
+
+type testAudio struct {
+	sessionID  uint64
+	pcm        []byte
+	sampleRate int
+	channels   int
+}
+
+type testFile struct {
+	sessionID uint64
+	action    string
+	payload   map[string]any
 }
 
 func newTestRecorder() *testRecorder {
@@ -42,6 +57,8 @@ func newTestRecorder() *testRecorder {
 		events: make(chan testEvent, 128),
 		videos: make(chan []byte, 32),
 		inputs: make(chan map[string]any, 64),
+		audios: make(chan testAudio, 32),
+		files:  make(chan testFile, 32),
 	}
 }
 
@@ -60,6 +77,21 @@ func (r *testRecorder) OnInputEvent(eventJSON []byte) {
 	var m map[string]any
 	_ = json.Unmarshal(eventJSON, &m)
 	r.inputs <- m
+}
+
+func (r *testRecorder) OnAudio(sessionID uint64, pcm []byte, sampleRate, channels int) {
+	r.audios <- testAudio{
+		sessionID:  sessionID,
+		pcm:        append([]byte(nil), pcm...),
+		sampleRate: sampleRate,
+		channels:   channels,
+	}
+}
+
+func (r *testRecorder) OnFileEvent(sessionID uint64, action string, payloadJSON []byte) {
+	var m map[string]any
+	_ = json.Unmarshal(payloadJSON, &m)
+	r.files <- testFile{sessionID: sessionID, action: action, payload: m}
 }
 
 func (r *testRecorder) waitEvent(t *testing.T, timeout time.Duration, pred func(testEvent) bool) testEvent {

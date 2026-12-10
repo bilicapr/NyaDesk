@@ -21,6 +21,11 @@ class _NyaHomeShellState extends State<NyaHomeShell> {
   @override
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
+    void openSettings() => Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => Scaffold(body: SettingsPage(app: app)),
+      ),
+    );
     final tabs = <_HomeTab, (Widget, NavigationDestination)>{
       _HomeTab.devices: (
         DevicesPage(
@@ -43,7 +48,7 @@ class _NyaHomeShellState extends State<NyaHomeShell> {
           ),
         ),
       _HomeTab.assist: (
-        AssistPage(app: app),
+        AssistPage(app: app, onSettings: openSettings),
         NavigationDestination(
           icon: const Icon(Icons.support_agent_outlined),
           selectedIcon: const Icon(Icons.support_agent),
@@ -54,11 +59,7 @@ class _NyaHomeShellState extends State<NyaHomeShell> {
         MePage(
           app: app,
           onDevices: () => setState(() => tab = _HomeTab.devices),
-          onSettings: () => Navigator.of(context).push(
-            MaterialPageRoute<void>(
-              builder: (_) => Scaffold(body: SettingsPage(app: app)),
-            ),
-          ),
+          onSettings: openSettings,
         ),
         NavigationDestination(
           icon: const Icon(Icons.person_outline),

@@ -67,6 +67,29 @@ func (p *peer) send(kind byte, data []byte) bool {
 	}
 }
 
+// sendReliable queues a frame that must not be lost to a transient full queue
+// (file transfer chunks). It waits up to timeout for the writer to drain one
+// slot; the writer's own 5s write deadline still reaps dead pipes.
+func (p *peer) sendReliable(kind byte, data []byte, timeout time.Duration) bool {
+	select {
+	case <-p.done:
+		return false
+	case p.queue <- frame{kind, data}:
+		return true
+	default:
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+		return false
+	case <-timer.C:
+		return false
+	case p.queue <- frame{kind, data}:
+		return true
+	}
+}
+
 func (p *peer) sendCoalesced(data []byte) bool {
 	select {
 	case <-p.done:

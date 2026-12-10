@@ -2,6 +2,7 @@
 #include "preferences.h"
 #include "remoteviewwindow.h"
 
+#include <QAction>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QColor>
@@ -172,7 +173,28 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     if (auto *tb = findChild<QWidget *>(QStringLiteral("titleBar")))
         tb->setProperty("remote", true);
 
-    // --- Top bar right actions: quick mute icon + debug + "控制中心" pill ---
+    // --- Top bar right actions: remote-audio switch + quick mute icon + debug + "控制中心" pill ---
+    m_audioAction = new QAction(this);
+    m_audioAction->setCheckable(true);
+    m_audioAction->setChecked(!m_state.muted);
+    connect(m_audioAction, &QAction::toggled, this, [this](bool enabled) {
+        applyAudioMute(!enabled);
+        showToast(enabled ? I18n::tr("已开启远程声音") : I18n::tr("已静音远程声音"));
+    });
+
+    m_audioButton = new QPushButton(this);
+    m_audioButton->setObjectName(QStringLiteral("controlCenterBtn"));
+    m_audioButton->setCheckable(true);
+    m_audioButton->setIconSize(QSize(14, 14));
+    m_audioButton->setCursor(Qt::PointingHandCursor);
+    m_audioButton->setFixedHeight(28);
+    m_audioButton->setFocusPolicy(Qt::NoFocus);
+    I18n::bind(m_audioButton, &QWidget::setToolTip,
+               QT_TRANSLATE_NOOP("NyaDesk", "开启或关闭远程声音"));
+    connect(m_audioButton, &QPushButton::clicked, m_audioAction, &QAction::toggle);
+    addTitleAction(m_audioButton);
+    updateAudioButton();
+
     m_muteButton = new QPushButton(this);
     m_muteButton->setObjectName(QStringLiteral("titleIconBtn"));
     m_muteButton->setFixedSize(28, 28);
@@ -182,10 +204,9 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     I18n::bind(m_muteButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "切换静音"));
     updateMuteIcon();
     connect(m_muteButton, &QPushButton::clicked, this, [this] {
-        m_state.muted = !m_state.muted;
-        updateMuteIcon();
+        applyAudioMute(!m_state.muted);
         m_menu->setState(m_state);
-        showToast(m_state.muted ? I18n::tr("已静音") : I18n::tr("已取消静音"));
+        showToast(m_state.muted ? I18n::tr("已静音远程声音") : I18n::tr("已开启远程声音"));
     });
     addTitleAction(m_muteButton);
 
@@ -271,8 +292,9 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
             &RemoteViewWindow::applyMiniOpacity);
     connect(m_menu, &ControlCenterMenu::volumeChanged, this, [this](int vol, bool muted) {
         m_state.volume = vol;
-        m_state.muted = muted;
-        updateMuteIcon();
+        // Do not call setState here: rebuilding the menu while the volume
+        // slider is being dragged would destroy the slider under the cursor.
+        applyAudioMute(muted);
     });
     connect(m_menu, &ControlCenterMenu::lockOnDisconnectToggled, this, [this](bool enabled) {
         if (!hasEffectiveControl()) {
@@ -552,6 +574,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     }
 
     setPermission(true, false);
+    if (m_net)
+        m_net->setAudioMuted(m_state.muted);
     m_menu->setState(m_state);
     m_view->setFocus();
 
@@ -562,6 +586,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     I18n::update(this, [this] {
         rebuildScreenTabs();
         updateSignalIndicator();
+        updateMuteIcon();
+        updateAudioButton();
         m_floatingBar->adjustSize();
         if (m_disconnectBanner->isVisible()) {
             m_disconnectBanner->adjustSize();
@@ -892,6 +918,35 @@ void RemoteViewWindow::updateMuteIcon() {
     m_muteButton->setIcon(Icons::icon(
         m_state.muted ? QStringLiteral("volume-off") : QStringLiteral("volume-on"),
         QColor(0x4e, 0x59, 0x69), 15));
+}
+
+void RemoteViewWindow::updateAudioButton() {
+    if (!m_audioButton)
+        return;
+    const bool enabled = !m_state.muted;
+    // The caption follows the state: 声音 when audible, 静音 when muted.
+    const QString text = enabled ? I18n::tr("声音") : I18n::tr("静音");
+    {
+        const QSignalBlocker actionBlocker(m_audioAction);
+        if (m_audioAction) {
+            m_audioAction->setChecked(enabled);
+            m_audioAction->setText(text);
+        }
+    }
+    const QSignalBlocker buttonBlocker(m_audioButton);
+    m_audioButton->setChecked(enabled);
+    m_audioButton->setText(text);
+    m_audioButton->setIcon(Icons::icon(
+        enabled ? QStringLiteral("volume-on") : QStringLiteral("volume-off"),
+        QColor(0x1f, 0x23, 0x29), 14));
+}
+
+void RemoteViewWindow::applyAudioMute(bool muted) {
+    m_state.muted = muted;
+    if (m_net)
+        m_net->setAudioMuted(muted);
+    updateMuteIcon();
+    updateAudioButton();
 }
 
 bool RemoteViewWindow::canSyncClipboard() const {

@@ -25,6 +25,8 @@ data class ControllerSessionState(
     val decodeFps: Float = 0f,
     val codecName: String = "H.264",
     val touchMode: TouchInputMode = TouchInputMode.DIRECT_TOUCH,
+    /** User preference; clipboard traffic is only exchanged while [canControl]. */
+    val clipboardSyncEnabled: Boolean = true,
     val errorMessage: String? = null,
     val recoverable: Boolean = false,
     val videoReady: Boolean = false,
@@ -70,7 +72,20 @@ interface ControllerSessionManager {
 
     fun attachSurface(surface: Surface, expectedSessionId: String? = null): Boolean
     fun detachSurface(expectedSessionId: String? = null)
+
+    /**
+     * Detaches only when [surface] is the one currently attached. Activity/engine
+     * recreation can dispose a stale platform view after a newer surface is bound;
+     * the stale view must not tear the new surface down.
+     */
+    fun detachSurfaceIfCurrent(surface: Surface, expectedSessionId: String? = null) {
+        detachSurface(expectedSessionId)
+    }
+
     fun setTouchMode(mode: TouchInputMode, expectedSessionId: String? = null)
+
+    /** Toggles text clipboard mirroring with the remote host (requires control permission). */
+    fun setClipboardSync(enabled: Boolean)
 
     fun sendInput(event: InputEvent, expectedSessionId: String? = null)
     fun sendText(text: String, expectedSessionId: String? = null)
@@ -145,6 +160,10 @@ class StubControllerSessionManager : ControllerSessionManager {
     override fun detachSurface(expectedSessionId: String?) {}
     override fun setTouchMode(mode: TouchInputMode, expectedSessionId: String?) {
         _state.value = _state.value.copy(touchMode = mode)
+    }
+
+    override fun setClipboardSync(enabled: Boolean) {
+        _state.value = _state.value.copy(clipboardSyncEnabled = enabled)
     }
 
     override fun sendInput(event: InputEvent, expectedSessionId: String?) {}

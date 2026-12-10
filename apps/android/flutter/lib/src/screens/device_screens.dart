@@ -1,13 +1,15 @@
 import 'package:flutter/material.dart';
 
+import '../domain/connect_error.dart';
 import '../domain/connection_target.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
 import '../widgets/components.dart';
 
 class AssistPage extends StatefulWidget {
-  const AssistPage({super.key, required this.app});
+  const AssistPage({super.key, required this.app, this.onSettings});
   final NyaApp app;
+  final VoidCallback? onSettings;
   @override
   State<AssistPage> createState() => _AssistPageState();
 }
@@ -44,7 +46,11 @@ class _AssistPageState extends State<AssistPage> {
   }
 
   Future<void> _connect() async {
-    if (app.connecting || ConnectionTarget.parse(target.text) == null) return;
+    if (app.connecting ||
+        app.serverNeedsSetup ||
+        ConnectionTarget.parse(target.text) == null) {
+      return;
+    }
     focus.unfocus();
     await app.connect(target.text, password.text, viewOnly);
   }
@@ -54,45 +60,70 @@ class _AssistPageState extends State<AssistPage> {
     final t = NyaStrings(Localizations.localeOf(context));
     return AnimatedBuilder(
       animation: app,
-      builder: (context, _) => PageFrame(
-        title: t.text('remoteAssist'),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: Center(
-              child: StatusPill(
-                online: app.online,
-                connecting: app.engineRunning,
+      builder: (context, _) {
+        final recents =
+            app.recents.where((r) => r.lastUsed > 0).toList()
+              ..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+        final connectError = '${app.controller['error'] ?? ''}'.trim();
+        return PageFrame(
+          title: t.text('remoteAssist'),
+          actions: [
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Center(
+                child: StatusPill(
+                  online: app.online,
+                  connecting: app.engineRunning,
+                ),
               ),
             ),
-          ),
-          IconButton(
-            onPressed: app.refresh,
-            tooltip: t.text('refreshStatus'),
-            icon: const Icon(Icons.refresh),
-          ),
-        ],
-        children: [
-          NyaCard(
-            title: t.text('peer'),
-            icon: Icons.bolt,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (!app.online && app.statusError.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      app.statusError,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
+            if (widget.onSettings != null)
+              IconButton(
+                onPressed: widget.onSettings,
+                tooltip: t.text('settings'),
+                icon: const Icon(Icons.settings_outlined),
+              ),
+            IconButton(
+              onPressed: app.refresh,
+              tooltip: t.text('refreshStatus'),
+              icon: const Icon(Icons.refresh),
+            ),
+          ],
+          children: [
+            NyaCard(
+              title: t.text('peer'),
+              icon: Icons.bolt,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (app.serverNeedsSetup)
+                    _ServerSetupNotice(onSettings: widget.onSettings),
+                  if (app.sessionEnded && connectError.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        connectErrorText(t, connectError),
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
                       ),
                     ),
+                  if (!app.online &&
+                      !app.serverNeedsSetup &&
+                      app.statusError.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Text(
+                        connectErrorText(t, app.statusError),
+                        style: TextStyle(
+                          color: Theme.of(context).colorScheme.error,
+                        ),
+                      ),
+                    ),
+                  Text(
+                    t.text('peerHint'),
+                    style: Theme.of(context).textTheme.bodySmall,
                   ),
-                Text(
-                  t.text('peerHint'),
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
                 const SizedBox(height: 14),
                 TextField(
                   controller: target,
@@ -171,6 +202,7 @@ class _AssistPageState extends State<AssistPage> {
                   child: FilledButton.icon(
                     onPressed:
                         app.connecting ||
+                            app.serverNeedsSetup ||
                             ConnectionTarget.parse(target.text) == null
                         ? null
                         : _connect,
@@ -187,16 +219,25 @@ class _AssistPageState extends State<AssistPage> {
                     ),
                   ),
                 ),
+                if (app.connecting) ...[
+                  ConnectProgress(app: app),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton(
+                      onPressed: app.disconnect,
+                      child: Text(t.text('cancel')),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
-          if (app.recents.any((r) => r.lastUsed > 0))
+          if (recents.isNotEmpty)
             NyaCard(
               title: t.text('recent'),
               icon: Icons.history,
               child: Column(
-                children: app.recents
-                    .where((r) => r.lastUsed > 0)
+                children: recents
                     .take(5)
                     .map(
                       (r) => DeviceRow(
@@ -241,6 +282,67 @@ class _AssistPageState extends State<AssistPage> {
               ],
             ),
           ),
+        ],
+      );
+      },
+    );
+  }
+}
+
+class _ServerSetupNotice extends StatelessWidget {
+  const _ServerSetupNotice({this.onSettings});
+  final VoidCallback? onSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.dns_outlined,
+                size: 20,
+                color: scheme.onErrorContainer,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  t.text('serverSetupTitle'),
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: scheme.onErrorContainer,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            t.text('serverSetupHint'),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: scheme.onErrorContainer,
+            ),
+          ),
+          if (onSettings != null)
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton.icon(
+                onPressed: onSettings,
+                icon: const Icon(Icons.settings_outlined),
+                label: Text(t.text('openSettings')),
+              ),
+            ),
         ],
       ),
     );

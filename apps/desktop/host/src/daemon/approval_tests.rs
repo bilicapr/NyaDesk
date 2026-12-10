@@ -1,9 +1,13 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use clap::Parser;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, watch};
 
+use crate::file_transfer;
 use crate::input::{Event, InputState};
 use crate::ipc::{self, CONTROL, INPUT};
 use crate::session::{Permission, RemoteState};
@@ -14,6 +18,7 @@ use super::Host;
 fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
     let (active_queue, _queue_rx) = watch::channel(None);
     let (stats_tx, _stats_rx) = mpsc::channel(8);
+    let (audio_tx, _audio_rx) = mpsc::channel(1);
     Host {
         cli,
         options: CaptureOptions {
@@ -27,9 +32,12 @@ fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
         session: None,
         pending_offer: None,
         capture: None,
+        audio: None,
+        audio_tx,
         inputs: InputState::default(),
         active_queue,
         stats_tx,
+        files: Default::default(),
     }
 }
 
@@ -527,4 +535,141 @@ async fn parses_float_net_feedback_and_updates_channel() {
     assert_eq!(got.video_queue_len, 2);
     assert_eq!(got.dropped, 3);
     assert!(!got.congested);
+}
+
+fn file_transfer_root() -> std::path::PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let root = std::env::temp_dir().join(format!(
+        "nyadesk-host-file-transfer-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+async fn next_control(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> Value {
+    let (kind, frame) = tokio::time::timeout(Duration::from_secs(5), ipc::read_frame(reader))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind, CONTROL);
+    serde_json::from_slice(&frame).unwrap()
+}
+
+async fn next_file_event(events: &mut mpsc::Receiver<file_transfer::Event>) -> file_transfer::Event {
+    tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("file transfer worker went silent")
+        .expect("file transfer worker stopped")
+}
+
+#[tokio::test]
+async fn file_send_is_auto_accepted_and_reports_the_saved_name() {
+    let cli = Cli::try_parse_from(["nyadesk-host"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+
+    let offer = offer_event("700", true, false);
+    host.control_message(&mut writer, &offer).await.unwrap();
+    let accept = next_control(&mut reader).await;
+    assert_eq!(accept["method"], "session.accept");
+
+    let active = host.session.as_mut().expect("session active");
+    assert!(active.state.accept_reply(true));
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(active.state.effective().control);
+
+    let root = file_transfer_root();
+    let (files, mut events, worker) = file_transfer::spawn_in(root.clone());
+    host.files = files;
+
+    let content = b"hello from the sender";
+    let mut hasher = Sha256::new();
+    hasher.update(content);
+    let sha256: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let file_send = serde_json::to_vec(&json!({
+        "event": "session.control",
+        "data": {
+            "session_id": "700",
+            "action": "file_send",
+            "transfer_id": "tx-1",
+            "name": "../报告.txt",
+            "size": content.len(),
+            "sha256": sha256,
+        }
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &file_send).await.unwrap();
+    assert_eq!(
+        host.session.as_ref().unwrap().file_transfer.as_deref(),
+        Some("tx-1")
+    );
+
+    // A second request while the first is in flight is rejected immediately.
+    let duplicate = serde_json::to_vec(&json!({
+        "event": "session.control",
+        "data": {
+            "session_id": "700",
+            "action": "file_send",
+            "transfer_id": "tx-2",
+            "name": "other.bin",
+            "size": 1,
+            "sha256": "0".repeat(64),
+        }
+    }))
+    .unwrap();
+    host.control_message(&mut writer, &duplicate).await.unwrap();
+    let rejected = next_control(&mut reader).await;
+    assert_eq!(rejected["params"]["action"], "file_reject");
+    assert_eq!(rejected["params"]["transfer_id"], "tx-2");
+
+    let event = next_file_event(&mut events).await;
+    host.handle_file_event(&mut writer, event).await.unwrap();
+    let accepted = next_control(&mut reader).await;
+    assert_eq!(accepted["method"], "session.control");
+    assert_eq!(accepted["params"]["action"], "file_accept");
+    assert_eq!(accepted["params"]["transfer_id"], "tx-1");
+
+    host.files
+        .send(file_transfer::Command::Data {
+            session: 700,
+            chunk: content.to_vec(),
+        })
+        .await;
+    host.files
+        .send(file_transfer::Command::Eof { session: 700 })
+        .await;
+    let event = next_file_event(&mut events).await;
+    host.handle_file_event(&mut writer, event).await.unwrap();
+    let done = next_control(&mut reader).await;
+    assert_eq!(done["params"]["action"], "file_done");
+    assert_eq!(done["params"]["ok"], true);
+    assert_eq!(done["params"]["saved_name"], "报告.txt");
+    assert_eq!(
+        std::fs::read(root.join("NyaDesk").join("报告.txt")).unwrap(),
+        content
+    );
+    assert!(
+        host.session
+            .as_ref()
+            .unwrap()
+            .file_transfer
+            .is_none()
+    );
+
+    host.teardown().await;
+    drop(host);
+    drop(events);
+    let _ = worker.await;
+    let _ = std::fs::remove_dir_all(&root);
 }
