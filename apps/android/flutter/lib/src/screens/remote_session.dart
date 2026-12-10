@@ -19,7 +19,9 @@ class RemoteSessionPage extends StatefulWidget {
 }
 
 class _RemoteSessionPageState extends State<RemoteSessionPage> {
+  static const _autoHideDelay = Duration(seconds: 4);
   final _elapsed = Stopwatch();
+  Timer? _hideTimer;
   var _quality = SessionQuality();
   bool _immersive = false;
   bool _pipImmersive = false;
@@ -27,6 +29,8 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
   bool _mouseBarOpen = false;
   bool _exiting = false;
   bool _changedOrientation = false;
+  bool _autoHideReady = false;
+  bool _disposing = false;
   String _session = '';
   SessionPanel? _panel;
   ModalBottomSheetRoute<void>? _sheet;
@@ -37,6 +41,38 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     super.initState();
     app.addListener(_sessionChanged);
     _sessionChanged();
+    // Android controllers start in auto-rotate so the system picks the
+    // landscape side; iOS keeps its portrait-only flow.
+    if (!app.isIOS && !app.inPip) {
+      _changedOrientation = true;
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]),
+      );
+    }
+  }
+
+  void _restartHideTimer() {
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    if (!mounted || _disposing || _immersive || _panel != null || !_autoHideReady) return;
+    _hideTimer = Timer(_autoHideDelay, () {
+      _hideTimer = null;
+      if (!mounted || _disposing || _immersive || _panel != null || !_autoHideReady) return;
+      setState(() => _immersive = true);
+    });
+  }
+
+  void _showControls() {
+    setState(() => _immersive = false);
+    _restartHideTimer();
+  }
+
+  void _hideControls() {
+    _hideTimer?.cancel();
+    setState(() => _immersive = true);
   }
 
   void _sessionChanged() {
@@ -85,6 +121,17 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
             (panel.needsInput && (!app.hasControl || !app.videoReady)))) {
       _removeSheet();
     }
+
+    final autoHideReady = app.videoReady && !app.inPip;
+    if (autoHideReady != _autoHideReady) {
+      _autoHideReady = autoHideReady;
+      if (autoHideReady && !_immersive) {
+        _restartHideTimer();
+      } else {
+        _hideTimer?.cancel();
+        _hideTimer = null;
+      }
+    }
   }
 
   void _removeSheet() {
@@ -96,10 +143,13 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
       if (sheet.isActive) sheet.navigator?.removeRoute(sheet);
     });
     WidgetsBinding.instance.ensureVisualUpdate();
+    if (mounted) _restartHideTimer();
   }
 
   @override
   void dispose() {
+    _disposing = true;
+    _hideTimer?.cancel();
     app.removeListener(_sessionChanged);
     _removeSheet();
     if (_mouseBarOpen) unawaited(app.setMouseBar(false));
@@ -146,6 +196,8 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
 
   void _openPanel(SessionPanel panel) {
     if (_sheet?.isActive == true) return;
+    _hideTimer?.cancel();
+    _hideTimer = null;
     final t = NyaStrings(Localizations.localeOf(context));
     final navigator = Navigator.of(context);
     final sheet = ModalBottomSheetRoute<void>(
@@ -186,11 +238,13 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
           _sheet = null;
           _panel = null;
         }
+        _restartHideTimer();
       }),
     );
   }
 
   void _togglePointer() {
+    _restartHideTimer();
     if (_pointerOpen || (app.hasControl && app.videoReady)) {
       setState(() => _pointerOpen = !_pointerOpen);
     }
@@ -198,6 +252,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
 
   Future<void> _toggleMouseBar() async {
     if (!app.hasControl || !app.videoReady) return;
+    _restartHideTimer();
     final next = !_mouseBarOpen;
     setState(() => _mouseBarOpen = next);
     final applied = await app.setMouseBar(next);
@@ -205,7 +260,13 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     setState(() => _mouseBarOpen = !next);
   }
 
+  Future<void> _exitPrivacyScreen() async {
+    _restartHideTimer();
+    await app.monitorPower(false);
+  }
+
   Future<void> _rotate() async {
+    _restartHideTimer();
     final portrait = MediaQuery.orientationOf(context) == Orientation.portrait;
     _removeSheet();
     _changedOrientation = true;
@@ -258,10 +319,16 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                               ? sessionMetric(controller['rtt'])
                               : null,
                           onExit: _exit,
-                          onDetails: () => _openPanel(SessionPanel.details),
-                          onHide: stage.showingVideo
-                              ? () => setState(() => _immersive = true)
-                              : null,
+                          onDetails: () {
+                            _restartHideTimer();
+                            _openPanel(SessionPanel.details);
+                          },
+                          onHide: stage.showingVideo ? _hideControls : null,
+                        ),
+                      if (app.privacyScreenOn && app.canView)
+                        SessionPrivacyBanner(
+                          onExit: () => unawaited(_exitPrivacyScreen()),
+                          onInteraction: _restartHideTimer,
                         ),
                       Expanded(
                         key: const ValueKey('remote-canvas'),
@@ -292,16 +359,14 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                             bottom: 10,
                                             child: IconButton.filledTonal(
                                               tooltip: t.text('expandTools'),
-                                              onPressed: () => setState(
-                                                () => _immersive = false,
-                                              ),
+                                              onPressed: _showControls,
                                               constraints:
                                                   const BoxConstraints.tightFor(
                                                     width: 48,
                                                     height: 48,
                                                   ),
                                               icon: const Icon(
-                                                Icons.fullscreen_exit,
+                                                Icons.handyman_outlined,
                                               ),
                                             ),
                                           ),
@@ -309,9 +374,13 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                     ),
                                   ),
                                   if (showControls && _pointerOpen)
-                                    SessionPointerControls(
-                                      app: app,
-                                      onClose: _togglePointer,
+                                    Listener(
+                                      onPointerDown: (_) =>
+                                          _restartHideTimer(),
+                                      child: SessionPointerControls(
+                                        app: app,
+                                        onClose: _togglePointer,
+                                      ),
                                     ),
                                   if (showControls && app.fileTransfer != null)
                                     SessionFileTransferBanner(
@@ -325,6 +394,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                       togglePointer: _togglePointer,
                                       mouseBarVisible: _mouseBarOpen,
                                       toggleMouseBar: () => unawaited(_toggleMouseBar()),
+                                      onInteraction: _restartHideTimer,
                                     ),
                                 ],
                               ),
@@ -337,6 +407,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                 togglePointer: _togglePointer,
                                 mouseBarVisible: _mouseBarOpen,
                                 toggleMouseBar: () => unawaited(_toggleMouseBar()),
+                                onInteraction: _restartHideTimer,
                               ),
                           ],
                         ),

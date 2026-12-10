@@ -339,6 +339,7 @@ class GoNetTransport internal constructor(
                 screen = action.screen,
                 text = action.text,
                 enabled = action.enabled,
+                off = action.off,
             ),
         )
         return callRpcUnit("", "session.control", params)
@@ -605,6 +606,7 @@ class GoNetTransport internal constructor(
         val screen: Int? = null,
         val text: String? = null,
         val enabled: Boolean? = null,
+        val off: Boolean? = null,
     )
 
     companion object {

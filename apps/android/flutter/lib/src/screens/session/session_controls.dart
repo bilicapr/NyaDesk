@@ -29,6 +29,7 @@ class SessionControlBar extends StatelessWidget {
     required this.togglePointer,
     required this.mouseBarVisible,
     required this.toggleMouseBar,
+    this.onInteraction,
   });
 
   final bool rail;
@@ -37,6 +38,7 @@ class SessionControlBar extends StatelessWidget {
   final VoidCallback togglePointer;
   final bool mouseBarVisible;
   final VoidCallback toggleMouseBar;
+  final VoidCallback? onInteraction;
 
   @override
   Widget build(BuildContext context) {
@@ -75,6 +77,14 @@ class SessionControlBar extends StatelessWidget {
           label: t.text('sendFile'),
           onTap: () => unawaited(app.pickAndSendFile()),
         ),
+      if (app.hasControl)
+        _ControlButton(
+          icon: app.privacyScreenOn
+              ? Icons.desktop_access_disabled
+              : Icons.desktop_access_disabled_outlined,
+          label: t.text('privacyScreen'),
+          onTap: () => unawaited(app.monitorPower(!app.privacyScreenOn)),
+        ),
       if (app.hasControl && !app.isIOS)
         _ControlButton(
           icon: app.clipboardSync
@@ -99,27 +109,30 @@ class SessionControlBar extends StatelessWidget {
         onTap: () => openPanel(SessionPanel.display),
       ),
     ];
-    return Material(
-      color: scheme.surface,
-      child: rail
-          ? SizedBox(
-              width: 92,
-              child: Align(
-                alignment: Alignment.center,
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Column(children: actions),
+    return Listener(
+      onPointerDown: (_) => onInteraction?.call(),
+      child: Material(
+        color: scheme.surface,
+        child: rail
+            ? SizedBox(
+                width: 92,
+                child: Align(
+                  alignment: Alignment.center,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.symmetric(vertical: 4),
+                    child: Column(children: actions),
+                  ),
+                ),
+              )
+            : Padding(
+                padding: const EdgeInsets.fromLTRB(4, 4, 4, 2),
+                child: Row(
+                  children: [
+                    for (final action in actions) Expanded(child: action),
+                  ],
                 ),
               ),
-            )
-          : Padding(
-              padding: const EdgeInsets.fromLTRB(4, 4, 4, 2),
-              child: Row(
-                children: [
-                  for (final action in actions) Expanded(child: action),
-                ],
-              ),
-            ),
+      ),
     );
   }
 }
@@ -263,6 +276,51 @@ class SessionFileTransferBanner extends StatelessWidget {
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class SessionPrivacyBanner extends StatelessWidget {
+  const SessionPrivacyBanner({
+    super.key,
+    required this.onExit,
+    this.onInteraction,
+  });
+
+  final VoidCallback onExit;
+  final VoidCallback? onInteraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final foreground = scheme.onTertiaryContainer;
+    return Listener(
+      onPointerDown: (_) => onInteraction?.call(),
+      child: Material(
+        color: scheme.tertiaryContainer,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 8, 4),
+          child: Row(
+            children: [
+              Icon(Icons.visibility_off_outlined, size: 20, color: foreground),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  t.text('privacyScreenOn'),
+                  style: theme.textTheme.bodySmall?.copyWith(color: foreground),
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: onExit,
+                child: Text(t.text('exitPrivacyScreen')),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -578,6 +636,15 @@ class _SessionShortcutsState extends State<SessionShortcuts> {
             for (final (label, keys) in _combinations)
               ActionChip(label: Text(label), onPressed: () => _send(keys)),
           ],
+        ),
+        const Divider(),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: ActionChip(
+            avatar: const Icon(Icons.visibility_off_outlined, size: 18),
+            label: Text('${t.text('exitPrivacyScreen')} · Ctrl+Shift+F12'),
+            onPressed: () => unawaited(widget.app.monitorPower(false)),
+          ),
         ),
         ExpansionTile(
           tilePadding: EdgeInsets.zero,

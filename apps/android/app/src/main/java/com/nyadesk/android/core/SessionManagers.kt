@@ -93,6 +93,7 @@ interface ControllerSessionManager {
     fun releaseAllInputs(expectedSessionId: String? = null)
 
     suspend fun requestForceIdr(expectedSessionId: String? = null): Result<Unit>
+    suspend fun requestMonitorPower(off: Boolean, expectedSessionId: String? = null): Result<Unit>
     suspend fun requestQuality(
         resolution: String? = null,
         codec: String? = null,
@@ -171,6 +172,8 @@ class StubControllerSessionManager : ControllerSessionManager {
     override fun sendKeyCombo(hidCodes: List<Int>, expectedSessionId: String?) {}
     override fun releaseAllInputs(expectedSessionId: String?) {}
     override suspend fun requestForceIdr(expectedSessionId: String?): Result<Unit> =
+        Result.failure(IllegalStateException("ControllerSessionManager not wired"))
+    override suspend fun requestMonitorPower(off: Boolean, expectedSessionId: String?): Result<Unit> =
         Result.failure(IllegalStateException("ControllerSessionManager not wired"))
     override suspend fun requestQuality(
         resolution: String?,

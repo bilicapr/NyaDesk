@@ -507,6 +507,16 @@ class NyaDeskViewModel(
         }
     }
 
+    fun requestMonitorPower(off: Boolean, expectedSessionId: String? = null) {
+        viewModelScope.launch {
+            if (expectedSessionId != null && controllerSessionManager.state.value.sessionId != expectedSessionId) return@launch
+            val result = controllerSessionManager.requestMonitorPower(off, expectedSessionId)
+            if (result.isFailure) {
+                emitSnackbar(text(R.string.control_denied), isError = true)
+            }
+        }
+    }
+
     // --- Settings Actions ---
 
     fun updateSettingsForm(transform: (SettingsFormState) -> SettingsFormState) = settings.edit(transform)

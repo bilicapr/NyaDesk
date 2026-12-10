@@ -20,6 +20,14 @@ mod capture_worker;
 mod clipboard;
 #[cfg(windows)]
 mod desktop;
+#[cfg(not(windows))]
+mod desktop {
+    pub(super) struct PrivacyHotkey;
+
+    pub(super) fn spawn_privacy_hotkey() -> PrivacyHotkey {
+        PrivacyHotkey
+    }
+}
 mod lifecycle;
 mod remote_control;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -124,6 +132,8 @@ async fn serve(
     options: CaptureOptions,
     shutdown: impl Future<Output = std::io::Result<()>>,
 ) -> Result<()> {
+    // Local escape hatch for the remote privacy screen; lives as long as the session.
+    let _privacy_hotkey = desktop::spawn_privacy_hotkey();
     let (control_reader, mut control_writer) = tokio::io::split(control);
     let mut control_reader = BufReader::with_capacity(64 * 1024, control_reader);
     let (mut media_reader, mut media_writer) = tokio::io::split(media_stream);

@@ -306,6 +306,48 @@ class DefaultControllerSessionManagerTest {
     }
 
     @Test
+    fun monitorPowerRequiresControlAndForwardsOffFlag() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr) },
+        )
+        managerScope.advanceUntilIdle()
+
+        assertTrue(manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL)).isSuccess)
+        transport.sessionStatesFlow.emit(
+            SessionStateEvent(
+                sessionId = "123456789",
+                role = SessionStateEvent.ROLE_UI,
+                state = SessionStateEvent.STATE_CONNECTED,
+            ),
+        )
+        managerScope.advanceUntilIdle()
+
+        assertTrue(manager.requestMonitorPower(true, "123456789").isSuccess)
+        assertEquals(ControlAction.ACTION_MONITOR_POWER, transport.sentControls.last().second.action)
+        assertEquals(true, transport.sentControls.last().second.off)
+        assertTrue(manager.requestMonitorPower(false).isSuccess)
+        assertEquals(false, transport.sentControls.last().second.off)
+
+        // A stale session ID must not reach the transport.
+        val sentBefore = transport.sentControls.size
+        assertTrue(manager.requestMonitorPower(true, "999999999").isFailure)
+        assertEquals(sentBefore, transport.sentControls.size)
+
+        transport.sessionPermissionsFlow.emit(
+            SessionPermissionEvent(sessionId = "123456789", view = true, control = false),
+        )
+        managerScope.advanceUntilIdle()
+        assertTrue(manager.requestMonitorPower(false).isFailure)
+        assertEquals(sentBefore, transport.sentControls.size)
+
+        manager.close()
+    }
+
+    @Test
     fun releasesHeldKeysAndButtonsOnDisconnectAndTerminalSessionState() = runTest {
         val transport = FakeNetTransport()
         val managerScope = TestScope(StandardTestDispatcher(testScheduler))

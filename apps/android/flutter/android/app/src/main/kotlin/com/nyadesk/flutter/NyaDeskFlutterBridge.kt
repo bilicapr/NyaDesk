@@ -167,6 +167,14 @@ internal class NyaDeskFlutterBridge(
                     }
                     vm.requestForceIdr(sessionId)
                 }
+                "monitorPower" -> {
+                    val sessionId = sessionFor(call, control = true)
+                    if (sessionId == null) {
+                        result.error("PERMISSION_DENIED", "Control permission is required for the privacy screen", null)
+                        return
+                    }
+                    vm.requestMonitorPower(call.required<Boolean>("off"), expectedSessionId = sessionId)
+                }
                 "quality" -> {
                     val sessionId = sessionFor(call, control = true)
                     if (sessionId == null) {

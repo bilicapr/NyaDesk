@@ -58,6 +58,7 @@ class NyaApp extends ChangeNotifier {
   int _themeRevision = 0, _languageRevision = 0;
   bool _audioMuted = false;
   String _audioSessionId = '';
+  bool _privacyScreenOn = false;
   NyaNotice? notice;
   NyaFileTransfer? _fileTransfer;
   NyaRecent? selectedRecent;
@@ -101,6 +102,7 @@ class NyaApp extends ChangeNotifier {
   bool get hasControl => canView && controller['control'] == true;
   bool get clipboardSync => controller['clipboardSync'] == true;
   bool get audioMuted => _audioMuted;
+  bool get privacyScreenOn => _privacyScreenOn;
   bool get videoReady => canView && controller['videoReady'] == true;
   bool get connecting => _starting || _state['connecting'] == true;
   bool get captureGranted => host['capture'] == true;
@@ -165,7 +167,10 @@ class NyaApp extends ChangeNotifier {
           _audioSessionId = session;
           _audioMuted = false;
           _fileTransfer = null;
+          _privacyScreenOn = false;
         }
+        // Privacy screen is a control-only state; drop it when the grant ends.
+        if (!hasControl) _privacyScreenOn = false;
         if (_starting || _state['connecting'] == true) {
           _connectStartedAt ??= DateTime.now();
         } else {
@@ -332,6 +337,21 @@ class NyaApp extends ChangeNotifier {
     _audioMuted = value;
     notifyListeners();
     return _action('setAudioMuted', {'enabled': value});
+  }
+
+  /// Turns the host display off (`off = true`) while the remote video keeps
+  /// flowing. Local state mirrors the request so the exit banner can clear it.
+  Future<bool> monitorPower(bool off) async {
+    if (!hasControl) return false;
+    final applied = await _action('monitorPower', {
+      'off': off,
+      'sessionId': sessionId,
+    });
+    if (applied && !_disposed) {
+      _privacyScreenOn = !off;
+      notifyListeners();
+    }
+    return applied;
   }
   Future<bool> sendText(String value) => hasControl
       ? _action('keyboard', {'text': value, 'sessionId': sessionId})

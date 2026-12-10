@@ -397,6 +397,16 @@ class DefaultControllerSessionManager internal constructor(
             .getOrElse { Result.failure(it) }
     }
 
+    override suspend fun requestMonitorPower(
+        off: Boolean,
+        expectedSessionId: String?,
+    ): Result<Unit> {
+        val sid = permittedSession(expectedSessionId, control = true)
+            ?: return Result.failure(SecurityException("Control permission is required for monitor power"))
+        return runCatching { transport.sendControl(sid, ControlAction.monitorPower(off)) }
+            .getOrElse { Result.failure(it) }
+    }
+
     override suspend fun requestQuality(
         resolution: String?,
         codec: String?,

@@ -60,6 +60,21 @@ class ProtocolModelsTest {
     }
 
     @Test
+    fun monitorPowerControlSerializesOffFlag() {
+        val action = ControlAction.monitorPower(true)
+        assertEquals(
+            """{"action":"monitor_power","off":true}""",
+            ProtocolJson.encodeToString(ControlAction.serializer(), action),
+        )
+        val restored = ProtocolJson.decodeFromString(
+            ControlAction.serializer(),
+            """{"action":"monitor_power","off":false}""",
+        )
+        assertEquals(false, restored.off)
+        assertNull(ControlAction.forceIdr().off)
+    }
+
+    @Test
     fun sessionIdCodecConvertsDecimalStringAndU64() {
         val id = 18446744073709551615UL
         val str = SessionIdCodec.formatU64(id)

@@ -161,6 +161,7 @@ class GoNetTransportTest {
 
         transport.acceptSession(sid, SessionPermission(view = true, control = true)).getOrThrow()
         transport.sendControl(sid, ControlAction.forceIdr()).getOrThrow()
+        transport.sendControl(sid, ControlAction.monitorPower(true)).getOrThrow()
         transport.updateSettings(SettingsUpdate(fps = 30, codec = "hevc")).getOrThrow()
         transport.closeSession(sid).getOrThrow()
 
@@ -172,6 +173,9 @@ class GoNetTransportTest {
         // Verify closeSession & sendControl pass empty role for role-agnostic routing.
         assertEquals("", backend.calls.last { it.second == "session.close" }.first)
         assertEquals("", backend.calls.last { it.second == "session.control" }.first)
+        val monitorControl = backend.calls.last { it.second == "session.control" }.third
+        assertTrue(monitorControl.contains(""""action":"monitor_power""""))
+        assertTrue(monitorControl.contains(""""off":true"""))
 
         transport.notifyNetworkChanged()
         assertEquals(1, backend.networkChangedCount)

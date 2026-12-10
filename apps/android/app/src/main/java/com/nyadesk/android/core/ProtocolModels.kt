@@ -221,6 +221,7 @@ data class ControlAction(
     val screen: Int? = null,
     val text: String? = null,
     val enabled: Boolean? = null,
+    val off: Boolean? = null,
 ) {
     companion object {
         const val ACTION_FORCE_IDR = "force_idr"
@@ -230,6 +231,7 @@ data class ControlAction(
         const val ACTION_LOCK_SCREEN = "lock_screen"
         const val ACTION_CLIPBOARD = "clipboard"
         const val ACTION_CLIPBOARD_SYNC = "clipboard_sync"
+        const val ACTION_MONITOR_POWER = "monitor_power"
 
         fun forceIdr(): ControlAction = ControlAction(action = ACTION_FORCE_IDR)
 
@@ -238,6 +240,9 @@ data class ControlAction(
 
         fun clipboardSync(enabled: Boolean): ControlAction =
             ControlAction(action = ACTION_CLIPBOARD_SYNC, enabled = enabled)
+
+        fun monitorPower(off: Boolean): ControlAction =
+            ControlAction(action = ACTION_MONITOR_POWER, off = off)
     }
 }
 

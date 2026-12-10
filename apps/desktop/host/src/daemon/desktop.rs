@@ -1,6 +1,9 @@
 use std::time::Duration;
 
 use crate::input;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_SHIFT, VK_F12,
+};
 
 pub(super) fn update_input_monitors(monitors: &[nyadesk_core::capture::MonitorInfo]) {
     let rects = monitors
@@ -37,6 +40,88 @@ pub(super) fn set_monitor_power(off: bool) {
             LPARAM(state),
         )
     };
+}
+
+const PRIVACY_HOTKEY_ID: i32 = 0x4E44;
+const PRIVACY_HOTKEY_MODIFIERS: HOT_KEY_MODIFIERS = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_SHIFT.0);
+const PRIVACY_HOTKEY_VK: u32 = VK_F12.0 as u32;
+
+/// Handle to the Ctrl+Shift+F12 watcher thread; drops (or `stop()`) cleanly.
+pub(super) struct PrivacyHotkey {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PrivacyHotkey {
+    pub(super) fn stop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+        if self.thread_id != 0 {
+            let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        }
+        let _ = handle.join();
+    }
+}
+
+impl Drop for PrivacyHotkey {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Registers a process-wide Ctrl+Shift+F12 hotkey that wakes a monitor turned
+/// off by the remote privacy screen. Returns a no-op handle on failure.
+pub(super) fn spawn_privacy_hotkey() -> PrivacyHotkey {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("privacy-hotkey".into())
+        .spawn(move || privacy_hotkey_thread(ready_tx))
+        .ok();
+    // The thread reports its id first, so `stop()` can always post WM_QUIT.
+    let thread_id = ready_rx.recv().unwrap_or(0);
+    PrivacyHotkey { thread_id, handle }
+}
+
+fn privacy_hotkey_thread(ready: std::sync::mpsc::Sender<u32>) {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let _ = ready.send(thread_id);
+    // A null HWND registers on this thread, whose message loop below receives
+    // WM_HOTKEY. Failure (e.g. the combo is taken) must not affect the daemon.
+    if let Err(error) = unsafe {
+        RegisterHotKey(
+            None,
+            PRIVACY_HOTKEY_ID,
+            PRIVACY_HOTKEY_MODIFIERS,
+            PRIVACY_HOTKEY_VK,
+        )
+    } {
+        tracing::warn!(%error, "failed to register Ctrl+Shift+F12 privacy hotkey");
+        return;
+    }
+    unsafe {
+        let mut msg = MSG::default();
+        loop {
+            let result = GetMessageW(&mut msg, None, 0, 0);
+            if result.0 == 0 || result.0 == -1 {
+                if result.0 == -1 {
+                    tracing::warn!("privacy hotkey message loop failed");
+                }
+                break;
+            }
+            if msg.message == WM_HOTKEY && msg.wParam.0 == PRIVACY_HOTKEY_ID as usize {
+                tracing::info!("privacy screen disabled via Ctrl+Shift+F12");
+                set_monitor_power(false);
+            }
+        }
+        let _ = UnregisterHotKey(None, PRIVACY_HOTKEY_ID);
+    }
 }
 
 pub(super) const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
@@ -181,7 +266,18 @@ pub(super) fn set_clipboard_text(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CLIPBOARD_BYTES, decode_clipboard_utf16};
+    use super::{
+        MAX_CLIPBOARD_BYTES, PRIVACY_HOTKEY_ID, PRIVACY_HOTKEY_MODIFIERS, PRIVACY_HOTKEY_VK,
+        decode_clipboard_utf16,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_CONTROL, MOD_SHIFT, VK_F12};
+
+    #[test]
+    fn privacy_hotkey_constants_match_ctrl_shift_f12() {
+        assert_eq!(PRIVACY_HOTKEY_MODIFIERS.0, MOD_CONTROL.0 | MOD_SHIFT.0);
+        assert_eq!(PRIVACY_HOTKEY_VK, VK_F12.0 as u32);
+        assert_ne!(PRIVACY_HOTKEY_ID, 0);
+    }
 
     #[test]
     fn clipboard_utf16_decode_and_size_cap() {
