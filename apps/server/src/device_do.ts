@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { AlarmScheduler } from "./alarm";
 import { hashToken, invalidDeviceToken, readBearer, tokenMatches } from "./auth";
 import { DeviceCredentials } from "./device/credentials";
 import { DeviceSockets } from "./device/sockets";
@@ -9,11 +10,19 @@ import { isWebSocketUpgrade } from "./websocket";
 export class DeviceDO extends DurableObject<Env> {
   private readonly credentials: DeviceCredentials;
   private readonly sockets: DeviceSockets;
+  private readonly alarms: AlarmScheduler;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.credentials = new DeviceCredentials(ctx.storage, (deviceId) => this.sockets.closeSessions(deviceId));
-    this.sockets = new DeviceSockets(ctx, env.DEVICE_DO, (tokenHash) => this.credentials.matchesTokenHash(tokenHash));
+    // One scheduler per DO: challenge expiry and presence expiry share the
+    // single alarm and must never overwrite each other's sooner target.
+    this.alarms = new AlarmScheduler(ctx.storage);
+    this.credentials = new DeviceCredentials(
+      ctx.storage, (deviceId) => this.sockets.closeSessions(deviceId), this.alarms,
+    );
+    this.sockets = new DeviceSockets(
+      ctx, env.DEVICE_DO, (tokenHash) => this.credentials.matchesTokenHash(tokenHash), this.alarms,
+    );
   }
 
   begin(deviceId: string, pubkeyB64: unknown) {
@@ -55,8 +64,13 @@ export class DeviceDO extends DurableObject<Env> {
     return this.sockets.accept(device.device_id, tokenHash);
   }
 
-  alarm(): Promise<void> {
-    return this.credentials.alarm();
+  async alarm(): Promise<void> {
+    // Both cleanup passes are idempotent; the shared scheduler is re-armed by
+    // each of them for whatever expiry remains.
+    this.alarms.fired();
+    await this.credentials.alarm();
+    const device = this.credentials.record();
+    if (device) await this.sockets.sweepPresence(device.device_id);
   }
 
   webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {

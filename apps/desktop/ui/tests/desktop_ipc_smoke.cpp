@@ -97,6 +97,11 @@ int main(int argc, char **argv) {
     if (!qputenv("XDG_RUNTIME_DIR", QFile::encodeName(runtime.path())))
         return 3;
 
+    // This harness is not the packaged UI, so the daemon must be told that the
+    // smoke client is allowed to attach. The flag is read from the daemon's
+    // own environment; a production daemon launched by the UI never sees it.
+    qputenv("NYADESK_IPC_ALLOW_UNVERIFIED_PEERS", "1");
+
     const auto dataDir = runtime.filePath(QStringLiteral("state"));
     if (!QDir().mkpath(dataDir))
         return 4;

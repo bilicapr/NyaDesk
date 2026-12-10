@@ -488,6 +488,13 @@ var reconnectBackoff = []time.Duration{
 	5 * time.Second,
 }
 
+// reconnectStableAfter is how long a WebSocket must have stayed usable before
+// it resets the reconnect backoff. A server that accepts the socket and then
+// closes it immediately (or any flapping endpoint) must not be able to force
+// 300ms hot reconnects, so the reset happens only after a genuinely
+// established connection.
+const reconnectStableAfter = 30 * time.Second
+
 func reconnectDelay(attempt int) time.Duration {
 	if attempt < 0 {
 		attempt = 0
@@ -517,9 +524,9 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 				"token_prefix", tokenPrefix(token), "token_len", len(token))
 		}
 		if err == nil {
-			var connected bool
-			connected, err = c.connection(ctx, token, received, status)
-			if connected {
+			var connectedFor time.Duration
+			connectedFor, err = c.connection(ctx, token, received, status)
+			if connectedFor >= reconnectStableAfter {
 				attempt = 0
 			}
 		}
@@ -550,7 +557,10 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 	}
 }
 
-func (c *Client) connection(ctx context.Context, token string, received func(Message), status func(bool, error)) (bool, error) {
+// connection runs one WebSocket session and returns how long it stayed usable.
+// A zero duration means the handshake never completed, so the caller keeps its
+// current reconnect backoff.
+func (c *Client) connection(ctx context.Context, token string, received func(Message), status func(bool, error)) (time.Duration, error) {
 	log := c.logger()
 	start := time.Now()
 	helloCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -569,32 +579,33 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			"elapsed_ms", time.Since(start).Milliseconds(),
 			"close_code", int(websocket.CloseStatus(err)), "error", err)
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-			return false, &Fault{"TOKEN_INVALID", "WebSocket token rejected"}
+			return 0, &Fault{"TOKEN_INVALID", "WebSocket token rejected"}
 		}
-		return false, err
+		return 0, err
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxMessage)
 	if err := writeWS(helloCtx, conn, Message{Type: "hello", Proto: 1}); err != nil {
 		log.Warn("signaling hello send failed", "host", signalHost(c.base), "error", err)
-		return false, err
+		return 0, err
 	}
 	var hello Message
 	if err := wsjson.Read(helloCtx, conn, &hello); err != nil {
 		log.Warn("signaling hello read failed", "host", signalHost(c.base), "error", err)
-		return false, err
+		return 0, err
 	}
 	cancel()
 	if hello.Type == "error" {
 		log.Warn("signaling hello rejected", "host", signalHost(c.base), "code", hello.Code,
 			"error", hello.Message)
-		return false, &Fault{hello.Code, hello.Message}
+		return 0, &Fault{hello.Code, hello.Message}
 	}
 	if hello.Type != "hello_ok" || hello.Proto != 1 || hello.DeviceID != c.identity.ID {
 		log.Warn("signaling hello unexpected", "host", signalHost(c.base), "type", hello.Type,
 			"proto", hello.Proto, "device_matches", hello.DeviceID == c.identity.ID)
-		return false, &Fault{"PROTO_UNSUPPORTED", "unexpected signaling hello reply"}
+		return 0, &Fault{"PROTO_UNSUPPORTED", "unexpected signaling hello reply"}
 	}
+	connectedAt := time.Now()
 	c.mu.Lock()
 	c.conn = conn
 	c.mu.Unlock()
@@ -686,23 +697,23 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 		select {
 		case <-ctx.Done():
 			log.Debug("signaling connection stopped", "reason", "context done")
-			return true, ctx.Err()
+			return time.Since(connectedAt), ctx.Err()
 		case <-c.reconnect:
 			log.Info("signaling connection stopped", "reason", "network changed; reconnecting")
-			return true, errors.New("network changed; reconnecting signaling")
+			return time.Since(connectedAt), errors.New("network changed; reconnecting signaling")
 		case <-pongTimeout:
 			log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
-			return true, errors.New("signaling pong timed out")
+			return time.Since(connectedAt), errors.New("signaling pong timed out")
 		case <-ticker.C:
 			flushRx()
 			if pongPending {
 				log.Warn("signaling pong timed out", "since_ping_ms", time.Since(pingSentAt).Milliseconds())
-				return true, errors.New("signaling pong timed out")
+				return time.Since(connectedAt), errors.New("signaling pong timed out")
 			}
 			// Send exact '{"type":"ping","t":0}' so Cloudflare DO hibernation auto-responds.
 			if err := writeWS(ctx, conn, hibernationPing{Type: "ping", Time: 0}); err != nil {
 				log.Warn("signaling ping send failed", "error", err)
-				return true, err
+				return time.Since(connectedAt), err
 			}
 			pongPending = true
 			pingSentAt = time.Now()
@@ -713,12 +724,12 @@ func (c *Client) connection(ctx context.Context, token string, received func(Mes
 			if result.err != nil {
 				log.Warn("signaling read failed", "error", result.err,
 					"close_code", int(websocket.CloseStatus(result.err)))
-				return true, result.err
+				return time.Since(connectedAt), result.err
 			}
 			msg := result.msg
 			if msg.Type == "error" && msg.Code == "TOKEN_INVALID" {
 				log.Warn("signaling token invalid", "code", msg.Code, "error", msg.Message)
-				return true, &Fault{msg.Code, msg.Message}
+				return time.Since(connectedAt), &Fault{msg.Code, msg.Message}
 			}
 			if msg.Type == "pong" {
 				wasPending := pongPending

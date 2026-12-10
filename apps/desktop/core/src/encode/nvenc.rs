@@ -69,11 +69,36 @@ pub struct NvencUnit {
     pub keyframe: bool,
 }
 
+/// Loads the NVENC runtime from trusted locations only (W-N9).
+///
+/// `libloading::Library::new` maps to `LoadLibraryW` with the legacy search
+/// order, which includes the current working directory; a writable install
+/// directory next to the executable could plant a rogue `nvEncodeAPI64.dll`
+/// that the host executes. `LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+/// LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search to the application
+/// directory and System32, never the CWD or PATH.
+fn load_nvenc_library() -> Result<libloading::Library> {
+    use libloading::os::windows::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    let flags = LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    let mut last_error = None;
+    for name in ["nvEncodeAPI64.dll", "nvEncodeAPI.dll"] {
+        match unsafe { libloading::os::windows::Library::load_with_flags(name, flags) } {
+            Ok(library) => return Ok(library.into()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let detail = last_error
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "driver runtime not found".to_owned());
+    Err(other(format!("load nvEncodeAPI: {detail}")))
+}
+
 impl NvencEncoder {
     pub fn new(bitrate_bps: u32, fps: u32, codec: Codec) -> Result<Self> {
-        let library = unsafe { libloading::Library::new("nvEncodeAPI64.dll") }
-            .or_else(|_| unsafe { libloading::Library::new("nvEncodeAPI.dll") })
-            .map_err(|error| other(format!("load nvEncodeAPI: {error}")))?;
+        let library = load_nvenc_library()?;
         let create_instance: libloading::Symbol<
             unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS,
         > = unsafe { library.get(b"NvEncodeAPICreateInstance\0") }

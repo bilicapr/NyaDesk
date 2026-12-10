@@ -116,7 +116,17 @@ class DefaultHostSessionManager(
     }
 
     override fun updateAccessibilityStatus(enabled: Boolean) {
-        _state.update { it.copy(accessibilityEnabled = enabled || NyaDeskAccessibilityService.isConnected.value) }
+        val available = enabled || NyaDeskAccessibilityService.isConnected.value
+        _state.update { it.copy(accessibilityEnabled = available) }
+        // Without the accessibility service remote control input cannot be injected, so the
+        // effective permission must degrade to view-only immediately (and recover if re-enabled).
+        scope.launch {
+            mutex.withLock {
+                val session = activeSession ?: return@withLock
+                session.accessibilityEnabled = available
+                applyPermissionLocked(session)
+            }
+        }
     }
 
     override suspend fun approveIncoming(sessionId: String, allowControl: Boolean): Result<Unit> {
@@ -138,8 +148,22 @@ class DefaultHostSessionManager(
             val parsedId = SessionIdCodec.parseU64(sessionId)
                 ?: return Result.failure(IllegalArgumentException("Invalid session ID: $sessionId"))
 
+            // The host's allow_control setting and accessibility availability are authoritative:
+            // never trust the UI-supplied flag alone (A-N9 / A-N7).
+            val cappedControl = allowControl &&
+                pending.allowControl &&
+                _state.value.accessibilityEnabled
+            if (allowControl && !cappedControl) {
+                Log.i(
+                    TAG,
+                    "Capping control for session=$sessionId " +
+                        "(hostAllowControl=${pending.allowControl}, " +
+                        "accessibility=${_state.value.accessibilityEnabled})",
+                )
+            }
+
             pendingOffer = null
-            val record = buildSessionRecord(parsedId, pending, allowControl)
+            val record = buildSessionRecord(parsedId, pending, cappedControl)
             activeSession = record
             _state.update {
                 it.copy(
@@ -151,7 +175,7 @@ class DefaultHostSessionManager(
             record
         }
 
-        val allow = SessionPermission(view = true, control = allowControl)
+        val allow = SessionPermission(view = true, control = offerToAccept.allowControlPolicy)
         val result = transport.acceptSession(sessionId, allow)
         mutex.withLock {
             val current = activeSession
@@ -212,13 +236,17 @@ class DefaultHostSessionManager(
         // Observe AccessibilityService binding state live.
         scope.launch {
             NyaDeskAccessibilityService.isConnected.collect { connected ->
+                val available = connected || NyaDeskAccessibilityService.isServiceEnabled(appContext)
                 if (!connected) {
                     inputInjector.releaseAll()
                 }
                 _state.update {
-                    it.copy(
-                        accessibilityEnabled = connected || NyaDeskAccessibilityService.isServiceEnabled(appContext),
-                    )
+                    it.copy(accessibilityEnabled = available)
+                }
+                mutex.withLock {
+                    val session = activeSession ?: return@withLock
+                    session.accessibilityEnabled = available
+                    applyPermissionLocked(session)
                 }
             }
         }
@@ -363,16 +391,18 @@ class DefaultHostSessionManager(
                     Log.i(TAG, "Awaiting user approval for incoming session=${offer.sessionId} from=${offer.fromDeviceId}")
                 }
                 is IncomingOfferDecision.AutoAccept -> {
-                    val record = buildSessionRecord(parsedId, offer, decision.allowControl)
+                    // Accessibility availability gates control at accept time as well.
+                    val effectiveControl = decision.allowControl && currentState.accessibilityEnabled
+                    val record = buildSessionRecord(parsedId, offer, effectiveControl)
                     activeSession = record
-                    autoAcceptControl = decision.allowControl
+                    autoAcceptControl = effectiveControl
                     _state.update {
                         it.copy(
                             currentFps = record.encoderConfig.clampedFps,
                             currentBitrateKbps = record.encoderConfig.bitrateKbps,
                         )
                     }
-                    Log.i(TAG, "Auto-accepting incoming session=${offer.sessionId} control=${decision.allowControl}")
+                    Log.i(TAG, "Auto-accepting incoming session=${offer.sessionId} control=$effectiveControl")
                 }
             }
         }
@@ -414,7 +444,8 @@ class DefaultHostSessionManager(
             _state.update { it.copy(pendingIncoming = null) }
 
             if (activeSession != null || !approved.allow.view) return
-            val record = buildSessionRecord(parsedId, pending, approved.allow.control).apply {
+            val control = approved.allow.control && _state.value.accessibilityEnabled
+            val record = buildSessionRecord(parsedId, pending, control).apply {
                 accepted = true
             }
             activeSession = record
@@ -706,7 +737,9 @@ class DefaultHostSessionManager(
             offer = offer,
             allowControlPolicy = allowControl,
             encoderConfig = config,
-        )
+        ).apply {
+            accessibilityEnabled = _state.value.accessibilityEnabled
+        }
     }
 
     companion object {

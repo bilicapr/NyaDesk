@@ -1,6 +1,6 @@
 import { FIVE_MINUTES_MS } from "../types";
 
-const CODE_COUNT_PER_SHARD = 100_000;
+export const CODE_COUNT_PER_SHARD = 100_000;
 const MIN_TTL_MS = 60_000;
 // Clients may request up to a day plus a five-minute refresh grace period.
 const MAX_TTL_MS = 24 * 60 * 60_000 + FIVE_MINUTES_MS;

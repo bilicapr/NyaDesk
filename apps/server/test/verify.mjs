@@ -297,8 +297,31 @@ async function verify() {
   assert.equal(renewed.code, renewBase.code);
   assert.ok(renewed.expires_at >= renewBase.expires_at);
   assert.equal(success(await lookup(aToken, renewBase.code, customIp)).device_id, customIdentity.device_id);
-  failure(await pairingRequest("/v1/pairings", { code: renewBase.code, renew: true }, customDevice.token, customIp), 404, "PAIR_CODE_INVALID");
+  failure(await pairingRequest("/v1/pairings", { code: renewBase.code, renew: true }, customDevice.token, customIp), 410, "PAIR_CODE_EXPIRED");
   console.log("PASS renew extends the same code but refuses to resurrect a consumed one");
+
+  // A consumed one-time code keeps a refusing tombstone: neither a plain
+  // re-creation nor a renewal can bring the same string back (S-N10).
+  const burnIdentity = await identity();
+  const burnDevice = await register(burnIdentity, "Consumed code owner");
+  const burnReader = await register(await identity(), "Consumed code reader");
+  const burn = success(await pairingRequest("/v1/pairings", {}, burnDevice.token, customIp));
+  assert.equal(success(await lookup(burnReader.token, burn.code, customIp)).device_id, burnIdentity.device_id);
+  failure(await pairingRequest("/v1/pairings", { code: burn.code }, burnDevice.token, customIp), 410, "PAIR_CODE_EXPIRED");
+  failure(await pairingRequest("/v1/pairings", { code: burn.code, renew: true }, burnDevice.token, customIp), 410, "PAIR_CODE_EXPIRED");
+  console.log("PASS a consumed one-time code cannot be re-created or renewed");
+
+  // Custom codes share the generated namespace, so one device may only hold a
+  // bounded number of them; the generated path keeps working (S-N2).
+  const quotaIdentity = await identity();
+  const quotaDevice = await register(quotaIdentity, "Custom quota");
+  const quotaSuffix = String(Math.floor(Math.random() * 10_000)).padStart(4, "0");
+  for (let i = 0; i < 8; i++) {
+    success(await pairingRequest("/v1/pairings", { code: `q${i}${quotaSuffix}`, ttl_ms: 3_600_000 }, quotaDevice.token, "203.0.113.90"));
+  }
+  failure(await pairingRequest("/v1/pairings", { code: `q8${quotaSuffix}`, ttl_ms: 3_600_000 }, quotaDevice.token, "203.0.113.90"), 429, "RATE_LIMITED");
+  assert.match(success(await pairingRequest("/v1/pairings", {}, quotaDevice.token, "203.0.113.90")).code, /^\d{6}$/);
+  console.log("PASS per-device custom-code quota returns 429 while generated codes still work");
 
   // TTLs are clamped into the range the refresh policy can actually use.
   const clampedLow = success(await pairingRequest("/v1/pairings", { ttl_ms: 1 }, customDevice.token, customIp));

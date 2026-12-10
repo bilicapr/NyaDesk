@@ -62,6 +62,7 @@ private:
     bool hasEffectiveControl() const;
     void sendClipboardSyncIntent();
     void setViewOnly(bool enabled);
+    void revokeRemoteControl();
     void updateSignalIndicator();
     void updatePerfPill();
     void updateMuteIcon();
@@ -113,6 +114,7 @@ private:
     QByteArray m_lastClipboardHash;
     bool m_viewAllowed = true;
     bool m_controlAllowed = false;
+    bool m_controlRevoked = false;
     bool m_userDisconnected = false;
     bool m_sessionEnded = false;
 };

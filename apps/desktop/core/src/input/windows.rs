@@ -71,6 +71,52 @@ pub fn key(usage: u16, down: bool) -> Result<()> {
     send(&[key_event(usage, down)?])
 }
 
+/// Upper bound on INPUT structs passed to a single `SendInput` call; longer
+/// text is split so one huge batch cannot stall the input queue.
+const MAX_INPUTS_PER_SEND: usize = 64;
+
+/// Types `text` directly with `KEYEVENTF_UNICODE`, bypassing keyboard layout
+/// and IME remapping. Every UTF-16 code unit is injected as its own keydown +
+/// keyup pair; surrogate pairs therefore arrive as two consecutive units,
+/// exactly what a real keyboard stack produces for non-BMP characters.
+pub fn text(text: &str) -> Result<()> {
+    if text.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "empty text"));
+    }
+    let events = unicode_events(text);
+    for chunk in events.chunks(MAX_INPUTS_PER_SEND) {
+        send(chunk)?;
+    }
+    Ok(())
+}
+
+fn unicode_events(text: &str) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(text.len().saturating_mul(2));
+    for unit in text.encode_utf16() {
+        events.push(unicode_event(unit, false));
+        events.push(unicode_event(unit, true));
+    }
+    events
+}
+
+fn unicode_event(unit: u16, up: bool) -> INPUT {
+    let mut flags = KEYEVENTF_UNICODE;
+    if up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    }
+}
+
 fn key_event(usage: u16, down: bool) -> Result<INPUT> {
     let mut flags = if down {
         KEYBD_EVENT_FLAGS(0)
@@ -231,5 +277,25 @@ mod tests {
         assert_eq!(normalize(0.5).unwrap(), 32768);
         assert_eq!(normalize(1.0).unwrap(), 65535);
         assert!(normalize(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn unicode_text_events_cover_surrogate_pairs() {
+        let events = unicode_events("a🎉");
+        // 'a' = 1 UTF-16 unit, '🎉' = 2 units (D83C DF89); each unit gets down+up.
+        assert_eq!(events.len(), 6);
+        let scans: Vec<u16> = events
+            .iter()
+            .map(|event| unsafe { event.Anonymous.ki }.wScan)
+            .collect();
+        assert_eq!(scans, [0x61, 0x61, 0xd83c, 0xd83c, 0xdf89, 0xdf89]);
+        for (index, event) in events.iter().enumerate() {
+            let key = unsafe { event.Anonymous.ki };
+            assert!(key.dwFlags.contains(KEYEVENTF_UNICODE));
+            assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), index % 2 == 1);
+            assert_eq!(key.wVk, VIRTUAL_KEY(0));
+        }
+        assert!(text("").is_err());
+        assert_eq!(unicode_events("你好").len(), 4);
     }
 }

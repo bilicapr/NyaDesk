@@ -74,7 +74,14 @@ class VideoDecoder(
     private var codec: MediaCodec? = null
     private var activeCodecConfig: VideoFrameGate.StreamConfig? = null
     private var activeCodecIsHardware: Boolean = false
+    private var activeCodecName: String = ""
     private var consecutiveDecodeErrors: Int = 0
+
+    // Hardware codecs that failed at least once in this session are blacklisted; once any
+    // hardware failure is seen, selection prefers MediaCodec software decoders (OMX.google /
+    // c2.android) instead of re-running create/configure on every frame. Guarded by codecLock.
+    private val blacklistedCodecNames = mutableSetOf<String>()
+    private var hardwareDecodeDisabled: Boolean = false
 
     // Rolling stats, guarded by codecLock.
     private var fpsWindowStartMs: Long = 0L
@@ -95,7 +102,12 @@ class VideoDecoder(
                 streamGeneration++
                 changed
             }
-            if (sessionChanged) resetCodecStatsLocked()
+            if (sessionChanged) {
+                // A new session gets a fresh chance at hardware decode.
+                blacklistedCodecNames.clear()
+                hardwareDecodeDisabled = false
+                resetCodecStatsLocked()
+            }
         }
     }
 
@@ -284,7 +296,17 @@ class VideoDecoder(
                 } catch (e: Exception) {
                     Log.w(TAG, "MediaCodec decode error: ${e.message}")
                     consecutiveDecodeErrors++
-                    if (consecutiveDecodeErrors >= MAX_CONSECUTIVE_ERRORS || e is MediaCodec.CodecException) {
+                    if (activeCodecIsHardware) {
+                        // Never keep retrying a failing hardware codec per frame: blacklist it
+                        // and reconfigure onto the software fallback at the next keyframe.
+                        blacklistHardwareCodecLocked(activeCodecName)
+                        releaseCodecLocked()
+                        consecutiveDecodeErrors = 0
+                        triggerIdr = queueLock.withLock {
+                            queue.clear()
+                            gate.requireIdr(nowMs())
+                        }
+                    } else if (consecutiveDecodeErrors >= MAX_CONSECUTIVE_ERRORS || e is MediaCodec.CodecException) {
                         releaseCodecLocked()
                         consecutiveDecodeErrors = 0
                         triggerIdr = queueLock.withLock {
@@ -319,14 +341,21 @@ class VideoDecoder(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create decoder for $mime: ${e.message}", e)
+            if (selected != null && selected.second) {
+                blacklistHardwareCodecLocked(selected.first)
+            }
             return false
         }
+        activeCodecName = created.name
 
         val configured = tryConfigure(created, mime, config, csd, surface, includeLowLatencyHints = true) ||
             tryConfigure(created, mime, config, csd, surface, includeLowLatencyHints = false)
 
         if (!configured) {
             runCatching { created.release() }
+            if (activeCodecIsHardware) {
+                blacklistHardwareCodecLocked(activeCodecName)
+            }
             return false
         }
 
@@ -347,6 +376,9 @@ class VideoDecoder(
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start MediaCodec for $mime: ${e.message}", e)
             runCatching { created.release() }
+            if (activeCodecIsHardware) {
+                blacklistHardwareCodecLocked(activeCodecName)
+            }
             false
         }
     }
@@ -528,10 +560,19 @@ class VideoDecoder(
         codec = null
         activeCodecConfig = null
         activeCodecIsHardware = false
+        activeCodecName = ""
         if (active != null) {
             runCatching { active.stop() }
             runCatching { active.release() }
             resetRenderStatsLocked()
+        }
+    }
+
+    private fun blacklistHardwareCodecLocked(name: String) {
+        if (!activeCodecIsHardware) return
+        hardwareDecodeDisabled = true
+        if (name.isNotEmpty() && blacklistedCodecNames.add(name)) {
+            Log.w(TAG, "Hardware decoder $name failed; forcing software decode fallback")
         }
     }
 
@@ -546,6 +587,7 @@ class VideoDecoder(
         for (info in list) {
             if (info.isEncoder) continue
             if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
+            if (info.name in blacklistedCodecNames) continue
 
             val isHw = isHardwareCodec(info)
             val supportsLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && runCatching {
@@ -554,8 +596,9 @@ class VideoDecoder(
             }.getOrDefault(false)
 
             when {
-                isHw && supportsLowLatency && bestHwLowLatency == null -> bestHwLowLatency = info.name
-                isHw && bestHw == null -> bestHw = info.name
+                isHw && !hardwareDecodeDisabled && supportsLowLatency && bestHwLowLatency == null ->
+                    bestHwLowLatency = info.name
+                isHw && !hardwareDecodeDisabled && bestHw == null -> bestHw = info.name
                 !isHw && bestSw == null -> bestSw = info.name
             }
         }

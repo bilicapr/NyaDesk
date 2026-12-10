@@ -20,6 +20,9 @@ const (
 	controlBufSz = 16 << 10
 	mediaBufSz   = 128 << 10
 	maxPeers     = 32
+	// peerRejectLogEvery rate-limits rejection logs so a connect flood cannot
+	// fill the daemon log.
+	peerRejectLogEvery = 10 * time.Second
 )
 
 type Server struct {
@@ -37,6 +40,10 @@ type Server struct {
 	uiControls    atomic.Int32
 	closed        bool
 	wg            sync.WaitGroup
+	verifyPeers   bool
+	rejectMu      sync.Mutex
+	rejectLast    time.Time
+	rejectCount   uint64
 	Dropped       atomic.Uint64
 	// EventDropped counts outbound events discarded for exceeding the control
 	// frame budget, so oversized peer-controlled payloads never close a pipe.
@@ -72,6 +79,7 @@ func start(ctx context.Context, profile string, handler Handler, ioTimeout time.
 	s := &Server{
 		cancel: cancel, ioTimeout: ioTimeout, profile: profile, handler: handler,
 		dropHandler: dh, listeners: []net.Listener{a, b}, peers: make(map[*peer]struct{}),
+		verifyPeers: !peerVerificationDisabled(),
 	}
 	s.wg.Add(2)
 	context.AfterFunc(ctx, s.stop)
@@ -121,6 +129,14 @@ func (s *Server) accept(ctx context.Context, l net.Listener, media bool) {
 		if err != nil {
 			return
 		}
+		// Authenticate the local process before reading a single byte: any
+		// same-user process could otherwise claim the ui role over this pipe.
+		if s.verifyPeers {
+			if err := verifyPeerProcess(c); err != nil {
+				s.rejectPeer(c, err)
+				continue
+			}
+		}
 		capacity := controlQueue
 		if media {
 			capacity = mediaQueue
@@ -146,6 +162,26 @@ func (s *Server) accept(ctx context.Context, l net.Listener, media bool) {
 		s.mu.Unlock()
 		go s.read(p)
 		go s.write(p)
+	}
+}
+
+// rejectPeer closes a connection that failed process authentication and logs
+// at most one warning per peerRejectLogEvery window.
+func (s *Server) rejectPeer(c net.Conn, reason error) {
+	_ = c.Close()
+	s.rejectMu.Lock()
+	s.rejectCount++
+	count := s.rejectCount
+	now := time.Now()
+	logIt := now.Sub(s.rejectLast) >= peerRejectLogEvery
+	if logIt {
+		s.rejectLast = now
+		s.rejectCount = 0
+	}
+	s.rejectMu.Unlock()
+	if logIt {
+		slog.Warn("ipc peer rejected", "remote", c.RemoteAddr(), "error", reason,
+			"suppressed", count-1)
 	}
 }
 

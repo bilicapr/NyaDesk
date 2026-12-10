@@ -53,6 +53,7 @@ struct ControlCenterState {
     bool showStats = true;
     bool hideFloatBallInFullscreen = false;
     bool hostControlAllowed = false;
+    bool hostControlGranted = false;
 };
 
 // UU-style cascading Control Center popup menu for RemoteViewWindow.
@@ -78,6 +79,7 @@ signals:
     void volumeChanged(int volume, bool muted);
     void lockOnDisconnectToggled(bool enabled);
     void lockScreenNowRequested();
+    void revokeControlRequested();
     void muteHostToggled(bool enabled);
     void privacyModeChanged(const QString &mode);
     void sendSystemKeysToggled(bool enabled);

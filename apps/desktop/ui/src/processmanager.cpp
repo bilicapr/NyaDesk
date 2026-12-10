@@ -101,6 +101,11 @@ bool ProcessManager::start(const QString &profile) {
     }
 
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    // The daemon verifies local IPC peers by image path; tell it exactly which
+    // UI executable spawned it so development layouts (build/ui/<config> vs
+    // target/<profile>) authenticate as well as the installed layout.
+    environment.insert(QStringLiteral("NYADESK_UI_EXE"),
+                       QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath());
 #ifdef Q_OS_WIN
     // Helpers live in bin/ while the app-local FFmpeg DLLs sit at the install root.
     environment.insert(QStringLiteral("PATH"),

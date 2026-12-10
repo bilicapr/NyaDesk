@@ -1,34 +1,50 @@
 import { DurableObject } from "cloudflare:workers";
-import { defaultPairingTtl, isPairingCode, pairingTtl, randomCode, type PairingOptions } from "./pairing/codes";
+import { AlarmScheduler } from "./alarm";
+import {
+  CODE_COUNT_PER_SHARD, defaultPairingTtl, isPairingCode, pairingTtl, randomCode, type PairingOptions,
+} from "./pairing/codes";
 import { PairingRateLimit } from "./pairing/rate_limit";
 import { fail, FIVE_MINUTES_MS, ok, type DeviceStatus, type Env, type Result } from "./types";
 
-type PairingRow = { device_id: string; expires_at: number; reusable: number };
+type PairingRow = { device_id: string; expires_at: number; reusable: number; consumed: number };
+
+// Custom codes share the six-character namespace (and therefore the shard) of
+// generated codes. Without a ceiling, authenticated devices can fill a numeric
+// shard with reusable custom codes and starve generated codes (16 collisions
+// in a row -> 503) for up to the maximum custom TTL.
+const MAX_ACTIVE_CUSTOM_CODES_PER_DEVICE = 8;
+const MAX_ACTIVE_CUSTOM_CODES_PER_SHARD = Math.floor(CODE_COUNT_PER_SHARD * 0.8);
 
 export class PairingDO extends DurableObject<Env> {
   private readonly ttlMs: number;
   private readonly rateLimit: PairingRateLimit;
+  private readonly alarms: AlarmScheduler;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ttlMs = defaultPairingTtl(env.PAIRING_TTL_MS);
     this.rateLimit = new PairingRateLimit(ctx.storage);
+    this.alarms = new AlarmScheduler(ctx.storage);
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS codes (
         code TEXT PRIMARY KEY,
         device_id TEXT NOT NULL,
         expires_at INTEGER NOT NULL,
-        reusable INTEGER NOT NULL DEFAULT 0
+        reusable INTEGER NOT NULL DEFAULT 0,
+        consumed INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS codes_expiry ON codes(expires_at);
     `);
-    // Databases created before custom codes existed lack the reusable flag;
-    // their rows keep the old consume-on-lookup behaviour (default 0).
+    // Databases created before these columns existed need them added. Rows of
+    // the old schema keep the old consume-on-lookup behaviour (consumed 0).
     const columns = new Set(
       ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(codes)").toArray().map((column) => column.name),
     );
     if (!columns.has("reusable")) {
       ctx.storage.sql.exec("ALTER TABLE codes ADD COLUMN reusable INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.has("consumed")) {
+      ctx.storage.sql.exec("ALTER TABLE codes ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0");
     }
   }
 
@@ -56,7 +72,8 @@ export class PairingDO extends DurableObject<Env> {
     shard: string,
     options: PairingOptions,
   ): Promise<Result<{ code: string; expires_at: number }>> {
-    const expires_at = Date.now() + pairingTtl(options.ttlMs, this.ttlMs);
+    const now = Date.now();
+    const expires_at = now + pairingTtl(options.ttlMs, this.ttlMs);
     const fixed = options.code;
     // Generated codes still use the original numeric shards. Fixed codes can
     // also use letter shards; their exact case is part of the SQLite key.
@@ -67,20 +84,33 @@ export class PairingDO extends DurableObject<Env> {
       if (fixed !== undefined) {
         // Never let one device overwrite another device's code. DO storage is
         // single-threaded, so this read-then-write cannot race.
-        const [owner] = this.ctx.storage.sql.exec<{ device_id: string; reusable: number }>(
-          "SELECT device_id, reusable FROM codes WHERE code = ?", fixed,
+        const [owner] = this.ctx.storage.sql.exec<{ device_id: string; reusable: number; consumed: number }>(
+          "SELECT device_id, reusable, consumed FROM codes WHERE code = ?", fixed,
         ).toArray();
         if (owner && owner.device_id !== deviceId) {
           return fail("PAIR_CODE_TAKEN", "That pairing code is already in use", 409);
         }
-        // Renewing an already-consumed one-time code must not resurrect it;
-        // the caller then mints a fresh one instead.
-        if (!owner && options.renew) {
-          return fail("PAIR_CODE_INVALID", "Pairing code is no longer valid", 404);
+        // Consumed one-time codes keep a row until the expiry grace passes, so
+        // renewing (or plainly re-creating) the same string is refused instead
+        // of silently resurrecting a code a successful pairing already burned.
+        if (owner?.consumed) {
+          return fail("PAIR_CODE_EXPIRED", "Pairing code is no longer valid", 410);
+        }
+        if (!owner) {
+          // Renewing an already-consumed one-time code must not resurrect it;
+          // the caller then mints a fresh one instead.
+          if (options.renew) {
+            return fail("PAIR_CODE_INVALID", "Pairing code is no longer valid", 404);
+          }
+          // A new custom code consumes one slot of the shard's namespace. Budget
+          // it per device and per shard; the generated path is never limited.
+          if (this.customCodeQuotaExceeded(deviceId, fixed, now)) {
+            return fail("RATE_LIMITED", "Custom pairing code capacity reached", 429);
+          }
         }
         const reusable = owner ? owner.reusable : 1;
         this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO codes (code, device_id, expires_at, reusable) VALUES (?, ?, ?, ?)",
+          "INSERT OR REPLACE INTO codes (code, device_id, expires_at, reusable, consumed) VALUES (?, ?, ?, ?, 0)",
           fixed, deviceId, expires_at, reusable,
         );
         return ok({ code: fixed, expires_at });
@@ -88,7 +118,7 @@ export class PairingDO extends DurableObject<Env> {
       for (let attempts = 0; attempts < 16; attempts++) {
         const code = randomCode(shard);
         const [inserted] = this.ctx.storage.sql.exec(
-          "INSERT OR IGNORE INTO codes (code, device_id, expires_at, reusable) VALUES (?, ?, ?, 0) RETURNING code",
+          "INSERT OR IGNORE INTO codes (code, device_id, expires_at, reusable, consumed) VALUES (?, ?, ?, 0, 0) RETURNING code",
           code, deviceId, expires_at,
         ).toArray();
         if (inserted) return ok({ code, expires_at });
@@ -99,13 +129,32 @@ export class PairingDO extends DurableObject<Env> {
     return result;
   }
 
+  /** Counts active custom codes per device and per shard before a new row is minted. */
+  private customCodeQuotaExceeded(deviceId: string, code: string, now: number): boolean {
+    const sql = this.ctx.storage.sql;
+    const perDevice = sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM codes WHERE device_id = ? AND reusable = 1 AND expires_at > ?",
+      deviceId, now,
+    ).one().count;
+    if (perDevice >= MAX_ACTIVE_CUSTOM_CODES_PER_DEVICE) return true;
+    const perShard = sql.exec<{ count: number }>(
+      "SELECT COUNT(*) AS count FROM codes WHERE reusable = 1 AND expires_at > ? AND substr(code, 1, 1) = ?",
+      now, code[0],
+    ).one().count;
+    return perShard >= MAX_ACTIVE_CUSTOM_CODES_PER_SHARD;
+  }
+
   async lookup(code: string): Promise<Result<DeviceStatus>> {
     if (!isPairingCode(code)) return fail("PAIR_CODE_INVALID", "Invalid pairing code", 404);
     try {
       const [pairing] = this.ctx.storage.sql.exec<PairingRow>(
-        "SELECT device_id, expires_at, reusable FROM codes WHERE code = ?", code,
+        "SELECT device_id, expires_at, reusable, consumed FROM codes WHERE code = ?", code,
       ).toArray();
-      if (!pairing) return fail("PAIR_CODE_INVALID", "Invalid or consumed pairing code", 404);
+      // A consumed one-time code is spent for good; its row only survives so a
+      // renewal can be refused explicitly.
+      if (!pairing || pairing.consumed) {
+        return fail("PAIR_CODE_INVALID", "Invalid or consumed pairing code", 404);
+      }
       if (pairing.expires_at <= Date.now()) {
         this.ctx.storage.sql.exec("DELETE FROM codes WHERE code = ?", code);
         return fail("PAIR_CODE_EXPIRED", "Pairing code expired", 410);
@@ -133,24 +182,33 @@ export class PairingDO extends DurableObject<Env> {
    * Conditional consumption: the row must still be exactly the record that was
    * read and unexpired when the transaction runs, so concurrent lookups keep
    * exactly one winner. No `RETURNING` row means another request won the race.
+   * The row is marked instead of deleted so a later renewal of the same string
+   * is rejected with an explicit error.
    */
   private consume(code: string, pairing: PairingRow): boolean {
     const now = Date.now();
     const [winner] = this.ctx.storage.transactionSync(() => this.ctx.storage.sql.exec(
-      "DELETE FROM codes WHERE code = ? AND device_id = ? AND expires_at = ? AND expires_at > ? RETURNING code",
+      "UPDATE codes SET consumed = 1 WHERE code = ? AND device_id = ? AND expires_at = ? " +
+        "AND consumed = 0 AND expires_at > ? RETURNING code",
       code, pairing.device_id, pairing.expires_at, now,
     ).toArray());
     if (winner) return true;
     // Losing the race may leave a row that expired meanwhile; lookups must not
-    // keep reporting it as valid. A renewed or replaced row is left alone.
-    this.ctx.storage.sql.exec("DELETE FROM codes WHERE code = ? AND expires_at <= ?", code, now);
+    // keep reporting it as valid. A renewed, replaced or consumed row is left alone.
+    this.ctx.storage.sql.exec(
+      "DELETE FROM codes WHERE code = ? AND consumed = 0 AND expires_at <= ?", code, now,
+    );
     return false;
   }
 
   async alarm(): Promise<void> {
+    // A repeated alarm is harmless: every step is keyed by time and deletes
+    // only rows that are still expired, so nothing is applied twice.
+    this.alarms.fired();
     const now = Date.now();
     this.rateLimit.prune(now);
-    // Keep expired codes briefly so lookups can distinguish expiry from an unknown code.
+    // Keep expired codes briefly so lookups can distinguish expiry from an
+    // unknown code and renewals can refuse a consumed string.
     this.ctx.storage.sql.exec("DELETE FROM codes WHERE expires_at <= ?", now - FIVE_MINUTES_MS);
     await this.scheduleCleanup();
   }
@@ -160,9 +218,6 @@ export class PairingDO extends DurableObject<Env> {
       "SELECT MIN(expires_at) + ? AS next FROM codes", FIVE_MINUTES_MS,
     ).one().next;
     const next = Math.min(codeExpiry ?? Infinity, this.rateLimit.nextExpiry() ?? Infinity);
-    if (Number.isFinite(next)) {
-      const current = await this.ctx.storage.getAlarm();
-      if (current === null || next < current) await this.ctx.storage.setAlarm(next);
-    }
+    if (Number.isFinite(next)) await this.alarms.schedule(next);
   }
 }

@@ -1453,5 +1453,37 @@
             <source>NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。</source>
             <translation>NyaDesk はバックグラウンドで実行中です。左クリックでウィンドウを開き、トレイアイコンを右クリックすると終了できます。</translation>
         </message>
+        <message>
+            <source>允许远程控制（键鼠）</source>
+            <translation>キーボード/マウスの遠隔操作を許可</translation>
+        </message>
+        <message>
+            <source>关闭后，其他设备连接本机时默认仅能观看屏幕，无法使用键盘和鼠标</source>
+            <translation>無効にすると、この PC に接続した他のデバイスは既定で画面の閲覧のみとなり、キーボードとマウスは使用できません。</translation>
+        </message>
+        <message>
+            <source>已允许远程控制（键鼠），后续会话可使用键盘和鼠标</source>
+            <translation>キーボード/マウスの遠隔操作を許可しました。以降のセッションではキーボードとマウスを使用できます。</translation>
+        </message>
+        <message>
+            <source>已关闭远程控制（键鼠），后续会话默认仅观看</source>
+            <translation>キーボード/マウスの遠隔操作を無効にしました。以降のセッションは既定で閲覧のみになります。</translation>
+        </message>
+        <message>
+            <source>撤销键鼠控制</source>
+            <translation>キーボード/マウス操作を取り消す</translation>
+        </message>
+        <message>
+            <source>保持画面观看，停止向被控端发送键盘与鼠标输入</source>
+            <translation>画面の閲覧は維持し、被操作側へのキーボード・マウス入力の送信を停止します。</translation>
+        </message>
+        <message>
+            <source>已撤销键鼠控制，继续观看画面</source>
+            <translation>キーボード/マウス操作を取り消しました。画面の閲覧は継続します。</translation>
+        </message>
+        <message>
+            <source>键鼠控制已撤销，本会话将仅观看画面</source>
+            <translation>キーボード/マウス操作は取り消し済みです。このセッションは閲覧のみになります。</translation>
+        </message>
     </context>
 </TS>

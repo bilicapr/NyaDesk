@@ -1,5 +1,7 @@
+import { auditLog } from "../audit";
 import { decodeBase64, isDeviceId, publicKeyIdentity } from "../auth";
 import { fail } from "../types";
+import { trustedClientIp } from "./client_ip";
 import { respond } from "./protocol";
 import { bearerJsonRoute, jsonRoute } from "./route";
 
@@ -7,30 +9,55 @@ import { bearerJsonRoute, jsonRoute } from "./route";
 // storage runs here, before `env.DEVICE_DO.get` instantiates a device object
 // and its SQLite database. The DO repeats the checks for its own callers.
 
-export const beginRegistration = jsonRoute(async ({ env, body }) => {
+export const beginRegistration = jsonRoute(async ({ request, env, body }) => {
+  const ip = trustedClientIp(request, env);
   const { device_id } = body;
-  if (!isDeviceId(device_id)) return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  const claimed = typeof device_id === "string" ? device_id : undefined;
+  if (!isDeviceId(device_id)) {
+    auditLog("register_begin", "fail", { device: claimed, ip, reason: "AUTH_FAILED" });
+    return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  }
   // Derive the ID from the presented key: a caller without a key hash matching
   // the claimed device ID cannot make this ID exist on the storage layer.
   const pubkey = decodeBase64(body.pubkey_b64, 32);
-  if (!pubkey) return respond(fail("AUTH_FAILED", "Invalid Ed25519 public key", 400));
+  if (!pubkey) {
+    auditLog("register_begin", "fail", { device: device_id, ip, reason: "AUTH_FAILED" });
+    return respond(fail("AUTH_FAILED", "Invalid Ed25519 public key", 400));
+  }
   if ((await publicKeyIdentity(pubkey)).deviceId !== device_id) {
+    auditLog("register_begin", "fail", { device: device_id, ip, reason: "AUTH_FAILED" });
     return respond(fail("AUTH_FAILED", "Public key does not match device ID", 400));
   }
-  return respond(await env.DEVICE_DO.getByName(device_id).begin(device_id, body.pubkey_b64));
+  const result = await env.DEVICE_DO.getByName(device_id).begin(device_id, body.pubkey_b64);
+  if (!result.ok) auditLog("register_begin", "fail", { device: device_id, ip, reason: result.error.code });
+  return respond(result);
 });
 
-export const completeRegistration = jsonRoute(async ({ env, body }) => {
+export const completeRegistration = jsonRoute(async ({ request, env, body }) => {
+  const ip = trustedClientIp(request, env);
   const { device_id, challenge_b64, signature_b64, name, platform } = body;
-  if (!isDeviceId(device_id)) return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  const claimed = typeof device_id === "string" ? device_id : undefined;
+  if (!isDeviceId(device_id)) {
+    auditLog("register_complete", "fail", { device: claimed, ip, reason: "AUTH_FAILED" });
+    return respond(fail("AUTH_FAILED", "Invalid device ID", 400));
+  }
   // Mirrors DeviceCredentials.complete so a malformed completion is rejected
   // without instantiating the DO.
   if (!decodeBase64(challenge_b64, 32) || !decodeBase64(signature_b64, 64) ||
       typeof name !== "string" || typeof platform !== "string") {
+    auditLog("register_complete", "fail", { device: device_id, ip, reason: "AUTH_FAILED" });
     return respond(fail("AUTH_FAILED", "Invalid registration response", 400));
   }
-  return respond(await env.DEVICE_DO.getByName(device_id).complete(device_id, body));
+  const result = await env.DEVICE_DO.getByName(device_id).complete(device_id, body);
+  if (!result.ok) auditLog("register_complete", "fail", { device: device_id, ip, reason: result.error.code });
+  return respond(result);
 });
 
-export const revokeToken = bearerJsonRoute(async ({ env, bearer }) =>
-  respond(await env.DEVICE_DO.getByName(bearer.deviceId).revoke(bearer.token)));
+export const revokeToken = bearerJsonRoute(async ({ request, env, bearer }) => {
+  const ip = trustedClientIp(request, env);
+  const result = await env.DEVICE_DO.getByName(bearer.deviceId).revoke(bearer.token);
+  auditLog("token_revoke", result.ok ? "ok" : "fail", result.ok
+    ? { device: bearer.deviceId, ip }
+    : { device: bearer.deviceId, ip, reason: result.error.code });
+  return respond(result);
+});

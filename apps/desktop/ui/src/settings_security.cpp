@@ -177,6 +177,20 @@ void SettingsPage::buildSecurityTab() {
         });
         cl->addWidget(makeSettingsRow(card, QStringLiteral("shield"),
                                       QT_TRANSLATE_NOOP("NyaDesk", "允许他人远程协助"), {}, swCtrl));
+
+        // Keyboard/mouse grant is independent from auto-accept: a user can
+        // accept connections but still restrict them to screen viewing.
+        cl->addWidget(makeSeparator(card));
+        auto *controlSwCtrl = makeSwitchControl(card, &m_allowControl, true);
+        connect(m_allowControl, &QAbstractButton::toggled, this, [this](bool checked) {
+            emit allowControlChanged(checked);
+        });
+        cl->addWidget(makeSettingsRow(
+            card, QStringLiteral("keyboard"),
+            QT_TRANSLATE_NOOP("NyaDesk", "允许远程控制（键鼠）"),
+            QT_TRANSLATE_NOOP("NyaDesk", "关闭后，其他设备连接本机时默认仅能观看屏幕，无法使用键盘和鼠标"),
+            controlSwCtrl));
+
         secLayout->addWidget(card);
     }
 
@@ -319,6 +333,10 @@ void SettingsPage::buildSecurityTab() {
 
 void SettingsPage::setPolicy(bool autoAccept) {
     setSwitchCheckedSilent(m_allowRemote, autoAccept);
+}
+
+void SettingsPage::setAllowControl(bool allowControl) {
+    setSwitchCheckedSilent(m_allowControl, allowControl);
 }
 
 void SettingsPage::setPairingPolicy(const QString &refresh, const QString &mode,

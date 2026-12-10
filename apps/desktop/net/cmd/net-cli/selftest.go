@@ -81,8 +81,10 @@ func selftest() error {
 			return err
 		}
 		cmd := exec.CommandContext(ctx, binaryPath, "--profile", profile, "--data-dir", dataDir)
+		// The selftest attaches from this CLI binary, which is neither the UI nor
+		// the host; opt the freshly built daemon out of image-path verification.
 		cmd.Env = append(os.Environ(), "NYADESK_SESSION_PASSWORD=local-selftest",
-			"NYADESK_ALLOW_LOOPBACK_CANDIDATES=1")
+			"NYADESK_ALLOW_LOOPBACK_CANDIDATES=1", "NYADESK_IPC_ALLOW_UNVERIFIED_PEERS=1")
 		logPath := filepath.Join(root, profile+".log")
 		log, err := os.Create(logPath)
 		if err != nil {

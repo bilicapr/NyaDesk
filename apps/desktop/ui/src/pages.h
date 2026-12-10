@@ -122,6 +122,7 @@ public:
                      int bitrateKbps, const QString &resolution, const QString &codec,
                      bool allowInsecureHttp, bool preferPhysicalUdp);
     void setPolicy(bool autoAccept);
+    void setAllowControl(bool allowControl);
     void setPairingPolicy(const QString &refresh, const QString &mode, const QString &customCode);
     void appendLog(const QString &text);
     void setSaveResult(bool ok, const QString &message);
@@ -136,6 +137,7 @@ signals:
     void qualitySaveRequested(const QJsonObject &settings);
     void networkSaveRequested(const QJsonObject &settings);
     void policyChanged(bool autoAccept);
+    void allowControlChanged(bool allowControl);
     void pairingPolicyChanged(const QString &refresh, const QString &mode, const QString &customCode);
 
 protected:
@@ -168,6 +170,7 @@ private:
 
     // 安全
     SwitchButton *m_allowRemote = nullptr;
+    SwitchButton *m_allowControl = nullptr;
     QComboBox *m_pairModeCombo = nullptr;
     QLabel *m_customCodeState = nullptr;
     SwitchButton *m_allowInsecureHttp = nullptr;

@@ -364,6 +364,14 @@ void ControlCenterMenu::rebuild() {
     // 6. 安全 submenu
     QMenu *secMenu = createStyledSubmenu(QStringLiteral("shield"), I18n::tr("安全"), this);
     {
+        auto *aRevoke = addRichItem(
+            secMenu, QStringLiteral("keyboard"), I18n::tr("撤销键鼠控制"),
+            I18n::tr("保持画面观看，停止向被控端发送键盘与鼠标输入"));
+        connect(aRevoke, &QAction::triggered, this, &ControlCenterMenu::revokeControlRequested);
+        aRevoke->setEnabled(m_state.hostControlGranted);
+
+        secMenu->addSeparator();
+
         auto *aLockAfter = addRichItem(
             secMenu, m_state.lockOnDisconnect ? QStringLiteral("check") : QString(),
             I18n::tr("远程结束后，被控端自动锁屏"), QString(), QString(),

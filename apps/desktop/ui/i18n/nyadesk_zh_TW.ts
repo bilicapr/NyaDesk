@@ -1453,5 +1453,37 @@
             <source>NyaDesk 仍在后台运行。左键打开窗口，右键托盘图标可退出。</source>
             <translation>NyaDesk 仍在背景執行。左鍵開啟視窗，右鍵點擊托盤圖示可結束。</translation>
         </message>
+        <message>
+            <source>允许远程控制（键鼠）</source>
+            <translation>允許遠端控制（鍵鼠）</translation>
+        </message>
+        <message>
+            <source>关闭后，其他设备连接本机时默认仅能观看屏幕，无法使用键盘和鼠标</source>
+            <translation>關閉後，其他裝置連線到本機時預設僅能觀看畫面，無法使用鍵盤和滑鼠。</translation>
+        </message>
+        <message>
+            <source>已允许远程控制（键鼠），后续会话可使用键盘和鼠标</source>
+            <translation>已允許遠端控制（鍵鼠），後續工作階段可使用鍵盤和滑鼠。</translation>
+        </message>
+        <message>
+            <source>已关闭远程控制（键鼠），后续会话默认仅观看</source>
+            <translation>已關閉遠端控制（鍵鼠），後續工作階段預設僅觀看。</translation>
+        </message>
+        <message>
+            <source>撤销键鼠控制</source>
+            <translation>撤銷鍵鼠控制</translation>
+        </message>
+        <message>
+            <source>保持画面观看，停止向被控端发送键盘与鼠标输入</source>
+            <translation>保持畫面觀看，停止向被控端傳送鍵盤與滑鼠輸入。</translation>
+        </message>
+        <message>
+            <source>已撤销键鼠控制，继续观看画面</source>
+            <translation>已撤銷鍵鼠控制，繼續觀看畫面。</translation>
+        </message>
+        <message>
+            <source>键鼠控制已撤销，本会话将仅观看画面</source>
+            <translation>鍵鼠控制已撤銷，本工作階段將僅觀看畫面。</translation>
+        </message>
     </context>
 </TS>

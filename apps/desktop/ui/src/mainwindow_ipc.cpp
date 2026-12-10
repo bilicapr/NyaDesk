@@ -57,6 +57,19 @@ void MainWindow::setupDaemonConnection() {
     connect(m_settings, &SettingsPage::pairingPolicyChanged, this, syncPairingPolicy);
     connect(m_assist, &AssistPage::policyChanged, this, &MainWindow::onPolicyChanged);
     connect(m_settings, &SettingsPage::policyChanged, this, &MainWindow::onPolicyChanged);
+    connect(m_settings, &SettingsPage::allowControlChanged, this, [this](bool allowControl) {
+        if (!m_net->isConnected()) {
+            appendLog(I18n::tr("守护进程未连接，策略未保存。"));
+            return;
+        }
+        const QString id = m_net->sendRequest(
+            QStringLiteral("settings.update"),
+            QJsonObject{{QStringLiteral("allow_control"), allowControl}});
+        m_pending.insert(id, QStringLiteral("allow_control.update"));
+        appendLog(allowControl
+                      ? I18n::tr("已允许远程控制（键鼠），后续会话可使用键盘和鼠标")
+                      : I18n::tr("已关闭远程控制（键鼠），后续会话默认仅观看"));
+    });
     connect(m_settings, &SettingsPage::qualitySaveRequested, this, [this](const QJsonObject &settings) {
         if (!m_net->isConnected()) {
             m_settings->setSaveResult(false, I18n::tr("守护进程未连接"));
@@ -217,6 +230,7 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         const bool online =
             result.value(QStringLiteral("server_connected")).toBool();
         const bool autoAccept = result.value(QStringLiteral("auto_accept")).toBool();
+        const bool allowControl = result.value(QStringLiteral("allow_control")).toBool(true);
         const QString pairRefresh = result.value(QStringLiteral("pairing_refresh")).toString();
         const QString pairMode = result.value(QStringLiteral("pairing_mode")).toString();
         const QString pairCustom = result.value(QStringLiteral("pairing_custom_code")).toString();
@@ -224,6 +238,7 @@ void MainWindow::onResponse(const QString &id, bool ok, const QJsonObject &resul
         m_assist->setPolicy(autoAccept);
         m_assist->setPairingPolicy(pairRefresh, pairMode, pairCustom);
         m_settings->setPolicy(autoAccept);
+        m_settings->setAllowControl(allowControl);
         m_settings->setPairingPolicy(pairRefresh, pairMode, pairCustom);
         m_pairCode = AssistPairing::setCode(*m_assist,
             result.value(QStringLiteral("pairing_code")).toString(),

@@ -2,6 +2,7 @@ import {
   decodeBase64, hashToken, invalidDeviceToken, makeChallenge, makeToken, publicKeyIdentity,
   tokenMatches, verifyRegistration,
 } from "../auth";
+import type { AlarmScheduler } from "../alarm";
 import { fail, FIVE_MINUTES_MS, ok, type DeviceRecord, type JsonObject, type Result } from "../types";
 
 const DEVICE_KEY = "device";
@@ -13,6 +14,7 @@ const TOKEN_HASH_KEY = "token_hash";
 const MAX_PENDING_CHALLENGES = 32;
 
 type PendingChallenge = {
+  device_id: string;
   pubkey_b64: string;
   fingerprint: string;
   expires_at: number;
@@ -22,13 +24,23 @@ export class DeviceCredentials {
   constructor(
     private readonly storage: DurableObjectStorage,
     private readonly onTokenChanged: (deviceId: string) => Promise<void>,
+    private readonly alarms: AlarmScheduler,
   ) {
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS challenges (
       challenge_b64 TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL,
       pubkey_b64 TEXT NOT NULL,
       fingerprint TEXT NOT NULL,
       expires_at INTEGER NOT NULL
     )`);
+    // Challenges issued before rows carried a device ID keep working until
+    // their five-minute expiry; only new rows are isolated by (device, key).
+    const columns = new Set(
+      storage.sql.exec<{ name: string }>("PRAGMA table_info(challenges)").toArray().map((column) => column.name),
+    );
+    if (!columns.has("device_id")) {
+      storage.sql.exec("ALTER TABLE challenges ADD COLUMN device_id TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   record(): DeviceRecord | undefined {
@@ -65,20 +77,22 @@ export class DeviceCredentials {
     sql.exec("DELETE FROM challenges WHERE expires_at <= ?", now);
     if (sql.exec<{ count: number }>("SELECT COUNT(*) AS count FROM challenges").one().count >= MAX_PENDING_CHALLENGES) {
       // The cap bounds stored rows; it is not meant to lock a key out of its own
-      // retries. A caller asking for another challenge for the same public key
-      // evicts its own oldest pending one, so it can never exhaust itself and
-      // then wait for expiry. Rows of other keys still hold the quota, so the
-      // cross-source limit is unchanged.
+      // retries. A caller asking for another challenge for the same device and
+      // public key evicts its own oldest pending one, so it can never exhaust
+      // itself and then wait for expiry. Another device's rows (even ones that
+      // somehow present the same key) are never touched, so challenges cannot
+      // be evicted cross-device.
       const evicted = sql.exec(
         `DELETE FROM challenges WHERE challenge_b64 = (
-           SELECT challenge_b64 FROM challenges WHERE pubkey_b64 = ? ORDER BY expires_at, rowid LIMIT 1
-         ) RETURNING challenge_b64`, pubkeyB64,
+           SELECT challenge_b64 FROM challenges WHERE device_id = ? AND pubkey_b64 = ?
+           ORDER BY expires_at, rowid LIMIT 1
+         ) AND device_id = ? RETURNING challenge_b64`, deviceId, pubkeyB64, deviceId,
       ).toArray().length > 0;
       if (!evicted) return fail("RATE_LIMITED", "Too many pending registration challenges", 429);
     }
     const challenge = { challenge_b64: makeChallenge(), expires_at: now + FIVE_MINUTES_MS };
-    sql.exec("INSERT INTO challenges VALUES (?, ?, ?, ?)",
-      challenge.challenge_b64, pubkeyB64, identity.fingerprint, challenge.expires_at);
+    sql.exec("INSERT INTO challenges (challenge_b64, device_id, pubkey_b64, fingerprint, expires_at) VALUES (?, ?, ?, ?, ?)",
+      challenge.challenge_b64, deviceId, pubkeyB64, identity.fingerprint, challenge.expires_at);
     await this.scheduleCleanup();
     return ok(challenge);
   }
@@ -92,10 +106,15 @@ export class DeviceCredentials {
     }
 
     // Claim the nonce before awaiting crypto so concurrent completions cannot reuse it.
+    // The row is deleted only when it belongs to this device (legacy rows carry
+    // an empty device ID), so one caller cannot destroy another device's
+    // pending challenge just by presenting its nonce.
     const [challenge] = this.storage.sql.exec<PendingChallenge>(
-      "DELETE FROM challenges WHERE challenge_b64 = ? RETURNING pubkey_b64, fingerprint, expires_at", challenge_b64,
+      "DELETE FROM challenges WHERE challenge_b64 = ? AND (device_id = ? OR device_id = '') " +
+        "RETURNING device_id, pubkey_b64, fingerprint, expires_at", challenge_b64, deviceId,
     ).toArray();
-    if (!challenge || challenge.expires_at <= Date.now() ||
+    if (!challenge || (challenge.device_id !== "" && challenge.device_id !== deviceId) ||
+        challenge.expires_at <= Date.now() ||
         !(await verifyRegistration(challenge.pubkey_b64, deviceId, challenge_b64, signature))) {
       return fail("AUTH_FAILED", "Invalid or expired registration challenge or signature", 401);
     }
@@ -129,6 +148,8 @@ export class DeviceCredentials {
   }
 
   async alarm(): Promise<void> {
+    // Idempotent by construction: only rows already expired at this instant are
+    // removed, so a repeated trigger performs no additional work.
     this.storage.sql.exec("DELETE FROM challenges WHERE expires_at <= ?", Date.now());
     await this.scheduleCleanup();
   }
@@ -142,9 +163,6 @@ export class DeviceCredentials {
     const { next } = this.storage.sql.exec<{ next: number | null }>(
       "SELECT MIN(expires_at) AS next FROM challenges",
     ).one();
-    if (next !== null) {
-      const current = await this.storage.getAlarm();
-      if (current === null || next < current) await this.storage.setAlarm(next);
-    }
+    if (next !== null) await this.alarms.schedule(next);
   }
 }

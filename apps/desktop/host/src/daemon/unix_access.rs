@@ -174,7 +174,7 @@ impl Host<'_> {
             self.inputs.record(event);
             return true;
         }
-        match desktop.access.inject(event).await {
+        match desktop.access.inject(event.clone()).await {
             Ok(()) => self.inputs.record(event),
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 tracing::debug!(%error, "unsupported native input event");
@@ -198,7 +198,7 @@ impl Host<'_> {
         }
         let result = tokio::time::timeout(Duration::from_millis(800), async {
             for event in releases {
-                match desktop.access.inject(event).await {
+                match desktop.access.inject(event.clone()).await {
                     Ok(()) => self.inputs.record(event),
                     Err(error) => tracing::debug!(%error, "native desktop could not release input"),
                 }

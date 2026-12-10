@@ -292,6 +292,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("lock_screen")}});
         showToast(I18n::tr("已向被控端发送锁屏指令"));
     });
+    connect(m_menu, &ControlCenterMenu::revokeControlRequested, this,
+            &RemoteViewWindow::revokeRemoteControl);
     connect(m_menu, &ControlCenterMenu::muteHostToggled, this, [this](bool enabled) {
         m_state.muteHost = enabled;
         m_menu->setState(m_state);
@@ -582,12 +584,24 @@ void RemoteViewWindow::detachVideoSink() {
 }
 
 void RemoteViewWindow::sendControl(const QJsonObject &params) {
-    if (!m_sessionEnded && m_net)
-        m_net->sendSessionControl(m_sessionId, params);
+    if (m_sessionEnded || !m_net)
+        return;
+    // Single gate for session-permission sensitive requests: even if a menu
+    // action or a stale UI state slips through, a view-only session must not
+    // send clipboard contents or lock-screen requests to the controlled side.
+    const QString action = params.value(QStringLiteral("action")).toString();
+    if (action == QLatin1String("clipboard") || action == QLatin1String("lock_screen")) {
+        if (!hasEffectiveControl())
+            return;
+    } else if (action == QLatin1String("clipboard_sync") &&
+               params.value(QStringLiteral("enabled")).toBool() && !hasEffectiveControl()) {
+        return;
+    }
+    m_net->sendSessionControl(m_sessionId, params);
 }
 
 bool RemoteViewWindow::hasControlGrant() const {
-    return !m_sessionEnded && m_viewAllowed && m_controlAllowed;
+    return !m_sessionEnded && !m_controlRevoked && m_viewAllowed && m_controlAllowed;
 }
 
 bool RemoteViewWindow::hasEffectiveControl() const {
@@ -604,6 +618,13 @@ void RemoteViewWindow::setViewOnly(bool enabled) {
     if (m_state.viewOnly == enabled)
         return;
 
+    if (!enabled && m_controlRevoked) {
+        // Revoking control is a one-way action for this session: the grant is
+        // not silently reclaimed just because net re-sends control=true.
+        showToast(I18n::tr("键鼠控制已撤销，本会话将仅观看画面"));
+        return;
+    }
+
     if (enabled) {
         // Queue revocations before changing local state or accepting further clipboard changes.
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("clipboard_sync")},
@@ -616,6 +637,7 @@ void RemoteViewWindow::setViewOnly(bool enabled) {
     }
 
     m_state.viewOnly = enabled;
+    m_state.hostControlGranted = hasControlGrant();
     m_state.hostControlAllowed = hasEffectiveControl();
     m_view->setControlEnabled(m_state.hostControlAllowed);
     m_menu->setState(m_state);
@@ -625,12 +647,34 @@ void RemoteViewWindow::setViewOnly(bool enabled) {
                       : I18n::tr("已恢复远程控制"));
 }
 
+void RemoteViewWindow::revokeRemoteControl() {
+    if (m_sessionEnded || !hasControlGrant())
+        return;
+    // Ask the controlling side to drop its keyboard/mouse grant while keeping
+    // the video stream. `control_revoked` is the existing session.control
+    // action from proto/protocol.md; no new wire field is introduced.
+    sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("control_revoked")}});
+    if (!m_state.viewOnly)
+        setViewOnly(true);
+    m_controlRevoked = true;
+    m_state.hostControlGranted = false;
+    m_state.hostControlAllowed = false;
+    m_view->setControlEnabled(false);
+    m_menu->setState(m_state);
+    showToast(I18n::tr("已撤销键鼠控制，继续观看画面"));
+}
+
 void RemoteViewWindow::handleControlEvent(const QJsonObject &data) {
     if (m_sessionEnded)
         return;
     const QString action = data.value(QStringLiteral("action")).toString();
     if (action == QLatin1String("control_revoked")) {
         setPermission(m_viewAllowed, false);
+        m_controlRevoked = true;
+        m_state.hostControlGranted = false;
+        m_state.hostControlAllowed = false;
+        m_view->setControlEnabled(false);
+        m_menu->setState(m_state);
         return;
     }
     if (action == QLatin1String("host_stats")) {
@@ -690,6 +734,7 @@ void RemoteViewWindow::setPermission(bool view, bool control) {
     }
     m_viewAllowed = view;
     m_controlAllowed = control;
+    m_state.hostControlGranted = hasControlGrant();
     m_state.hostControlAllowed = hasEffectiveControl();
     m_view->setControlEnabled(m_state.hostControlAllowed);
     m_screenTabs->setEnabled(!m_sessionEnded && view);
@@ -715,6 +760,7 @@ void RemoteViewWindow::setStatus(double rttMs, const QString &addr, const QStrin
 
 void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     m_sessionEnded = true;
+    m_state.hostControlGranted = false;
     m_state.hostControlAllowed = false;
     m_menu->setState(m_state);
     detachVideoSink();

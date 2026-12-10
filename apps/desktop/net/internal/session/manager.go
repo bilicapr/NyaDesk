@@ -101,6 +101,7 @@ type entry struct {
 	pairingCode, fromName, fromPlatform string
 	videoCodecs                         []string
 	viewOnly                            bool
+	controlRevoked                      atomic.Bool // 任一端撤销键鼠后输入双向停发，仅保留画面
 	relayEnabled                        bool
 	relayURL                            string
 	initial                             []signal.Candidate

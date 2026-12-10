@@ -101,9 +101,10 @@ func TestControlPayloadNullDoesNotPanic(t *testing.T) {
 	}
 }
 
-// newControlPayloadPair wires two loopback QUIC peers and authorizes a view-only
-// session, so the returned client session is the UI side of a live link.
-func newControlPayloadPair(t *testing.T, ctx context.Context) (uiSess, hostSess *quicx.Session, hostID *device.Identity) {
+// newControlPayloadPair wires two loopback QUIC peers and authorizes a session
+// with the requested control grant, so the returned client session is the UI
+// side of a live link.
+func newControlPayloadPair(t *testing.T, ctx context.Context, allowControl bool) (uiSess, hostSess *quicx.Session, hostID *device.Identity) {
 	t.Helper()
 	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	newPeer := func() (*quicx.Transport, *device.Identity, netip.AddrPort) {
@@ -154,7 +155,7 @@ func newControlPayloadPair(t *testing.T, ctx context.Context) (uiSess, hostSess 
 			errCh <- err
 			return
 		}
-		s, err := quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: false}, "")
+		s, err := quicx.AuthorizeHost(ctx, h, quicx.Permission{View: true, Control: allowControl}, "")
 		if err != nil {
 			errCh <- err
 			return
@@ -162,7 +163,7 @@ func newControlPayloadPair(t *testing.T, ctx context.Context) (uiSess, hostSess 
 		hostCh <- s
 	}()
 
-	ui, err := quicx.AuthorizeClient(ctx, conn, "802", "", true)
+	ui, err := quicx.AuthorizeClient(ctx, conn, "802", "", !allowControl)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +193,7 @@ func TestRejectedControlBodyDoesNotAdvanceSession(t *testing.T) {
 	slog.SetDefault(slog.New(logs))
 	t.Cleanup(func() { slog.SetDefault(previousLogger) })
 
-	uiSess, hostSess, hostID := newControlPayloadPair(t, ctx)
+	uiSess, hostSess, hostID := newControlPayloadPair(t, ctx, false)
 	sink := &fakeSink{}
 	uiID, err := device.Load(t.TempDir())
 	if err != nil {

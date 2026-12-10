@@ -2,9 +2,11 @@ package signal
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,5 +153,47 @@ func TestDialRelayCredentialScope(t *testing.T) {
 	}
 	if relayRec.count() != 1 {
 		t.Fatalf("cleared credential still dialed: %v", relayRec.seen())
+	}
+}
+
+// TestAcceptThenCloseDoesNotResetReconnectBackoff pins G-N8: a server that
+// completes the hello handshake and immediately closes must not reset the
+// backoff, otherwise reconnects stay at the 300ms floor forever.
+func TestAcceptThenCloseDoesNotResetReconnectBackoff(t *testing.T) {
+	identity, err := device.Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handshakes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		conn, err := websocket.Accept(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		if _, _, err := conn.Read(req.Context()); err != nil {
+			return
+		}
+		handshakes.Add(1)
+		data, err := json.Marshal(Message{Type: "hello_ok", Proto: 1, DeviceID: identity.ID})
+		if err != nil {
+			return
+		}
+		_ = conn.Write(req.Context(), websocket.MessageText, data)
+		// Return at once: accept-then-close.
+	}))
+	defer srv.Close()
+	if err := identity.SaveToken(srv.URL, "test-token"); err != nil {
+		t.Fatal(err)
+	}
+	client := New(srv.URL, identity)
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
+	client.Run(ctx, "test", "windows", func(Message) {}, func(bool, error) {})
+	if n := handshakes.Load(); n > 5 {
+		t.Fatalf("accept-then-close produced %d handshakes in 2.5s; backoff was reset", n)
+	}
+	if n := handshakes.Load(); n < 2 {
+		t.Fatalf("expected at least two reconnect attempts, got %d", n)
 	}
 }

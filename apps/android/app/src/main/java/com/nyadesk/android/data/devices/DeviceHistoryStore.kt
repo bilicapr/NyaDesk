@@ -3,6 +3,8 @@ package com.nyadesk.android.data.devices
 import android.content.Context
 import com.nyadesk.android.core.ProtocolJson
 import com.nyadesk.android.domain.devices.RecentDevice
+import com.nyadesk.android.domain.devices.TargetInputKind
+import com.nyadesk.android.domain.devices.classifyTargetInput
 import kotlinx.serialization.builtins.ListSerializer
 
 private const val PREFS_NAME = "nyadesk_ui_prefs"
@@ -17,13 +19,19 @@ internal class DeviceHistoryStore(context: Context) {
         return runCatching {
             ProtocolJson.decodeFromString(ListSerializer(RecentDevice.serializer()), raw)
         }.getOrDefault(emptyList())
+            // Never surface legacy recents that stored a reusable pairing-code secret.
+            .filter { isPersistable(it) }
     }
 
     fun save(items: List<RecentDevice>) {
         runCatching {
-            val encoded = ProtocolJson.encodeToString(ListSerializer(RecentDevice.serializer()), items)
+            val persistable = items.filter { isPersistable(it) }
+            val encoded = ProtocolJson.encodeToString(ListSerializer(RecentDevice.serializer()), persistable)
             prefs.edit().putString(KEY_RECENT_DEVICES, encoded).apply()
         }
     }
 
+    /** Recents may only persist stable device IDs, never pairing codes / connect secrets. */
+    private fun isPersistable(device: RecentDevice): Boolean =
+        classifyTargetInput(device.target) == TargetInputKind.DEVICE_ID
 }

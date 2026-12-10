@@ -520,6 +520,9 @@ func TestEngineRejectIncomingSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer hostEng.Close()
+	// A host that is not serving must refuse offers; this test exercises the
+	// rejection path, so mark the host role active first.
+	hostEng.SetRoleActive(RoleHost, true)
 
 	ctrlEng, err := Start(Config{
 		DataDir:    t.TempDir(),

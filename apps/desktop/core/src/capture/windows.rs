@@ -34,8 +34,8 @@ use ::windows::Win32::Graphics::Dxgi::{
 };
 use ::windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, MONITOR_DEFAULTTOPRIMARY,
-    MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
+    MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
 };
 use ::windows::core::{Error as WinError, Interface, Result as WinResult};
 
@@ -467,6 +467,58 @@ struct GdiFallback {
     top: i32,
     width: u32,
     height: u32,
+    /// Screen-compatible memory DC + bitmap reused across frames (W-N8);
+    /// rebuilt only when the target geometry changes.
+    surface: Option<GdiSurface>,
+}
+
+struct GdiSurface {
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old: HGDIOBJ,
+    width: u32,
+    height: u32,
+}
+
+impl GdiSurface {
+    fn create(width: u32, height: u32) -> Result<Self> {
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err(CaptureError::message("GDI GetDC failed"));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(CaptureError::message("GDI CreateCompatibleDC failed"));
+            }
+            let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+            if bitmap.is_invalid() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(CaptureError::message("GDI CreateCompatibleBitmap failed"));
+            }
+            let old = SelectObject(mem_dc, bitmap.into());
+            let _ = ReleaseDC(None, screen_dc);
+            Ok(Self {
+                mem_dc,
+                bitmap,
+                old,
+                width,
+                height,
+            })
+        }
+    }
+}
+
+impl Drop for GdiSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old);
+            let _ = DeleteObject(self.bitmap.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
 }
 
 impl GdiFallback {
@@ -484,7 +536,19 @@ impl GdiFallback {
             top: info.top,
             width: info.width,
             height: info.height,
+            surface: None,
         })
+    }
+
+    /// Returns the cached DC/bitmap, recreating them only after a geometry change.
+    fn cached_surface(&mut self) -> Result<&GdiSurface> {
+        let stale = self.surface.as_ref().map_or(true, |surface| {
+            surface.width != self.width || surface.height != self.height
+        });
+        if stale {
+            self.surface = Some(GdiSurface::create(self.width, self.height)?);
+        }
+        Ok(self.surface.as_ref().expect("GDI surface was just created"))
     }
 
     fn grab(
@@ -495,34 +559,23 @@ impl GdiFallback {
         cap_target: Option<(u32, u32, CaptureTarget)>,
         scratch: &mut ScratchPool,
     ) -> Result<Frame> {
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let stride = self.width as usize * 4;
-        let byte_len = stride * self.height as usize;
+        let (left, top) = (self.left, self.top);
+        let width = self.width;
+        let height = self.height;
+        let w = width as i32;
+        let h = height as i32;
+        let stride = width as usize * 4;
+        let byte_len = stride * height as usize;
+        let surface = self.cached_surface()?;
 
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
                 return Err(CaptureError::message("GDI GetDC failed"));
             }
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::message("GDI CreateCompatibleDC failed"));
-            }
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            if bmp.is_invalid() {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::message("GDI CreateCompatibleBitmap failed"));
-            }
-            let old = SelectObject(mem_dc, bmp.into());
-            let blt = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), self.left, self.top, SRCCOPY);
+            let blt = BitBlt(surface.mem_dc, 0, 0, w, h, Some(screen_dc), left, top, SRCCOPY);
+            let _ = ReleaseDC(None, screen_dc);
             if blt.is_err() {
-                let _ = SelectObject(mem_dc, old);
-                let _ = DeleteObject(bmp.into());
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
                 return Err(CaptureError::message("GDI BitBlt failed"));
             }
 
@@ -538,26 +591,22 @@ impl GdiFallback {
             };
             scratch.bgra.resize(byte_len, 0);
             let lines = GetDIBits(
-                mem_dc,
-                bmp,
+                surface.mem_dc,
+                surface.bitmap,
                 0,
-                self.height,
+                height,
                 Some(scratch.bgra.as_mut_ptr().cast()),
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
-            let _ = SelectObject(mem_dc, old);
-            let _ = DeleteObject(bmp.into());
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
             if lines == 0 {
                 return Err(CaptureError::message("GDI GetDIBits failed"));
             }
         }
 
         let bgra_frame = Frame {
-            width: self.width,
-            height: self.height,
+            width,
+            height,
             screen,
             pts_us,
             seq,

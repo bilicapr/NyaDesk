@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
 
 /**
  * Android [AccessibilityService] singleton bridge executing remote touch gestures,
@@ -27,6 +28,12 @@ class NyaDeskAccessibilityService : AccessibilityService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val gestureQueue = ArrayDeque<GestureDescription>()
     private var gestureInFlight = false
+
+    // Text / edit-key injection walks the accessibility tree (BFS over all windows' nodes).
+    // Run it on a dedicated worker so remote typing cannot stall the main thread.
+    private val nodeEditExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "nyadesk-a11y-edit").apply { isDaemon = true }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -50,6 +57,7 @@ class NyaDeskAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         clearServiceInstance()
+        nodeEditExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -63,41 +71,58 @@ class NyaDeskAccessibilityService : AccessibilityService() {
     }
 
     fun executeAction(action: HostInputAction) {
-        mainHandler.post {
-            when (action) {
-                is HostInputAction.Tap -> enqueueStroke(
-                    startX = action.x,
-                    startY = action.y,
-                    endX = action.x,
-                    endY = action.y,
-                    durationMs = action.durationMs,
-                )
-                is HostInputAction.LongPress -> enqueueStroke(
-                    startX = action.x,
-                    startY = action.y,
-                    endX = action.x,
-                    endY = action.y,
-                    durationMs = action.durationMs,
-                )
-                is HostInputAction.Drag -> enqueueStroke(
-                    startX = action.startX,
-                    startY = action.startY,
-                    endX = action.endX,
-                    endY = action.endY,
-                    durationMs = action.durationMs,
-                )
-                is HostInputAction.ScrollSwipe -> enqueueStroke(
-                    startX = action.startX,
-                    startY = action.startY,
-                    endX = action.endX,
-                    endY = action.endY,
-                    durationMs = action.durationMs,
-                )
-                is HostInputAction.GlobalAction -> executeGlobalAction(action.action)
-                is HostInputAction.InsertText -> insertTextIntoFocusedNode(action.text)
-                is HostInputAction.EditKey -> executeEditAction(action.action)
-            }
+        when (action) {
+            is HostInputAction.InsertText, is HostInputAction.EditKey -> submitNodeEdit(action)
+            else -> mainHandler.post { dispatchOnMainThread(action) }
         }
+    }
+
+    private fun dispatchOnMainThread(action: HostInputAction) {
+        when (action) {
+            is HostInputAction.Tap -> enqueueStroke(
+                startX = action.x,
+                startY = action.y,
+                endX = action.x,
+                endY = action.y,
+                durationMs = action.durationMs,
+            )
+            is HostInputAction.LongPress -> enqueueStroke(
+                startX = action.x,
+                startY = action.y,
+                endX = action.x,
+                endY = action.y,
+                durationMs = action.durationMs,
+            )
+            is HostInputAction.Drag -> enqueueStroke(
+                startX = action.startX,
+                startY = action.startY,
+                endX = action.endX,
+                endY = action.endY,
+                durationMs = action.durationMs,
+            )
+            is HostInputAction.ScrollSwipe -> enqueueStroke(
+                startX = action.startX,
+                startY = action.startY,
+                endX = action.endX,
+                endY = action.endY,
+                durationMs = action.durationMs,
+            )
+            is HostInputAction.GlobalAction -> executeGlobalAction(action.action)
+            // InsertText / EditKey are handled on the node-edit worker (see submitNodeEdit).
+            is HostInputAction.InsertText, is HostInputAction.EditKey -> Unit
+        }
+    }
+
+    private fun submitNodeEdit(action: HostInputAction) {
+        runCatching {
+            nodeEditExecutor.execute {
+                when (action) {
+                    is HostInputAction.InsertText -> insertTextIntoFocusedNode(action.text)
+                    is HostInputAction.EditKey -> executeEditAction(action.action)
+                    else -> Unit
+                }
+            }
+        }.onFailure { Log.w(TAG, "Node edit task rejected: ${it.message}") }
     }
 
     fun performGlobalLockScreen() {
@@ -346,27 +371,34 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         }
     }
 
+    private class TraversalNode(val node: AccessibilityNodeInfo, val depth: Int)
+
     private fun findEditableInRoot(): AccessibilityNodeInfo? {
         val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+        val queue = ArrayDeque<TraversalNode>()
+        queue.add(TraversalNode(root, depth = 0))
         var match: AccessibilityNodeInfo? = null
+        var visited = 0
         try {
-            while (queue.isNotEmpty() && match == null) {
-                val node = queue.pollFirst() ?: continue
+            while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+                val current = queue.pollFirst() ?: continue
+                val node = current.node
+                visited++
                 if (node.isEditable && node.isFocused) {
                     match = node
                     break
                 }
-                val childCount = node.childCount
-                for (i in 0 until childCount) {
-                    node.getChild(i)?.let { queue.addLast(it) }
+                if (current.depth < MAX_TRAVERSAL_DEPTH) {
+                    val childCount = node.childCount
+                    for (i in 0 until childCount) {
+                        node.getChild(i)?.let { queue.addLast(TraversalNode(it, current.depth + 1)) }
+                    }
                 }
                 recycleCompat(node)
             }
         } finally {
             while (queue.isNotEmpty()) {
-                val leftover = queue.pollFirst() ?: continue
+                val leftover = queue.pollFirst()?.node ?: continue
                 if (leftover !== match) {
                     recycleCompat(leftover)
                 }
@@ -386,6 +418,8 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         private const val TAG = "NyaDeskA11yService"
         private const val MAX_PENDING_GESTURES = 8
         private const val MAX_GESTURE_DURATION_MS = 2_000L
+        private const val MAX_TRAVERSAL_NODES = 500
+        private const val MAX_TRAVERSAL_DEPTH = 30
 
         @Volatile
         var instance: NyaDeskAccessibilityService? = null

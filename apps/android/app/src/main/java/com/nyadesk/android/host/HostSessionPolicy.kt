@@ -23,13 +23,16 @@ internal class ActiveHostSessionRecord(
     var rttMs: Double = 0.0
     var relayQualityApplied: Boolean = false
 
+    /** Accessibility service availability; without it control input cannot be injected. */
+    var accessibilityEnabled: Boolean = true
+
     fun ready(): Boolean = accepted && connected
 
     fun effectivePermission(): SessionPermission {
         if (!ready()) return SessionPermission(view = false, control = false)
         val perm = permission
         val view = perm?.view ?: true
-        val control = view && allowControlPolicy && (perm?.control == true)
+        val control = view && allowControlPolicy && accessibilityEnabled && (perm?.control == true)
         return SessionPermission(view = view, control = control)
     }
 

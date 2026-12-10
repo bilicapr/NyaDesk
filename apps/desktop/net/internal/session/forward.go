@@ -110,7 +110,7 @@ func (m *Manager) Frame(role string, kind byte, data []byte) {
 		}
 		m.mu.Lock()
 		e := m.sessions[frame.SessionID]
-		ok := e != nil && e.role == role && e.state == Connected && e.link != nil && e.link.Permission.Control && !e.viewOnly
+		ok := e != nil && e.role == role && e.state == Connected && e.link != nil && e.link.Permission.Control && !e.viewOnly && !e.controlRevoked.Load()
 		m.mu.Unlock()
 		if !ok {
 			return
@@ -473,7 +473,10 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				m.deliverVideo(e, data)
 			})
 		})
-		if link.Permission.Control && !e.viewOnly {
+		m.mu.Lock()
+		inputAllowed := link.Permission.Control && !e.viewOnly && !e.controlRevoked.Load()
+		m.mu.Unlock()
+		if inputAllowed {
 			m.workers.Go(func() { failures <- writeInputLoop(e, link) })
 		}
 	} else {
@@ -516,6 +519,16 @@ func writeInputLoop(e *entry, link *quicx.Session) error {
 		return m
 	}
 	for {
+		if e.controlRevoked.Load() {
+			// Control was revoked mid-session: shed queued input and park this
+			// loop until the session ends, then report through the normal path.
+			select {
+			case <-e.ctx.Done():
+				return e.ctx.Err()
+			case <-e.mouseNotify:
+			}
+			continue
+		}
 		// Prioritize critical input events (key/button/wheel) ahead of coalesced mouse_move.
 		select {
 		case qi := <-e.input:
@@ -552,17 +565,23 @@ var controlClassActions = map[string]struct{}{
 	"force_idr":     {},
 }
 
-// controlClassAction reports the normalized action name and whether it belongs
-// to the control-class set. Bodies without a readable action string are left to
-// the endpoints (clipboard, stats, ... stay view-level).
-func controlClassAction(data json.RawMessage) (string, bool) {
+// controlActionName extracts the normalized action from a session.control body.
+// Bodies without a readable action string yield "".
+func controlActionName(data json.RawMessage) string {
 	var probe struct {
 		Action string `json:"action"`
 	}
 	if err := json.Unmarshal(data, &probe); err != nil {
-		return "", false
+		return ""
 	}
-	action := strings.ToLower(strings.TrimSpace(probe.Action))
+	return strings.ToLower(strings.TrimSpace(probe.Action))
+}
+
+// controlClassAction reports the normalized action name and whether it belongs
+// to the control-class set. Bodies without a readable action string are left to
+// the endpoints (clipboard, stats, ... stay view-level).
+func controlClassAction(data json.RawMessage) (string, bool) {
+	action := controlActionName(data)
 	_, control := controlClassActions[action]
 	return action, control
 }
@@ -572,13 +591,31 @@ func (m *Manager) SendControl(role, id string, data json.RawMessage) error {
 	e := m.sessions[id]
 	var link *quicx.Session
 	viewOnly := false
+	revokedNow := false
 	if e != nil && e.role == role && e.state == Connected {
 		link = e.link
 		viewOnly = e.viewOnly
+		// control_revoked is a one-way downgrade issued by the local UI
+		// (controller stops driving) or the local host (controlled side takes
+		// the input surface back). Latch it so no input crosses the link in
+		// either direction from now on, then keep forwarding it to the peer.
+		if controlActionName(data) == "control_revoked" && !e.controlRevoked.Swap(true) {
+			revokedNow = true
+			if role == ipc.UI {
+				e.viewOnly = true
+			}
+		}
 	}
 	m.mu.Unlock()
 	if link == nil {
 		return errors.New("session not connected")
+	}
+	if revokedNow {
+		m.log.Info("local control revoked; input path closed", "session_id", id, "role", role)
+		m.sink.Event(role, "session.permission", struct {
+			SessionID string `json:"session_id"`
+			quicx.Permission
+		}{id, quicx.Permission{View: true, Control: false}})
 	}
 	if action, control := controlClassAction(data); control && (viewOnly || !link.Permission.Control) {
 		m.log.Warn("session.control denied: view-only session", "session_id", id, "role", role, "action", action)
@@ -624,7 +661,7 @@ func (m *Manager) deliverInput(e *entry, data json.RawMessage) {
 		return
 	}
 	m.mu.Lock()
-	if e.state != Connected || e.link == nil || !e.link.Permission.Control {
+	if e.state != Connected || e.link == nil || !e.link.Permission.Control || e.controlRevoked.Load() {
 		m.mu.Unlock()
 		return
 	}

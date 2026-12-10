@@ -21,6 +21,8 @@ import com.nyadesk.android.core.VideoFrame
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.max
 
 /**
@@ -82,6 +84,10 @@ class ScreenCaptureEncoder(
     private val running = AtomicBoolean(false)
     private val reconfiguring = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    // Serializes every MediaCodec call (dequeue/feed/params/stop/release) against the drain thread.
+    // Acquisition order is always codecOpLock -> lock to avoid inversion with [drainLoop].
+    private val codecOpLock = ReentrantLock()
 
     @Volatile
     private var config: HostEncoderConfig = initialConfig
@@ -170,7 +176,9 @@ class ScreenCaptureEncoder(
             displayManager?.registerDisplayListener(displayListener, mainHandler)
 
             val (encW, encH) = ResolutionScaler.computeForPreset(srcW, srcH, config.resolutionPreset)
-            startCodecAndDisplayLocked(encW, encH, createVirtualDisplay = true)
+            codecOpLock.withLock {
+                startCodecAndDisplayLocked(encW, encH, createVirtualDisplay = true)
+            }
 
             val thread = Thread(::drainLoop, "nyadesk-host-enc-$sessionId").apply {
                 priority = Thread.MAX_PRIORITY
@@ -190,26 +198,30 @@ class ScreenCaptureEncoder(
     }
 
     fun requestKeyFrame() {
-        synchronized(lock) {
-            val c = codec ?: return
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+        codecOpLock.withLock {
+            synchronized(lock) {
+                val c = codec ?: return
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                }
+                runCatching { c.setParameters(params) }
+                    .onFailure { Log.w(TAG, "requestKeyFrame failed: ${it.message}") }
             }
-            runCatching { c.setParameters(params) }
-                .onFailure { Log.w(TAG, "requestKeyFrame failed: ${it.message}") }
         }
     }
 
     fun updateBitrate(bitrateBps: Int) {
         val clamped = bitrateBps.coerceIn(100_000, 500_000_000)
         currentBitrateBps = clamped
-        synchronized(lock) {
-            val c = codec ?: return
-            val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+        codecOpLock.withLock {
+            synchronized(lock) {
+                val c = codec ?: return
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+                }
+                runCatching { c.setParameters(params) }
+                    .onFailure { Log.w(TAG, "updateBitrate($clamped) failed: ${it.message}") }
             }
-            runCatching { c.setParameters(params) }
-                .onFailure { Log.w(TAG, "updateBitrate($clamped) failed: ${it.message}") }
         }
     }
 
@@ -256,17 +268,21 @@ class ScreenCaptureEncoder(
         runCatching { mediaProjection.unregisterCallback(projectionCallback) }
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
 
+        // Stop the drain thread before touching MediaCodec. The drain thread may be blocked
+        // inside dequeueOutputBuffer; joining first ensures no MediaCodec call is in flight
+        // when stop()/release() runs (vendor codecs can native-crash on cross-thread races).
         val threadToJoin = drainThread
         drainThread = null
-
-        synchronized(lock) {
-            releaseCodecLocked()
-            runCatching { virtualDisplay?.release() }
-            virtualDisplay = null
+        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
+            runCatching { threadToJoin.join(DRAIN_JOIN_TIMEOUT_MS) }
         }
 
-        if (threadToJoin != null && threadToJoin !== Thread.currentThread()) {
-            runCatching { threadToJoin.join(1500L) }
+        codecOpLock.withLock {
+            synchronized(lock) {
+                releaseCodecLocked()
+                runCatching { virtualDisplay?.release() }
+                virtualDisplay = null
+            }
         }
         Log.i(TAG, "Stopped capture encoder session=$sessionId")
     }
@@ -293,10 +309,12 @@ class ScreenCaptureEncoder(
         if (!running.get()) return
         reconfiguring.set(true)
         try {
-            synchronized(lock) {
-                if (!running.get()) return
-                releaseCodecLocked()
-                startCodecAndDisplayLocked(newWidth, newHeight, createVirtualDisplay = false)
+            codecOpLock.withLock {
+                synchronized(lock) {
+                    if (!running.get()) return
+                    releaseCodecLocked()
+                    startCodecAndDisplayLocked(newWidth, newHeight, createVirtualDisplay = false)
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Encoder reconfigure failed: ${e.message}", e)
@@ -425,51 +443,85 @@ class ScreenCaptureEncoder(
                 continue
             }
 
-            val (currentCodec, frameWidth, frameHeight) = synchronized(lock) {
-                Triple(codec, encodeWidth, encodeHeight)
+            var rawPacketToSend: ByteArray? = null
+            var noCodec = false
+            var fatalMessage: String? = null
+
+            // Hold codecOpLock only while touching MediaCodec + packetizer state; network
+            // delivery happens after unlock so stop()/reconfigure() are never blocked on send().
+            codecOpLock.lock()
+            try {
+                val (currentCodec, frameWidth, frameHeight) = synchronized(lock) {
+                    Triple(codec, encodeWidth, encodeHeight)
+                }
+                if (currentCodec == null) {
+                    noCodec = true
+                } else {
+                    var outputIndex = -1
+                    try {
+                        outputIndex = currentCodec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                        consecutiveErrors = 0
+                    } catch (e: IllegalStateException) {
+                        if (running.get() && !reconfiguring.get()) {
+                            consecutiveErrors += 1
+                            if (consecutiveErrors >= MAX_CONSECUTIVE_CODEC_ERRORS) {
+                                Log.e(TAG, "Encoder fatal IllegalStateException: ${e.message}", e)
+                                fatalMessage = "Hardware encoder error: ${e.message}"
+                            } else {
+                                SystemClock.sleep(20L)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        if (running.get() && !reconfiguring.get()) {
+                            Log.e(TAG, "Encoder drain error: ${e.message}", e)
+                            fatalMessage = "Hardware encoder error: ${e.message}"
+                        }
+                    }
+
+                    if (fatalMessage == null) {
+                        when {
+                            outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                            outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                runCatching {
+                                    extractCsdFromFormat(currentCodec.outputFormat)
+                                }
+                            }
+                            outputIndex >= 0 -> {
+                                try {
+                                    if (!reconfiguring.get()) {
+                                        rawPacketToSend = copyOutputPacketLocked(
+                                            currentCodec,
+                                            outputIndex,
+                                            bufferInfo,
+                                            frameWidth,
+                                            frameHeight,
+                                        )
+                                    }
+                                } finally {
+                                    runCatching { currentCodec.releaseOutputBuffer(outputIndex, false) }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                codecOpLock.unlock()
             }
-            if (currentCodec == null) {
+
+            if (fatalMessage != null) {
+                onFatalError(fatalMessage)
+                break
+            }
+            if (noCodec) {
                 SystemClock.sleep(10L)
                 continue
             }
-
-            val outputIndex = try {
-                currentCodec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
-            } catch (e: IllegalStateException) {
-                if (!running.get() || reconfiguring.get()) continue
-                consecutiveErrors += 1
-                if (consecutiveErrors >= MAX_CONSECUTIVE_CODEC_ERRORS) {
-                    Log.e(TAG, "Encoder fatal IllegalStateException: ${e.message}", e)
-                    onFatalError("Hardware encoder error: ${e.message}")
-                    break
-                }
-                SystemClock.sleep(20L)
-                continue
-            } catch (e: Exception) {
-                if (!running.get() || reconfiguring.get()) continue
-                Log.e(TAG, "Encoder drain error: ${e.message}", e)
-                onFatalError("Hardware encoder error: ${e.message}")
-                break
-            }
-
-            consecutiveErrors = 0
-
-            when {
-                outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
-                outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    runCatching {
-                        extractCsdFromFormat(currentCodec.outputFormat)
-                    }
-                }
-                outputIndex >= 0 -> {
-                    try {
-                        if (!reconfiguring.get()) {
-                            handleOutputBuffer(currentCodec, outputIndex, bufferInfo, frameWidth, frameHeight)
-                        }
-                    } finally {
-                        runCatching { currentCodec.releaseOutputBuffer(outputIndex, false) }
-                    }
-                }
+            val rawPacket = rawPacketToSend ?: continue
+            encodedFramesCounter.incrementAndGet()
+            if (sendRawPacket(rawPacket)) {
+                txBytesCounter.addAndGet(rawPacket.size.toLong())
+            } else {
+                droppedFramesCounter.incrementAndGet()
             }
         }
     }
@@ -496,15 +548,19 @@ class ScreenCaptureEncoder(
         }
     }
 
-    private fun handleOutputBuffer(
+    /**
+     * Copies the output buffer into an Annex-B packet while [codecOpLock] is held.
+     * Sending is intentionally left to the caller so no lock is held during transport IO.
+     */
+    private fun copyOutputPacketLocked(
         activeCodec: MediaCodec,
         outputIndex: Int,
         info: MediaCodec.BufferInfo,
         frameWidth: Int,
         frameHeight: Int,
-    ) {
-        if (info.size <= 0) return
-        val outputBuffer = activeCodec.getOutputBuffer(outputIndex) ?: return
+    ): ByteArray? {
+        if (info.size <= 0) return null
+        val outputBuffer = activeCodec.getOutputBuffer(outputIndex) ?: return null
         outputBuffer.position(info.offset)
         outputBuffer.limit(info.offset + info.size)
 
@@ -515,7 +571,7 @@ class ScreenCaptureEncoder(
         val isKeyframe = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
         val ptsUs = computeMonotonicPtsUs(info.presentationTimeUs)
-        val rawPacket = packetizer.packetize(
+        return packetizer.packetize(
             nalBytes = payload,
             width = frameWidth,
             height = frameHeight,
@@ -523,14 +579,7 @@ class ScreenCaptureEncoder(
             ptsUs = ptsUs.toULong(),
             isKeyframe = isKeyframe,
             isCodecConfig = isConfig,
-        ) ?: return
-
-        encodedFramesCounter.incrementAndGet()
-        if (sendRawPacket(rawPacket)) {
-            txBytesCounter.addAndGet(rawPacket.size.toLong())
-        } else {
-            droppedFramesCounter.incrementAndGet()
-        }
+        )
     }
 
     private fun computeMonotonicPtsUs(codecPtsUs: Long): Long {
@@ -593,5 +642,6 @@ class ScreenCaptureEncoder(
         private const val REPEAT_PREVIOUS_FRAME_US = 100_000L
         private const val DEQUEUE_TIMEOUT_US = 20_000L
         private const val MAX_CONSECUTIVE_CODEC_ERRORS = 5
+        private const val DRAIN_JOIN_TIMEOUT_MS = 1_500L
     }
 }

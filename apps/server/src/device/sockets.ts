@@ -1,4 +1,5 @@
 import { isDeviceId } from "../auth";
+import type { AlarmScheduler } from "../alarm";
 import { isObject, PROTOCOL_VERSION, protocolError, type Env, type ErrorCode } from "../types";
 import { closeSocket, upgradeSocket } from "../websocket";
 import { DevicePresence } from "./presence";
@@ -26,8 +27,9 @@ export class DeviceSockets {
     private readonly ctx: DurableObjectState,
     private readonly devices: Env["DEVICE_DO"],
     private readonly matchesTokenHash: (tokenHash: string) => boolean,
+    alarms: AlarmScheduler,
   ) {
-    this.presence = new DevicePresence(ctx.storage.kv, devices);
+    this.presence = new DevicePresence(ctx.storage.kv, devices, alarms);
     this.updateAutoHeartbeat();
   }
 
@@ -85,6 +87,11 @@ export class DeviceSockets {
 
   receivePresence(deviceId: string, online: boolean): void {
     for (const ws of this.onlineSockets()) this.send(ws, { type: "peer_online", device_id: deviceId, online });
+  }
+
+  /** Alarm-driven cleanup of expired presence subscriptions (S-N6/S-N9). */
+  async sweepPresence(deviceId: string): Promise<void> {
+    await this.presence.sweep(deviceId);
   }
 
   async disconnect(ws: WebSocket, code: number, reason: string): Promise<void> {

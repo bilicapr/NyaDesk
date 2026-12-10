@@ -35,7 +35,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.64"
+	Version = "0.2.65"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -163,6 +163,7 @@ type Engine struct {
 	id               *device.Identity
 	log              *slog.Logger
 	enableSignal     bool
+	listenPort       int
 	cb               Callbacks
 
 	sockets   punch.Sockets
@@ -290,6 +291,7 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 		id:                 id,
 		log:                log,
 		enableSignal:       !cfg.DisableSignal,
+		listenPort:         cfg.ListenPort,
 		cb:                 cb,
 		signalDone:         make(chan struct{}),
 		reload:             make(chan struct{}, 1),
@@ -442,25 +444,60 @@ func (e *Engine) SetRoleActive(role string, active bool) {
 
 // NotifyNetworkChanged should be invoked by Android ConnectivityManager when
 // the active network changes (Wi-Fi <-> cellular, VPN toggle, IP change).
-// It invalidates stale STUN mappings, warms fresh STUN bindings, kicks an
-// immediate signaling reconnect, and emits a "network.changed" event.
+// It rebinds fresh UDP sockets (including the IPv6 socket) for new sessions,
+// invalidates stale STUN mappings, kicks an immediate signaling reconnect, and
+// emits a "network.changed" event. Running sessions keep their original path.
 func (e *Engine) NotifyNetworkChanged() {
 	if e == nil || e.ctx.Err() != nil {
 		return
 	}
-	e.log.Info("network change notified; refreshing STUN and signaling")
-	e.sockets.InvalidateSTUNCache()
+	e.log.Info("network change notified; rebinding UDP sockets and refreshing STUN")
 	e.mu.Lock()
 	stunServers := append([]string(nil), e.cfg.STUN...)
+	preferPhysical := e.cfg.PreferPhysicalUDP
 	client := e.client
 	e.mu.Unlock()
-	if e.enableSignal {
-		e.sockets.WarmSTUN(e.ctx, stunServers)
+	if sm := e.sessions.Load(); sm != nil {
+		sockets, transport, err := e.openP2P(e.listenPort, preferPhysical)
+		if err != nil && e.listenPort != 0 {
+			// The retired path still owns the configured port while sessions
+			// drain; advertise fresh ephemeral sockets instead of failing.
+			e.log.Warn("could not reuse configured UDP port after network change",
+				"port", e.listenPort, "error", err)
+			sockets, transport, err = e.openP2P(0, preferPhysical)
+		}
+		if err != nil {
+			e.log.Warn("could not rebind UDP sockets after network change", "error", err)
+		} else if !sm.ReplaceNetwork(sockets, transport) {
+			transport.Close()
+			sockets.Close()
+		} else {
+			e.log.Info("udp sockets rebound after network change",
+				"prefer_physical_udp", preferPhysical, "ipv4", sockets.IPv4 != nil, "ipv6", sockets.IPv6 != nil)
+		}
+		if e.enableSignal {
+			sm.RefreshSTUN(stunServers)
+		}
 	}
 	if client != nil {
 		client.ReconnectNow()
 	}
 	e.Event("", "network.changed", map[string]any{"ok": true})
+}
+
+// openP2P opens a fresh UDP/QUIC network path for sessions negotiated after a
+// network change.
+func (e *Engine) openP2P(port int, preferPhysical bool) (punch.Sockets, *quicx.Transport, error) {
+	sockets, err := punch.OpenWithOptions(port, punch.OpenOptions{PreferPhysicalUDP: preferPhysical}, e.log)
+	if err != nil {
+		return punch.Sockets{}, nil, err
+	}
+	transport, err := quicx.New(e.ctx, sockets, e.id, e.log)
+	if err != nil {
+		sockets.Close()
+		return punch.Sockets{}, nil, err
+	}
+	return sockets, transport, nil
 }
 
 // SendVideoFrame enqueues an encoded video frame from the local Android Host
@@ -1045,8 +1082,12 @@ func (e *Engine) onSignal(client *signal.Client, server string, msg signal.Messa
 					ActivePairingCode:       primary.CodeAt(now),
 					ActiveCustomPairingCode: custom.CodeAt(now),
 					UIOnline:                e.uiActive.Load(),
-					RelayEnabled:            cfg.RelayEnabled(),
-					RelayURL:                cfg.EffectiveRelayURL(),
+					// Mirror the desktop daemon's gate: with no local host role
+					// running, an incoming offer must be rejected instead of
+					// waiting for an approval that can never arrive.
+					HostUnavailable: !e.hostActive.Load(),
+					RelayEnabled:    cfg.RelayEnabled(),
+					RelayURL:        cfg.EffectiveRelayURL(),
 				})
 			}
 		}

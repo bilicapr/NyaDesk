@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"sync"
 )
 
 const (
@@ -27,47 +26,6 @@ const (
 )
 
 var ErrFrameSize = errors.New("invalid IPC frame length")
-
-// Tiered buffer pool for temporary frame assembly / pooling.
-var framePools = [...]struct {
-	maxSize int
-	pool    sync.Pool
-}{
-	{maxSize: 4 << 10},
-	{maxSize: 16 << 10},
-	{maxSize: 64 << 10},
-	{maxSize: 256 << 10},
-	{maxSize: 1 << 20},
-}
-
-// GetBuffer returns a slice with len == n from a tiered sync.Pool when n <= 1 MiB.
-func GetBuffer(n int) []byte {
-	for i := range framePools {
-		if n <= framePools[i].maxSize {
-			if p, ok := framePools[i].pool.Get().(*[]byte); ok && cap(*p) >= n {
-				return (*p)[:n]
-			}
-			b := make([]byte, n, framePools[i].maxSize)
-			return b
-		}
-	}
-	return make([]byte, n)
-}
-
-// PutBuffer returns a buffer previously obtained from GetBuffer back to the pool.
-func PutBuffer(b []byte) {
-	c := cap(b)
-	if c == 0 {
-		return
-	}
-	for i := range framePools {
-		if c == framePools[i].maxSize {
-			bp := b[:0]
-			framePools[i].pool.Put(&bp)
-			return
-		}
-	}
-}
 
 // readHeader validates the declared frame length without allocating the payload.
 func readHeader(r io.Reader) (byte, int, error) {
@@ -97,21 +55,6 @@ func ReadFrame(r io.Reader) (byte, []byte, error) {
 	data := make([]byte, size)
 	_, err = io.ReadFull(r, data)
 	return kind, data, err
-}
-
-// ReadFramePooled reads a frame into a pooled buffer. Callers must call PutBuffer(data)
-// once the frame is no longer referenced, or copy it out.
-func ReadFramePooled(r io.Reader) (byte, []byte, error) {
-	kind, size, err := readHeader(r)
-	if err != nil {
-		return 0, nil, err
-	}
-	data := GetBuffer(size)
-	if _, err := io.ReadFull(r, data); err != nil {
-		PutBuffer(data)
-		return 0, nil, err
-	}
-	return kind, data, nil
 }
 
 func WriteFrame(w io.Writer, kind byte, p []byte) error {

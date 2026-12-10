@@ -183,18 +183,47 @@ func (a *daemon) watchNetwork() {
 			cur := snapshot()
 			if cur != "" && cur != prev {
 				prev = cur
-				a.log.Info("local network interfaces changed; refreshing STUN and signaling")
-				a.mu.Lock()
-				if sm := a.sessions.Load(); sm != nil {
-					sm.RefreshSTUN(a.cfg.STUN)
-				}
-				client := a.client
-				a.mu.Unlock()
-				if client != nil {
-					client.ReconnectNow()
-				}
-				a.Event("", "network.changed", map[string]any{"ok": true})
+				a.log.Info("local network interfaces changed; rebinding UDP sockets and refreshing STUN")
+				a.rebindNetwork()
 			}
 		}
 	}
+}
+
+// rebindNetwork recreates the UDP/QUIC path after a local network change so new
+// sessions bind to the current interfaces, including a fresh IPv6 socket.
+// Without this, prefer_physical_udp sockets stay pinned to the old adapter and
+// direct connections silently degrade to the relay. Running sessions keep
+// their original path until they end.
+func (a *daemon) rebindNetwork() {
+	a.mu.Lock()
+	sm := a.sessions.Load()
+	stunServers := append([]string(nil), a.cfg.STUN...)
+	preferPhysical := a.cfg.PreferPhysicalUDP
+	client := a.client
+	a.mu.Unlock()
+	if sm != nil {
+		sockets, transport, err := a.openP2P(a.p2pPort, preferPhysical)
+		if err != nil && a.p2pPort != 0 {
+			// The retired path still owns the configured port while sessions
+			// drain; advertise fresh ephemeral sockets instead of failing.
+			a.log.Warn("could not reuse configured UDP port after network change",
+				"port", a.p2pPort, "error", err)
+			sockets, transport, err = a.openP2P(0, preferPhysical)
+		}
+		if err != nil {
+			a.log.Warn("could not rebind UDP sockets after network change", "error", err)
+		} else if !sm.ReplaceNetwork(sockets, transport) {
+			transport.Close()
+			sockets.Close()
+		} else {
+			a.log.Info("p2p udp sockets rebound after network change",
+				"prefer_physical_udp", preferPhysical, "ipv4", sockets.IPv4 != nil, "ipv6", sockets.IPv6 != nil)
+		}
+		sm.RefreshSTUN(stunServers)
+	}
+	if client != nil {
+		client.ReconnectNow()
+	}
+	a.Event("", "network.changed", map[string]any{"ok": true})
 }

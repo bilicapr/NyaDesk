@@ -194,10 +194,11 @@ func (t *Transport) serverConfig(hello *tls.ClientHelloInfo) (*tls.Config, error
 	session, tagged := strings.CutSuffix(hello.ServerName, sniSuffix)
 	t.mu.Lock()
 	e := t.expected[session]
-	none := len(t.expected) == 0
+	pending := len(t.expected)
 	t.mu.Unlock()
+	none := pending == 0
 	t.logger().Debug("quic client hello", "sni_session", session, "sni_tagged", tagged,
-		"expected", e != nil, "pending_sessions", len(t.expected))
+		"expected", e != nil, "pending_sessions", pending)
 	if (tagged && e == nil) || none {
 		t.logger().Debug("tls client hello rejected", "reason", "no accepted incoming session",
 			"sni_session", session, "sni_tagged", tagged)

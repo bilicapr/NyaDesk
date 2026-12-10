@@ -11,7 +11,7 @@ pub struct InputFrame {
     pub event: Event,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
     Key {
@@ -31,23 +31,36 @@ pub enum Event {
         dx: f64,
         dy: f64,
     },
-    // The core backend has no text injection API.
+    /// Committed IME / compose text. Injected as Unicode key events on
+    /// Windows; other platforms do not have a text injection backend yet.
+    #[cfg(windows)]
+    KeyText {
+        text: String,
+    },
     #[serde(other)]
     Unsupported,
 }
 
 const MAX_WHEEL: f64 = (i32::MAX / 120) as f64;
 const MAX_SCREENS: u8 = 16;
+/// Upper bound on committed text per event (UTF-16 code units). IME commits
+/// are short; the cap keeps a hostile peer from flooding the injector.
+#[cfg(windows)]
+const MAX_TEXT_UNITS: usize = 1024;
 
 impl Event {
-    pub fn valid(self) -> bool {
+    pub fn valid(&self) -> bool {
         match self {
-            Self::Key { code, .. } => (4..=0xff).contains(&code),
+            Self::Key { code, .. } => (4..=0xff).contains(code),
             Self::MouseMove { x, y, screen } => {
-                screen < MAX_SCREENS && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)
+                screen < &MAX_SCREENS && (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y)
             }
-            Self::MouseButton { button, .. } => (1..=5).contains(&button),
+            Self::MouseButton { button, .. } => (1..=5).contains(button),
             Self::Wheel { dx, dy } => dx.abs() <= MAX_WHEEL && dy.abs() <= MAX_WHEEL,
+            #[cfg(windows)]
+            Self::KeyText { text } => {
+                !text.is_empty() && text.encode_utf16().count() <= MAX_TEXT_UNITS
+            }
             Self::Unsupported => false,
         }
     }
@@ -99,15 +112,15 @@ impl InputState {
                 "unsupported or out-of-range input",
             ));
         }
-        match event {
-            Event::Key { code, down: false } if !self.keys.contains(&code) => Ok(None),
+        match &event {
+            Event::Key { code, down: false } if !self.keys.contains(code) => Ok(None),
             Event::MouseButton {
                 button,
                 down: false,
-            } if !self.buttons.contains(&button) => Ok(None),
+            } if !self.buttons.contains(button) => Ok(None),
             Event::Wheel { dx, dy } => {
-                let x = dx + self.wheel_remainder.0;
-                let y = dy + self.wheel_remainder.1;
+                let x = *dx + self.wheel_remainder.0;
+                let y = *dy + self.wheel_remainder.1;
                 let (dx, dy) = (x.trunc(), y.trunc());
                 self.wheel_remainder = (x - dx, y - dy);
                 Ok((dx != 0.0 || dy != 0.0).then_some(Event::Wheel { dx, dy }))
@@ -146,7 +159,7 @@ impl InputState {
     ) -> io::Result<()> {
         let previous_wheel = self.wheel_remainder;
         if let Some(event) = self.prepare(event)? {
-            if let Err(error) = inject(event) {
+            if let Err(error) = inject(event.clone()) {
                 self.wheel_remainder = previous_wheel;
                 return Err(error);
             }
@@ -269,6 +282,8 @@ pub fn inject(event: Event) -> io::Result<()> {
             input::mouse_button(button, down)
         }
         Event::Wheel { dx, dy } => input::wheel(dx as i32, dy as i32),
+        #[cfg(windows)]
+        Event::KeyText { text } => input::text(&text),
         Event::Unsupported => Err(io::ErrorKind::Unsupported.into()),
     }
 }
@@ -327,10 +342,36 @@ mod tests {
             r#"{"kind":"mouse_move","x":0.5,"y":0.5,"screen":16}"#,
             r#"{"kind":"mouse_button","button":6,"down":true}"#,
             r#"{"kind":"wheel","dx":0,"dy":100000000}"#,
-            r#"{"kind":"key_text","text":"你好"}"#,
         ] {
             assert!(!serde_json::from_str::<Event>(text).unwrap().valid());
         }
+        #[cfg(windows)]
+        {
+            let frame: InputFrame = serde_json::from_str(
+                r#"{"session_id":"42","event":{"kind":"key_text","text":"你好🎉"}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                frame.event,
+                Event::KeyText {
+                    text: "你好🎉".to_owned()
+                }
+            );
+            assert!(frame.event.valid());
+            assert!(
+                !serde_json::from_str::<Event>(r#"{"kind":"key_text","text":""}"#)
+                    .unwrap()
+                    .valid()
+            );
+            let oversized = format!(r#"{{"kind":"key_text","text":"{}"}}"#, "a".repeat(1025));
+            assert!(!serde_json::from_str::<Event>(&oversized).unwrap().valid());
+        }
+        #[cfg(not(windows))]
+        assert!(
+            !serde_json::from_str::<Event>(r#"{"kind":"key_text","text":"你好"}"#)
+                .unwrap()
+                .valid()
+        );
     }
 
     #[test]
@@ -358,7 +399,13 @@ mod tests {
             sent.push(event);
             Ok(())
         };
-        for event in [key_up, key, button, wheel, wheel] {
+        for event in [
+            key_up.clone(),
+            key.clone(),
+            button.clone(),
+            wheel.clone(),
+            wheel.clone(),
+        ] {
             state.apply(event, &mut inject).unwrap();
         }
         state.release(&mut inject);

@@ -37,6 +37,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	"nyadesk/net/internal/ipc"
 	"nyadesk/net/mobile"
 )
 
@@ -193,6 +194,11 @@ func nyadesk_send_video_frame(handle C.int64_t, data *C.uint8_t, length C.int32_
 	if eng == nil || data == nil || length <= 0 {
 		return 0
 	}
+	// Validate the caller-declared size before allocating: a bogus length must
+	// never trigger a multi-gigabyte GoBytes copy.
+	if int(length) >= ipc.MaxFrame {
+		return 0
+	}
 	frame := C.GoBytes(unsafe.Pointer(data), C.int(length))
 	if eng.SendVideoFrameOwned(frame) {
 		return 1
@@ -206,7 +212,12 @@ func nyadesk_notify_video_dropped(handle C.int64_t, header *C.uint8_t, length C.
 	if eng == nil || header == nil || length <= 0 {
 		return
 	}
-	eng.NotifyVideoDropped(C.GoBytes(unsafe.Pointer(header), C.int(length)))
+	// Only the fixed header is consumed; cap the copy at its real size.
+	n := int(length)
+	if n > ipc.VideoHeader {
+		n = ipc.VideoHeader
+	}
+	eng.NotifyVideoDropped(C.GoBytes(unsafe.Pointer(header), C.int(n)))
 }
 
 //export nyadesk_send_input
@@ -219,6 +230,10 @@ func nyadesk_send_input(handle C.int64_t, eventJSON *C.char, length C.int32_t) C
 	if length < 0 {
 		payload = []byte(C.GoString(eventJSON))
 	} else if length > 0 {
+		// Validate before allocating; control frames are capped at 64 KiB.
+		if int(length) > ipc.MaxControl {
+			return 0
+		}
 		payload = C.GoBytes(unsafe.Pointer(eventJSON), C.int(length))
 	} else {
 		return 0
