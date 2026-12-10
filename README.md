@@ -73,30 +73,36 @@ Windows 便携版需完整解压，`bin/`、Qt 插件目录与同目录 DLL 都�
 
 NyaDesk 的信令服务位于 [`apps/server/`](apps/server/)，是 Cloudflare Worker + SQLite-backed Durable Objects，负责设备注册（Ed25519 签名挑战）、一次性配对码、在线状态与 offer/answer/candidate 转发。视频与键鼠流量不经过这里（P2P QUIC 直连），中继时也只转发加密数据。两端客户端连接同一个信令服务即可，不需要各自部署一份。
 
-### 方式一：Cloudflare 一键部署（推荐）
+### 方式一：Cloudflare 连接仓库直接部署（推荐）
 
-仓库已带可用的 [`wrangler.jsonc`](apps/server/wrangler.jsonc)（Worker 名、入口、三个 SQLite Durable Object 及其绑定全部就绪），可以直接在 Cloudflare 控制台连接仓库部署：
+仓库根目录已带 Workers Builds 需要的全部配置：[`package.json`](package.json)（wrangler 依赖与锁文件）和 [`wrangler.jsonc`](wrangler.jsonc)（Worker 名、入口 `apps/server/src/index.ts`、三个 SQLite Durable Object 及其绑定），信令源码仍然位于 [`apps/server/`](apps/server/)。在 Cloudflare 控制台连接仓库即可部署，**不需要填写 root directory**：
 
 1. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **Create** → **Workers** → **Connect to Git**。
 2. 授权 GitHub 并选择仓库 `bilicapr/NyaDesk`，分支 `main`。
-3. **Root directory 填 `apps/server`**（monorepo 关键步骤，否则找不到 wrangler 配置）。
-4. Build command 填 `npm ci`，Deploy command 保持 `npx wrangler deploy`。
-5. 点击 **Deploy**，得到 `https://nyadesk-signal.<你的子域>.workers.dev` 地址，填进客户端的 **信令服务器** 设置。
+3. Build command 填 `npm ci`，Deploy command 保持默认的 `npx wrangler deploy`。
+4. 点击 **Deploy**，得到 `https://nyadesk-signal.<你的子域>.workers.dev` 地址，填进客户端的 **信令服务器** 设置。
 
 也可以使用一键按钮（自动引导授权并创建 Worker）：
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bilicapr/NyaDesk/tree/main/apps/server)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/bilicapr/NyaDesk)
 
-之后每次向 `main` 推送 `apps/server/` 的改动会自动构建部署。免费额度注意：Durable Object 请求按条计费，不适合用它承载视频中继；此服务只做信令与加密转发。
+之后每次向 `main` 推送（包括 `apps/server/` 的改动）都会自动构建部署。免费额度注意：Durable Object 请求按条计费，不适合用它承载视频中继；此服务只做信令与加密转发。
 
 ### 方式二：本机开发
 
+可以在仓库根直接启动本地信令（根配置指向 `apps/server/src/index.ts`，与子目录行为一致）：
+
+```bash
+npm install && npm run dev    # wrangler dev，默认端口 8787
+```
+
+类型检查与端到端验证使用子目录的独立依赖与 `tsconfig`：
+
 ```bash
 cd apps/server
-npm install
-npm run dev        # wrangler dev，默认端口 8787
-npm test           # tsc --noEmit
-npm run verify     # 端到端验证（需先 npm run dev）
+npm ci
+npm test                      # tsc --noEmit
+npm run verify                # 端到端验证（需先启动 dev）
 ```
 
 单独跑 `npm run verify` 时可用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify` 启动测试实例，使用独立测试数据并缩短配对码过期时间。
@@ -104,10 +110,9 @@ npm run verify     # 端到端验证（需先 npm run dev）
 ### 方式三：手动 wrangler 部署
 
 ```bash
-cd apps/server
 npm ci
 npx wrangler login
-npx wrangler deploy
+npx wrangler deploy           # 仓库根即可，配置文件自动发现
 ```
 
 ### 方式四：Docker 自托管（不用 Cloudflare 账号）

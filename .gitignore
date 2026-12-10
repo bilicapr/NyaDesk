@@ -4,6 +4,10 @@
 Thumbs.db
 .DS_Store
 
+# Node (root config for Cloudflare Workers Builds)
+/node_modules/
+/.wrangler/
+
 # Local audit workspace (unfixed security findings, never commit)
 /.audit/
 
