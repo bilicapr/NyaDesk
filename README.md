@@ -1,4 +1,4 @@
-<p align="center"><img src="apps/android/LOGO.png" width="112" alt="NyaDesk Logo"></p>
+<p align="center"><img src="LOGO.png" width="112" alt="NyaDesk Logo"></p>
 
 <h1 align="center">NyaDesk</h1>
 

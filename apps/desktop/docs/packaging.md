@@ -45,10 +45,10 @@ ISCC='C:/Program Files (x86)/Inno Setup 6/ISCC.exe' bash scripts/make-installer.
   安装器 Linux 图标
 - `nyadesk-128.png`：安装器 Logo 配置位
 
-重新生成（改了 LOGO.png 后）：
+重新生成（改了仓库根的 LOGO.png 后，在 `apps/desktop/` 下运行）：
 
 ```bash
-python -c "from PIL import Image; im=Image.open('LOGO.png'); im.save('ui/assets/nyadesk.ico', sizes=[(s,s) for s in (16,20,24,32,40,48,64,128,256)]); im.resize((512,512)).save('ui/assets/nyadesk.png'); im.resize((128,128)).save('ui/assets/nyadesk-128.png')"
+python -c "from PIL import Image; im=Image.open('../../../LOGO.png'); im.save('ui/assets/nyadesk.ico', sizes=[(s,s) for s in (16,20,24,32,40,48,64,128,256)]); im.resize((512,512)).save('ui/assets/nyadesk.png'); im.resize((128,128)).save('ui/assets/nyadesk-128.png')"
 make ui dist
 ```
 

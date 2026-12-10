@@ -5,17 +5,13 @@ on:
   push:
     branches: [main]
     paths:
-      - 'flutter/**'
-      - 'ios/**'
-      - 'scripts/build-ios-net.sh'
-      - 'app/src/main/cpp/include/nyadesk_net.h'
+      - 'apps/android/**'
+      - 'apps/desktop/net/**'
       - '.github/workflows/ios-preflight.yml'
   pull_request:
     paths:
-      - 'flutter/**'
-      - 'ios/**'
-      - 'scripts/build-ios-net.sh'
-      - 'app/src/main/cpp/include/nyadesk_net.h'
+      - 'apps/android/**'
+      - 'apps/desktop/net/**'
       - '.github/workflows/ios-preflight.yml'
 
 permissions:
@@ -26,41 +22,23 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 35
     steps:
-      - name: Check out integration files
+      - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          persist-credentials: false
-
-      - name: Read the pinned Go engine revision
-        id: engine
-        shell: bash
-        run: |
-          ref=$(cat ios/net-revision.txt)
-          [[ $ref =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
-          echo "ref=$ref" >> "$GITHUB_OUTPUT"
-
-      - name: Check out Go engine source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: bilicapr/NyaDesk
-          ref: ${{ steps.engine.outputs.ref }}
-          path: engine-source
           persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: engine-source/net/go.mod
+          go-version-file: apps/desktop/net/go.mod
           cache: false
 
       - name: Build device and simulator archives; link Swift smoke probe
         shell: bash
-        env:
-          GO_NET_DIR: ${{ github.workspace }}/engine-source/net
         run: |
           xcodebuild -version
           go version
-          bash scripts/build-ios-net.sh
+          bash apps/android/scripts/build-ios-net.sh
 
       - name: Check out Flutter 3.44.4
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -78,7 +56,7 @@ jobs:
           "$GITHUB_WORKSPACE/flutter-sdk/bin/flutter" precache --ios
 
       - name: Analyze and test the shared interface
-        working-directory: flutter
+        working-directory: apps/android/flutter
         shell: bash
         run: |
           flutter pub get --enforce-lockfile
@@ -86,7 +64,7 @@ jobs:
           flutter test --no-pub
 
       - name: Build the simulator app
-        working-directory: flutter
+        working-directory: apps/android/flutter
         shell: bash
         run: |
           log="$RUNNER_TEMP/flutter-ios-simulator.log"
@@ -98,7 +76,7 @@ jobs:
           tail -n 5 "$log"
 
       - name: Run the native iOS tests
-        working-directory: flutter
+        working-directory: apps/android/flutter
         shell: bash
         run: |
           sdk_version=$(xcrun --sdk iphonesimulator --show-sdk-version)
@@ -117,7 +95,7 @@ jobs:
             -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO test
 
       - name: Build the unsigned device app
-        working-directory: flutter
+        working-directory: apps/android/flutter
         shell: bash
         run: flutter build ios --debug --no-codesign --no-pub
 
@@ -125,6 +103,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: NyaDeskNet-iOS-arm64
-          path: dist/ios/NyaDeskNet.xcframework/
+          path: apps/android/dist/ios/NyaDeskNet.xcframework/
           if-no-files-found: error
           retention-days: 14
