@@ -322,5 +322,4 @@ bash scripts/make-installer.sh
 设备 id 推导与 `apps/server/src/auth.ts` 的 `publicKeyIdentity` 必须与 `apps/desktop/net/internal/device` 逐位一致（45 bit、5 bit/字符、Base32 字母表），详见协议文档。
 
 ## License
-
-本仓库整体（`apps/desktop`、`apps/server`、`apps/android` 全部子项目）以 [GPL-3.0](LICENSE) 发布。原 Android 与信令服务仓库使用的 Apache-2.0 许可证已随 monorepo 合并统一转为 GPL-3.0，历史提交中的旧许可文本仅作为版本历史保留。Qt、FFmpeg、OpenH264 等第三方组件各自适用其许可证；分发二进制时请同时核对所用组件的分发要求。
+[GPL-3.0](LICENSE) 发布。
