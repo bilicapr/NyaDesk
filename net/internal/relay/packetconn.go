@@ -6,6 +6,7 @@ package relay
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"nyadesk/net/internal/config"
 )
 
 const (
@@ -24,6 +26,39 @@ const (
 	readQueueCap   = 256
 	relayStatEvery = 2 * time.Second
 )
+
+// Credential sources label which trust domain a relay credential came from. The
+// label is diagnostic only; the secret itself is never logged.
+const (
+	// CredentialDeviceToken is the signaling device token, usable only on a relay
+	// that shares the signaling origin.
+	CredentialDeviceToken = "device_token"
+	// CredentialRelayToken is an explicitly configured relay credential
+	// (settings relay_token) for a relay on another origin.
+	CredentialRelayToken = "relay_token"
+)
+
+// ErrCredentialScope rejects a dial whose credential was issued for a different
+// origin. The check happens before any network I/O, so the credential is never
+// transmitted.
+var ErrCredentialScope = errors.New("relay credential scope does not cover the relay origin")
+
+// Auth is the credential presented to the relay endpoint. Scope names the origin
+// (scheme://host:port) the token belongs to; Dial refuses to send the token to
+// any other origin, so a signaling device token can never reach a cross-origin
+// relay even if a caller mislabels it.
+//
+// Long-term, Scope is where a server-issued, relay-scoped credential (short TTL,
+// audience = relay origin) plugs in: it replaces Token/Source without touching
+// the QUIC or session layers.
+type Auth struct {
+	// Token is the bearer credential for <baseURL>/v1/relay.
+	Token string
+	// Scope is the origin the token was issued for.
+	Scope string
+	// Source is CredentialDeviceToken or CredentialRelayToken (diagnostics only).
+	Source string
+}
 
 type relayAddr string
 
@@ -94,27 +129,46 @@ func relayHost(raw string) string {
 
 // Dial connects to <baseURL>/v1/relay?session_id=...&role=...&peer=... using
 // Bearer token authentication and returns a PacketConn plus the synthetic remote address.
+//
+// The caller asserts that token is valid for baseURL itself; the credential is
+// scoped to that origin. Production signaling code uses DialAuth so a token
+// issued for one origin can never be presented to another.
 func Dial(ctx context.Context, httpClient *http.Client, baseURL, token, sessionID, role, peerID string, logs ...*slog.Logger) (*PacketConn, net.Addr, error) {
+	return DialAuth(ctx, httpClient, baseURL, Auth{Token: token, Scope: baseURL, Source: CredentialRelayToken}, sessionID, role, peerID, logs...)
+}
+
+// DialAuth is Dial with an explicit credential whose scope is checked: auth.Scope
+// must cover the relay origin, otherwise the dial is rejected before the request
+// is sent.
+func DialAuth(ctx context.Context, httpClient *http.Client, baseURL string, auth Auth, sessionID, role, peerID string, logs ...*slog.Logger) (*PacketConn, net.Addr, error) {
 	log := componentLogger()
 	if len(logs) > 0 && logs[0] != nil {
 		log = logs[0].With("component", "relay")
 	}
 	log = log.With("session_id", sessionID, "role", role, "peer", peerID)
 	start := time.Now()
-	if baseURL == "" || token == "" || sessionID == "" {
+	if baseURL == "" || auth.Token == "" || sessionID == "" {
 		log.Warn("relay dial rejected", "reason", "missing relay parameters", "has_base_url", baseURL != "",
-			"has_token", token != "", "has_session", sessionID != "")
+			"has_token", auth.Token != "", "has_session", sessionID != "")
 		return nil, nil, errors.New("missing relay parameters")
+	}
+	if !config.SameOrigin(baseURL, auth.Scope) {
+		log.Warn("relay dial rejected", "reason", "credential scope mismatch",
+			"endpoint", relayHost(baseURL), "credential_scope", relayHost(auth.Scope),
+			"credential_source", auth.Source)
+		return nil, nil, fmt.Errorf("%w: %s credential for %s cannot be presented to %s",
+			ErrCredentialScope, auth.Source, relayHost(auth.Scope), relayHost(baseURL))
 	}
 	u := strings.TrimRight(baseURL, "/") + "/v1/relay?session_id=" + url.QueryEscape(sessionID) +
 		"&role=" + url.QueryEscape(role) + "&peer=" + url.QueryEscape(peerID)
 	log.Info("relay websocket dialing", "endpoint", relayHost(baseURL),
-		"token_prefix", tokenPrefix(token), "token_len", len(token))
+		"credential_source", auth.Source, "credential_scope", relayHost(auth.Scope),
+		"token_prefix", tokenPrefix(auth.Token), "token_len", len(auth.Token))
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(dialCtx, u, &websocket.DialOptions{
 		HTTPClient: httpClient,
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + auth.Token}},
 	})
 	if err != nil {
 		log.Warn("relay websocket dial failed", "endpoint", relayHost(baseURL),

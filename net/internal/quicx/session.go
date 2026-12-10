@@ -40,6 +40,11 @@ var supportedCaps = []string{capBinInput, capDeflateCtrl}
 
 var ErrVideoWriteTimeout = errors.New("QUIC video write timed out")
 
+// ErrControlNotObject reports an application control payload that is not a JSON
+// object. A literal "null" decodes into a nil map without any error, so writing
+// into the decoded payload would panic on a hostile or buggy peer.
+var ErrControlNotObject = errors.New("QUIC control payload is not a JSON object")
+
 var flateWriterPool = sync.Pool{
 	New: func() any {
 		fw, _ := flate.NewWriter(io.Discard, flate.BestSpeed)
@@ -629,6 +634,37 @@ func (s *Session) SendControl(data json.RawMessage) error {
 	return s.writeControl(controlMessage{Type: "control", Data: data})
 }
 
+// ParseControlObject decodes an application control payload and guarantees the
+// result is a valid JSON object: a non-nil map, never an array, scalar or null.
+// It never advances session state, so a malformed body is reported as an error
+// and can neither panic a caller nor mutate the session.
+func ParseControlObject(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("%w: empty payload", ErrControlNotObject)
+	}
+	if trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, fmt.Errorf("%w: %s", ErrControlNotObject, controlBodyPreview(trimmed))
+	}
+	payload := make(map[string]any, 8)
+	if err := json.Unmarshal(trimmed, &payload); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrControlNotObject, err)
+	}
+	if payload == nil {
+		return nil, fmt.Errorf("%w: null", ErrControlNotObject)
+	}
+	return payload, nil
+}
+
+// controlBodyPreview renders a short, log-safe prefix of a rejected control body.
+func controlBodyPreview(b []byte) string {
+	const maxPreview = 32
+	if len(b) > maxPreview {
+		return fmt.Sprintf("%q...", b[:maxPreview])
+	}
+	return fmt.Sprintf("%q", b)
+}
+
 // ServeControl responds to application heartbeats and forwards control messages
 // on stream 0. On the client side it also sends periodic pings every second so
 // live RTT measurements stay fresh throughout the session (including when RTT > 1s),
@@ -709,16 +745,37 @@ func (s *Session) ServeControl(onPong func(time.Duration), onControl func(json.R
 			} else {
 				pingMu.Unlock()
 			}
-		case "control":
-			if onControl != nil && len(msg.Data) > 0 {
-				onControl(msg.Data)
+		case "control", "control_z":
+			if onControl == nil {
+				continue
 			}
-		case "control_z":
-			if onControl != nil && msg.Compressed != "" {
-				if raw, err := decompressControl(msg.Compressed); err == nil {
-					onControl(raw)
+			// Control bodies come from the untrusted peer: reject anything that is
+			// not a JSON object with a visible warning instead of silently treating
+			// it as a delivery or tearing the session down.
+			raw := json.RawMessage(nil)
+			if msg.Type == "control" {
+				if len(msg.Data) == 0 {
+					continue
 				}
+				raw = msg.Data
+			} else {
+				if msg.Compressed == "" {
+					continue
+				}
+				decoded, err := decompressControl(msg.Compressed)
+				if err != nil {
+					s.logger().Warn("rejected compressed control payload",
+						"error", err, "bytes", len(msg.Compressed))
+					continue
+				}
+				raw = decoded
 			}
+			if _, err := ParseControlObject(raw); err != nil {
+				s.logger().Warn("rejected control payload",
+					"error", err, "bytes", len(raw), "compressed", msg.Type == "control_z")
+				continue
+			}
+			onControl(raw)
 		}
 	}
 }

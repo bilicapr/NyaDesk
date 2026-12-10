@@ -452,8 +452,13 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				Transport string  `json:"transport,omitempty"`
 			}{e.id, float64(d.Microseconds()) / 1000.0, e.addr, e.transport})
 		}, func(raw json.RawMessage) {
-			var payload map[string]any
-			if err := json.Unmarshal(raw, &payload); err != nil {
+			// Control bodies are peer-supplied: decode defensively before touching the
+			// payload. A literal "null" unmarshals into a nil map and panics on the
+			// session_id assignment, so reject anything that is not a JSON object.
+			payload, err := quicx.ParseControlObject(raw)
+			if err != nil {
+				m.log.Warn("rejected control payload", "session_id", e.id, "role", e.role,
+					"bytes", len(raw), "error", err)
 				return
 			}
 			payload["session_id"] = e.id

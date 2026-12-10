@@ -64,6 +64,13 @@ type Settings struct {
 	EnableRelay *bool `json:"enable_relay,omitempty"`
 	// RelayURL optionally overrides the base URL used for /v1/relay (defaults to ServerURL).
 	RelayURL string `json:"relay_url,omitempty"`
+	// RelayToken is the explicit credential presented to a relay whose origin
+	// differs from ServerURL (scheme+host+port). The signaling device token is
+	// only valid on the signaling origin, so it is never sent to a cross-origin
+	// relay: such a relay needs this value, and is refused without it.
+	// Relays that share the signaling origin keep using the device token and
+	// ignore this field.
+	RelayToken string `json:"relay_token,omitempty"`
 }
 
 // RelayEnabled reports whether relay fallback is enabled (defaults to true).
@@ -77,6 +84,60 @@ func (s Settings) EffectiveRelayURL() string {
 		return strings.TrimRight(s.RelayURL, "/")
 	}
 	return strings.TrimRight(s.ServerURL, "/")
+}
+
+// RelayCrossOrigin reports whether relay fallback talks to a different origin
+// than the signaling server, i.e. whether the signaling device token is out of
+// scope for the relay. Empty or unusable URLs count as cross-origin so callers
+// fail closed instead of assuming a shared trust domain.
+func (s Settings) RelayCrossOrigin() bool {
+	return !SameOrigin(s.ServerURL, s.EffectiveRelayURL())
+}
+
+// Origin normalizes an HTTP(S) base URL to scheme://host:port. It reports false
+// for empty input, non-HTTP(S) schemes, unparseable URLs and missing hosts, so
+// callers can fail closed rather than treat two unusable values as equal.
+func Origin(raw string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	port := u.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return "", false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n <= 0 || n > 65535 {
+		return "", false
+	}
+	host := strings.ToLower(u.Hostname())
+	// Collapse equivalent IPv6 spellings (e.g. ::1 and 0:0::1).
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host + ":" + strconv.Itoa(n), true
+}
+
+// SameOrigin reports whether two HTTP(S) base URLs share an origin, i.e. the
+// same scheme, host and effective port. Comparison ignores letter case, default
+// ports (443/80), trailing slashes, paths and queries. Empty, unparseable or
+// non-HTTP(S) input never matches, so a credential scope is never widened by a
+// blank value.
+func SameOrigin(a, b string) bool {
+	oa, okA := Origin(a)
+	ob, okB := Origin(b)
+	return okA && okB && oa == ob
 }
 
 func DefaultDataDir(profile string) (string, error) {
@@ -143,6 +204,12 @@ func (s Settings) Validate() error {
 				}
 			}
 		}
+	}
+	if len(s.RelayToken) > 4096 {
+		return errors.New("relay_token must be at most 4096 characters")
+	}
+	if strings.IndexFunc(s.RelayToken, func(r rune) bool { return r <= ' ' || r == 0x7f }) >= 0 {
+		return errors.New("relay_token must not contain whitespace or control characters")
 	}
 	if len(s.STUN) > 16 {
 		return errors.New("at most 16 STUN servers are supported")

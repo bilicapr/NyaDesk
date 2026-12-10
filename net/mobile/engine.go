@@ -35,7 +35,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.2.62"
+	Version = "0.2.63"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -544,6 +544,10 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
 			result["enable_relay"] = cfg.RelayEnabled()
 			result["relay_url"] = cfg.RelayURL
+			// Never echo the credential; surface enough for the UI to warn before a
+			// dial would be refused.
+			result["relay_token_configured"] = cfg.RelayToken != ""
+			result["relay_cross_origin"] = cfg.RelayCrossOrigin()
 			result["pairing_code"] = pairCode
 			result["pairing_expires_at"] = pairExp
 			result["pairing_refresh"] = cfg.PairingRefresh
@@ -600,13 +604,21 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 			return fail("DEVICE_OFFLINE", "signaling is disconnected")
 		}
 		var p struct {
-			ID          string `json:"device_id"`
-			Password    string `json:"password"`
-			Mode        string `json:"mode"`
-			PairingCode string `json:"pairing_code"`
+			ID          string   `json:"device_id"`
+			Password    string   `json:"password"`
+			Mode        string   `json:"mode"`
+			PairingCode string   `json:"pairing_code"`
+			VideoCodecs []string `json:"video_codecs"`
 		}
 		if json.Unmarshal(params, &p) != nil || (p.Mode != "view" && p.Mode != "control") || !device.ValidID(p.ID) || p.ID == e.id.ID || len(p.Password) > 1024 || len(p.PairingCode) > 64 {
 			return fail("SIGNAL_REJECTED", "invalid peer, password length or mode")
+		}
+		// The controller declares what it can decode once per connect (iOS ships
+		// H.264 only). Without this the offer carries no decoder list and an
+		// encoder may keep sending a codec the viewer cannot render.
+		codecs, codecErr := normalizeDecoderCodecs(p.VideoCodecs)
+		if codecErr != nil {
+			return fail("SIGNAL_REJECTED", codecErr.Error())
 		}
 		p.PairingCode = strings.TrimSpace(p.PairingCode)
 		e.mu.Lock()
@@ -621,6 +633,7 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 		id, err := sm.Start(client, p.ID, e.pins[cfg.ServerURL][p.ID], p.Password, p.Mode, p.PairingCode, e.name, e.friendlyPlatform, cfg.STUN, session.StartOption{
 			RelayEnabled: cfg.RelayEnabled(),
 			RelayURL:     cfg.EffectiveRelayURL(),
+			VideoCodecs:  codecs,
 		})
 		if err != nil {
 			return f("SIGNAL_REJECTED", err)
@@ -911,7 +924,11 @@ func (e *Engine) signaling() {
 	for e.ctx.Err() == nil {
 		e.mu.Lock()
 		server := e.cfg.ServerURL
+		relayToken := e.cfg.RelayToken
 		client := signal.New(server, e.id, e.log)
+		// The relay credential never widens to the signaling origin; DialRelay only
+		// uses it for relays on another origin.
+		client.SetRelayToken(relayToken)
 		e.client = client
 		e.mu.Unlock()
 		ctx, cancel := context.WithCancel(e.ctx)
@@ -1040,6 +1057,7 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
 		EnableRelay       *bool     `json:"enable_relay"`
 		RelayURL          *string   `json:"relay_url"`
+		RelayToken        *string   `json:"relay_token"`
 		PairingRefresh    *string   `json:"pairing_refresh"`
 		PairingMode       *string   `json:"pairing_mode"`
 		PairingCustomCode *string   `json:"pairing_custom_code"`
@@ -1084,6 +1102,9 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 	if p.RelayURL != nil {
 		next.RelayURL = strings.TrimRight(*p.RelayURL, "/")
 	}
+	if p.RelayToken != nil {
+		next.RelayToken = strings.TrimSpace(*p.RelayToken)
+	}
 	if p.PairingRefresh != nil {
 		next.PairingRefresh = *p.PairingRefresh
 	}
@@ -1100,6 +1121,11 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 	codesChanged := next.PairingMode != e.cfg.PairingMode || next.PairingCustomCode != e.cfg.PairingCustomCode
 	pairingChanged := codesChanged || next.PairingRefresh != e.cfg.PairingRefresh
 	e.cfg = next
+	if e.client != nil {
+		// Apply a changed relay credential to the live signaling client so the next
+		// relay dial uses it without forcing a reconnect.
+		e.client.SetRelayToken(next.RelayToken)
+	}
 	if pairingChanged || changed {
 		e.pairingRevision++
 	}
@@ -1120,6 +1146,34 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 		e.pairingMaintenance.Notify(pairing.PolicyChanged)
 	}
 	return nil
+}
+
+// normalizeDecoderCodecs validates the decoder capability a controller declares
+// on session.connect. An empty list keeps the legacy behaviour (H.264 baseline).
+// H.264 must stay available because the encoder falls back to it whenever the
+// richer codec cannot start on the host.
+func normalizeDecoderCodecs(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 8 {
+		return nil, errors.New("at most 8 video codecs can be declared")
+	}
+	out := make([]string, 0, len(raw))
+	for _, value := range raw {
+		switch name := strings.ToLower(strings.TrimSpace(value)); name {
+		case "", "h264", "hevc":
+			if name != "" && !slices.Contains(out, name) {
+				out = append(out, name)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported video codec %q", name)
+		}
+	}
+	if !slices.Contains(out, "h264") {
+		return nil, errors.New("declared video codecs must include h264")
+	}
+	return out, nil
 }
 
 func resolveFriendlyPlatform(platform string) string {

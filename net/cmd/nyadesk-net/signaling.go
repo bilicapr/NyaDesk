@@ -25,7 +25,11 @@ func (a *daemon) signaling() {
 	for a.ctx.Err() == nil {
 		a.mu.Lock()
 		server := a.cfg.ServerURL
+		relayToken := a.cfg.RelayToken
 		client := signal.New(server, a.id, a.log)
+		// The relay credential never widens to the signaling origin; DialRelay only
+		// uses it for relays on another origin.
+		client.SetRelayToken(relayToken)
 		a.client = client
 		a.mu.Unlock()
 		ctx, cancel := context.WithCancel(a.ctx)

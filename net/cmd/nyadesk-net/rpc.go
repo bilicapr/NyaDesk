@@ -183,6 +183,10 @@ func (a *daemon) rpcDeviceInfo(_ context.Context, _ string, req ipc.Request) (an
 	result["prefer_physical_udp"] = cfg.PreferPhysicalUDP
 	result["enable_relay"] = cfg.RelayEnabled()
 	result["relay_url"] = cfg.RelayURL
+	// Never echo the credential; surface enough for the UI to warn before a dial
+	// would be refused.
+	result["relay_token_configured"] = cfg.RelayToken != ""
+	result["relay_cross_origin"] = cfg.RelayCrossOrigin()
 	result["pairing_code"] = pair.Code
 	result["pairing_expires_at"] = pair.ExpiresAt
 	result["pairing_refresh"] = cfg.PairingRefresh

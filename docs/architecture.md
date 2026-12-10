@@ -53,6 +53,9 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 - 探针：`0E 59 00 00` + session_id u64 LE。
 - 候选：公网 IPv4/IPv6 映射 + 内网地址；IPv6 排除 ULA/链路本地。
 - 失败分级：候选为空 / 探针超时 / QUIC 握手失败 / 身份不匹配 / 中继不可用。
+- 中继凭据：信令设备令牌只在中继与信令同源（scheme+host+port）时使用。`relay_url`
+  指向另一来源时必须另外配置 `relay_token`，否则回退被拒绝（`RELAY_CREDENTIAL_REQUIRED`），
+  不会把信令令牌发给第三方站点。
 
 ## 6. 配置与状态
 

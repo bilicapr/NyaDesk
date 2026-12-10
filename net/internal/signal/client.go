@@ -15,13 +15,19 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/relay"
 )
+
+// relayCredential carries the configured relay token in an immutable holder so
+// readers never need a lock.
+type relayCredential struct{ token string }
 
 const maxMessage = 64 << 10
 
@@ -101,6 +107,9 @@ type Client struct {
 	mu        sync.RWMutex
 	conn      *websocket.Conn
 	reconnect chan struct{}
+	// relay is the explicitly configured cross-origin relay credential. It is
+	// stored atomically because settings can change while sessions dial.
+	relay atomic.Pointer[relayCredential]
 
 	statsMu        sync.Mutex
 	candidateSent  uint64
@@ -179,21 +188,60 @@ func (c *Client) ReconnectNow() {
 	}
 }
 
-// DialRelay opens an authenticated WebSocket binary relay PacketConn for symmetric NAT fallback.
-func (c *Client) DialRelay(ctx context.Context, relayBaseURL, sessionID, role, peerID string) (*relay.PacketConn, net.Addr, error) {
-	token := c.identity.Token(c.base)
-	if token == "" {
-		c.logger().Warn("relay dial rejected", "session_id", sessionID, "role", role,
-			"reason", "device is not registered (empty token)")
-		return nil, nil, &Fault{"TOKEN_INVALID", "device is not registered"}
+// SetRelayToken installs the explicitly configured relay credential
+// (settings relay_token). It only ever reaches a relay whose origin differs from
+// the signaling origin; the signaling device token is never sent there. Safe to
+// call while sessions are dialing.
+func (c *Client) SetRelayToken(token string) {
+	if c == nil {
+		return
 	}
+	if token == "" {
+		c.relay.Store(nil)
+		return
+	}
+	c.relay.Store(&relayCredential{token: token})
+}
+
+func (c *Client) relayToken() string {
+	if cred := c.relay.Load(); cred != nil {
+		return cred.token
+	}
+	return ""
+}
+
+// DialRelay opens an authenticated WebSocket binary relay PacketConn for symmetric NAT fallback.
+//
+// The signaling device token is reused only when the relay shares the signaling
+// origin (scheme+host+port, normalized). A cross-origin relay requires the
+// explicitly configured relay token and is refused otherwise, so a device token
+// is never presented to a server outside the trust domain that issued it.
+func (c *Client) DialRelay(ctx context.Context, relayBaseURL, sessionID, role, peerID string) (*relay.PacketConn, net.Addr, error) {
 	base := strings.TrimRight(relayBaseURL, "/")
 	if base == "" {
 		base = c.base
 	}
+	auth := relay.Auth{Scope: base, Source: relay.CredentialRelayToken, Token: c.relayToken()}
+	if config.SameOrigin(base, c.base) {
+		auth = relay.Auth{Scope: c.base, Source: relay.CredentialDeviceToken, Token: c.identity.Token(c.base)}
+		if auth.Token == "" {
+			c.logger().Warn("relay dial rejected", "session_id", sessionID, "role", role,
+				"reason", "device is not registered (empty token)", "relay_origin", signalHost(base))
+			return nil, nil, &Fault{"TOKEN_INVALID", "device is not registered"}
+		}
+	}
+	if auth.Token == "" {
+		c.logger().Warn("relay dial rejected", "session_id", sessionID, "role", role,
+			"reason", "cross-origin relay requires relay_token",
+			"relay_origin", signalHost(base), "signaling_origin", signalHost(c.base))
+		return nil, nil, &Fault{"RELAY_CREDENTIAL_REQUIRED", "relay " + signalHost(base) +
+			" is not the signaling origin " + signalHost(c.base) +
+			"; set relay_token to authorize a cross-origin relay"}
+	}
 	c.logger().Info("relay dial requested", "session_id", sessionID, "role", role, "peer", peerID,
-		"relay_host", signalHost(base), "token_prefix", tokenPrefix(token), "token_len", len(token))
-	return relay.Dial(ctx, c.http, base, token, sessionID, role, peerID, c.logger())
+		"relay_host", signalHost(base), "signaling_host", signalHost(c.base),
+		"credential_source", auth.Source, "token_prefix", tokenPrefix(auth.Token), "token_len", len(auth.Token))
+	return relay.DialAuth(ctx, c.http, base, auth, sessionID, role, peerID, c.logger())
 }
 
 func (c *Client) Connected() bool {

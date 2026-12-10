@@ -29,6 +29,7 @@ type settingsPatch struct {
 	PreferPhysicalUDP *bool     `json:"prefer_physical_udp"`
 	EnableRelay       *bool     `json:"enable_relay"`
 	RelayURL          *string   `json:"relay_url"`
+	RelayToken        *string   `json:"relay_token"`
 	PairingRefresh    *string   `json:"pairing_refresh"`
 	PairingMode       *string   `json:"pairing_mode"`
 	PairingCustomCode *string   `json:"pairing_custom_code"`
@@ -82,6 +83,9 @@ func (p settingsPatch) apply(next config.Settings) config.Settings {
 	}
 	if p.RelayURL != nil {
 		next.RelayURL = strings.TrimRight(*p.RelayURL, "/")
+	}
+	if p.RelayToken != nil {
+		next.RelayToken = strings.TrimSpace(*p.RelayToken)
 	}
 	if p.PairingRefresh != nil {
 		next.PairingRefresh = *p.PairingRefresh
@@ -152,6 +156,11 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 	codesChanged := next.PairingMode != a.cfg.PairingMode || next.PairingCustomCode != a.cfg.PairingCustomCode
 	pairingChanged := codesChanged || next.PairingRefresh != a.cfg.PairingRefresh
 	a.cfg = next
+	if a.client != nil {
+		// Apply a changed relay credential to the live signaling client so the next
+		// relay dial uses it without forcing a reconnect.
+		a.client.SetRelayToken(next.RelayToken)
+	}
 	if pairingChanged || serverChanged {
 		a.pairingRevision++
 	}
