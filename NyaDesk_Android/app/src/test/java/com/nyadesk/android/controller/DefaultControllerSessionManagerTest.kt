@@ -1,0 +1,365 @@
+package com.nyadesk.android.controller
+
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import com.nyadesk.android.core.ConnectRequest
+import com.nyadesk.android.core.ControlAction
+import com.nyadesk.android.core.ControllerSessionState
+import com.nyadesk.android.core.DeviceInfo
+import com.nyadesk.android.core.DeviceStatusEvent
+import com.nyadesk.android.core.HidKeyMap
+import com.nyadesk.android.core.IncomingSessionEvent
+import com.nyadesk.android.core.InputEnvelope
+import com.nyadesk.android.core.InputEvent
+import com.nyadesk.android.core.NetEvent
+import com.nyadesk.android.core.NetFeedbackEvent
+import com.nyadesk.android.core.NetTransport
+import com.nyadesk.android.core.PairingInfo
+import com.nyadesk.android.core.PairingLookupResult
+import com.nyadesk.android.core.SessionApprovedEvent
+import com.nyadesk.android.core.SessionControlEvent
+import com.nyadesk.android.core.SessionPermission
+import com.nyadesk.android.core.SessionPermissionEvent
+import com.nyadesk.android.core.SessionStateEvent
+import com.nyadesk.android.core.SessionStatsEvent
+import com.nyadesk.android.core.SettingsUpdate
+import com.nyadesk.android.core.VideoFrame
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DefaultControllerSessionManagerTest {
+
+    private class FakeNetTransport : NetTransport {
+        override val isRunning = MutableStateFlow(true)
+        override val deviceStatus = MutableStateFlow(DeviceStatusEvent(online = true))
+
+        private val _events = MutableSharedFlow<NetEvent>(extraBufferCapacity = 32)
+        override val events = _events.asSharedFlow()
+
+        val sessionStatesFlow = MutableSharedFlow<SessionStateEvent>(extraBufferCapacity = 16)
+        override val sessionStates = sessionStatesFlow.asSharedFlow()
+
+        val sessionPermissionsFlow = MutableSharedFlow<SessionPermissionEvent>(extraBufferCapacity = 16)
+        override val sessionPermissions = sessionPermissionsFlow.asSharedFlow()
+
+        override val incomingSessions = MutableSharedFlow<IncomingSessionEvent>(extraBufferCapacity = 8)
+        override val sessionApproved = MutableSharedFlow<SessionApprovedEvent>(extraBufferCapacity = 8)
+
+        val sessionStatsFlow = MutableSharedFlow<SessionStatsEvent>(extraBufferCapacity = 16)
+        override val sessionStats = sessionStatsFlow.asSharedFlow()
+
+        override val netFeedback = MutableSharedFlow<NetFeedbackEvent>(extraBufferCapacity = 8)
+        override val sessionControls = MutableSharedFlow<SessionControlEvent>(extraBufferCapacity = 8)
+        override val pairingUpdates = MutableSharedFlow<PairingInfo>(extraBufferCapacity = 8)
+
+        val inboundVideoFramesFlow = MutableSharedFlow<VideoFrame>(extraBufferCapacity = 16)
+        override val inboundVideoFrames = inboundVideoFramesFlow.asSharedFlow()
+
+        override val inboundInputEvents = MutableSharedFlow<InputEnvelope>(extraBufferCapacity = 8)
+
+        val sentInputs = mutableListOf<Pair<String, InputEvent>>()
+        val sentControls = mutableListOf<Pair<String, ControlAction>>()
+        val closedSessions = mutableListOf<String>()
+        val lookedUpCodes = mutableListOf<String>()
+        val connectRequests = mutableListOf<ConnectRequest>()
+        var nextSessionId = "123456789"
+        var pairingLookupDevice = "ABC234567"
+
+        override suspend fun start(dataDir: String, deviceName: String): Result<DeviceInfo> =
+            Result.success(DeviceInfo(deviceId = "LOCAL1234"))
+
+        override suspend fun stop() {}
+        override fun notifyNetworkChanged() {}
+        override suspend fun deviceInfo(): Result<DeviceInfo> = Result.success(DeviceInfo())
+        override suspend fun createPairing(): Result<PairingInfo> = Result.success(PairingInfo("123456", 0L))
+        override suspend fun joinPairing(code: String, password: String?): Result<PairingLookupResult> {
+            lookedUpCodes += code
+            return Result.success(PairingLookupResult(deviceId = pairingLookupDevice, fingerprint = "fp"))
+        }
+
+        override suspend fun connect(request: ConnectRequest): Result<String> {
+            connectRequests += request
+            return Result.success(nextSessionId)
+        }
+        override suspend fun acceptSession(sessionId: String, allow: SessionPermission): Result<Unit> = Result.success(Unit)
+        override suspend fun rejectSession(sessionId: String, reason: String): Result<Unit> = Result.success(Unit)
+        override suspend fun closeSession(sessionId: String): Result<Unit> {
+            closedSessions.add(sessionId)
+            return Result.success(Unit)
+        }
+
+        override suspend fun sendControl(sessionId: String, action: ControlAction): Result<Unit> {
+            sentControls.add(sessionId to action)
+            return Result.success(Unit)
+        }
+
+        override suspend fun updateSettings(update: SettingsUpdate): Result<Unit> = Result.success(Unit)
+        override fun sendInput(sessionId: String, event: InputEvent): Boolean {
+            sentInputs.add(sessionId to event)
+            return true
+        }
+
+        override fun sendVideoFrameRaw(rawPacket: ByteArray): Boolean = true
+    }
+
+    private class FakeDecoderPort(
+        val onForceIdr: () -> Unit,
+    ) : VideoDecoderPort {
+        val mutableStats = MutableStateFlow(VideoDecoderStats())
+        override val stats: StateFlow<VideoDecoderStats> = mutableStats.asStateFlow()
+        var lastExpectedSessionId: ULong? = null
+        val enqueuedFrames = mutableListOf<VideoFrame>()
+        var resetCount = 0
+        var released = false
+
+        override fun setExpectedSessionId(sessionId: ULong?) {
+            lastExpectedSessionId = sessionId
+        }
+
+        override fun attachSurface(surface: Surface) {}
+        override fun detachSurface() {
+            mutableStats.value = VideoDecoderStats()
+        }
+        override fun enqueueFrame(frame: VideoFrame) {
+            enqueuedFrames.add(frame)
+        }
+
+        override fun resetSession() {
+            resetCount++
+            mutableStats.value = VideoDecoderStats()
+        }
+
+        override fun release() {
+            released = true
+        }
+    }
+
+    @Test
+    fun mixedCasePairingCodeReachesLookupAndSessionUnchanged() = runTest {
+        val transport = FakeNetTransport()
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = TestScope(StandardTestDispatcher(testScheduler)),
+            decoderFactory = ::FakeDecoderPort,
+        )
+        try {
+            assertTrue(manager.connectByPairingCode("Ａb1234").isFailure)
+            assertTrue(transport.lookedUpCodes.isEmpty())
+            assertTrue(manager.connectByPairingCode("aB1234", mode = ConnectRequest.MODE_VIEW).isSuccess)
+            assertEquals(listOf("aB1234"), transport.lookedUpCodes)
+            assertEquals(
+                ConnectRequest(deviceId = transport.pairingLookupDevice, pairingCode = "aB1234", mode = ConnectRequest.MODE_VIEW),
+                transport.connectRequests.single(),
+            )
+            assertEquals(transport.pairingLookupDevice, manager.state.value.peerDeviceId)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun connectRoutesFramesTracksStatsAndReleasesHeldInputsOnPermissionRevokeAndDisconnect() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        lateinit var fakeDecoder: FakeDecoderPort
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr ->
+                FakeDecoderPort(onIdr).also { fakeDecoder = it }
+            },
+        )
+        // Let the manager's event collectors subscribe before emitting on replay-less SharedFlows.
+        managerScope.advanceUntilIdle()
+
+        val res = manager.connectByPairingCode("654321", mode = ConnectRequest.MODE_CONTROL)
+        assertTrue(res.isSuccess)
+        assertEquals("123456789", res.getOrNull())
+        assertEquals(123456789uL, fakeDecoder.lastExpectedSessionId)
+
+        transport.sessionStatesFlow.emit(
+            SessionStateEvent(
+                sessionId = "123456789",
+                role = SessionStateEvent.ROLE_UI,
+                state = SessionStateEvent.STATE_CONNECTED,
+                transport = SessionStateEvent.TRANSPORT_QUIC,
+                addr = "1.2.3.4:4433",
+            ),
+        )
+        transport.sessionStatsFlow.emit(
+            SessionStatsEvent(sessionId = "123456789", rttMs = 18.5),
+        )
+        managerScope.advanceUntilIdle()
+        manager.attachSurface(Surface(SurfaceTexture(0)), expectedSessionId = "123456789")
+
+        fakeDecoder.mutableStats.value = VideoDecoderStats(
+            videoWidth = 1920,
+            videoHeight = 1080,
+            codecName = "H.265",
+            currentScreen = 1,
+        )
+        managerScope.advanceUntilIdle()
+        assertFalse(manager.state.value.videoReady)
+
+        fakeDecoder.mutableStats.value = fakeDecoder.mutableStats.value.copy(videoReady = true)
+        managerScope.advanceUntilIdle()
+
+        val st = manager.state.value
+        assertTrue(st.isConnected)
+        assertTrue(st.videoReady)
+        assertEquals(0f, st.decodeFps, 0f)
+        assertEquals(18.5, st.rttMs, 0.01)
+        assertEquals(1920, st.videoWidth)
+        assertEquals(1080, st.videoHeight)
+        assertEquals("H.265", st.codecName)
+        assertEquals(1, manager.currentScreen)
+
+        // Inbound video frame is forwarded to decoder
+        val frame = VideoFrame(
+            sessionId = 123456789uL,
+            seq = 1uL,
+            flags = VideoFrame.buildFlags(keyframe = true, codecId = VideoFrame.CODEC_HEVC),
+            screen = 1,
+            width = 1920,
+            height = 1080,
+            ptsUs = 1000uL,
+            nal = byteArrayOf(0, 0, 0, 1, 0x26, 0x01),
+        )
+        transport.inboundVideoFramesFlow.emit(frame)
+        managerScope.advanceUntilIdle()
+        assertEquals(1, fakeDecoder.enqueuedFrames.size)
+
+        // Decoder force_idr callback sends protocol force_idr control action
+        fakeDecoder.onForceIdr()
+        managerScope.advanceUntilIdle()
+        assertEquals(ControlAction.ACTION_FORCE_IDR, transport.sentControls.last().second.action)
+
+        manager.sendText("old session", expectedSessionId = "999999999")
+        manager.sendKeyCombo(listOf(HidKeyMap.HID_A), expectedSessionId = "999999999")
+        assertTrue(transport.sentInputs.isEmpty())
+
+        // Hold down a key and left mouse button, then revoke control permission -> must auto-release!
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_LEFT_SHIFT, down = true))
+        manager.sendInput(InputEvent.MouseButton(InputEvent.BUTTON_LEFT, down = true))
+        transport.sentInputs.clear()
+
+        transport.sessionPermissionsFlow.emit(
+            SessionPermissionEvent(sessionId = "123456789", view = true, control = false),
+        )
+        managerScope.advanceUntilIdle()
+
+        assertFalse(manager.state.value.permission.control)
+        assertEquals(
+            listOf(
+                "123456789" to InputEvent.MouseButton(InputEvent.BUTTON_LEFT, down = false),
+                "123456789" to InputEvent.Key(HidKeyMap.HID_LEFT_SHIFT, down = false),
+            ),
+            transport.sentInputs,
+        )
+
+        // Further inputs are blocked while permission.control == false
+        transport.sentInputs.clear()
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
+        assertTrue(transport.sentInputs.isEmpty())
+
+        manager.detachSurface(expectedSessionId = "999999999")
+        assertTrue(manager.state.value.videoReady)
+        manager.detachSurface(expectedSessionId = "123456789")
+        assertFalse(manager.state.value.videoReady)
+
+        // Disconnect closes session and resets state
+        manager.disconnect()
+        assertEquals(listOf("123456789"), transport.closedSessions)
+        assertNull(manager.state.value.sessionId)
+        assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+
+        manager.close()
+        assertTrue(fakeDecoder.released)
+    }
+
+    @Test
+    fun releasesHeldKeysAndButtonsOnDisconnectAndTerminalSessionState() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr) },
+        )
+        managerScope.advanceUntilIdle()
+
+        val res = manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL))
+        assertTrue(res.isSuccess)
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
+        assertTrue(transport.sentInputs.isEmpty())
+        transport.sessionStatesFlow.emit(
+            SessionStateEvent(
+                sessionId = "123456789",
+                role = SessionStateEvent.ROLE_UI,
+                state = SessionStateEvent.STATE_CONNECTED,
+            ),
+        )
+        managerScope.advanceUntilIdle()
+
+        // Hold Ctrl + A + Left Mouse, then disconnect -> all must be released before closeSession
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_LEFT_CTRL, down = true))
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_A, down = true))
+        manager.sendInput(InputEvent.MouseButton(InputEvent.BUTTON_LEFT, down = true))
+        transport.sentInputs.clear()
+
+        manager.disconnect()
+        assertEquals(
+            listOf(
+                "123456789" to InputEvent.MouseButton(InputEvent.BUTTON_LEFT, down = false),
+                "123456789" to InputEvent.Key(HidKeyMap.HID_A, down = false),
+                "123456789" to InputEvent.Key(HidKeyMap.HID_LEFT_CTRL, down = false),
+            ),
+            transport.sentInputs,
+        )
+
+        // Reconnect, hold Alt, then receive terminal STATE_CLOSED -> must auto-release held keys
+        transport.nextSessionId = "987654321"
+        assertTrue(manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL)).isSuccess)
+        transport.sessionStatesFlow.emit(
+            SessionStateEvent(
+                sessionId = "987654321",
+                role = SessionStateEvent.ROLE_UI,
+                state = SessionStateEvent.STATE_CONNECTED,
+            ),
+        )
+        managerScope.advanceUntilIdle()
+
+        manager.sendInput(InputEvent.Key(HidKeyMap.HID_LEFT_ALT, down = true))
+        transport.sentInputs.clear()
+
+        transport.sessionStatesFlow.emit(
+            SessionStateEvent(
+                sessionId = "987654321",
+                role = SessionStateEvent.ROLE_UI,
+                state = SessionStateEvent.STATE_CLOSED,
+            ),
+        )
+        managerScope.advanceUntilIdle()
+
+        assertEquals(
+            listOf("987654321" to InputEvent.Key(HidKeyMap.HID_LEFT_ALT, down = false)),
+            transport.sentInputs,
+        )
+
+        manager.close()
+    }
+}

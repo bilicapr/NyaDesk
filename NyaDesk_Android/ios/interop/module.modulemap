@@ -1,0 +1,4 @@
+module NyaDeskNet {
+    header "nyadesk_net.h"
+    export *
+}

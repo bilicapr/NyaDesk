@@ -1,0 +1,43 @@
+# Gradle / Kotlin
+.gradle/
+.kotlin/
+build/
+**/build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+.navigation/
+.codegraph/
+captures/
+.externalNativeBuild/
+.cxx/
+app/.cxx/
+local.properties
+
+# Android build outputs
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.hprof
+
+# Local release artifacts
+dist/
+
+# Go / NDK generated native artifacts (rebuilt via scripts/build-go-net.*)
+app/src/main/jniLibs/**/*.so
+app/src/main/cpp/include/libnyadesk_net.h
+*.a
+*.o
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~

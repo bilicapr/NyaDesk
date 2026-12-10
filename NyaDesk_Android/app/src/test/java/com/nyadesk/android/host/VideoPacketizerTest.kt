@@ -1,0 +1,196 @@
+package com.nyadesk.android.host
+
+import com.nyadesk.android.core.VideoFrame
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VideoPacketizerTest {
+
+    @Test
+    fun resolutionScalerPreservesAspectRatioOrientationAnd16PxAlignment() {
+        // Landscape 4K -> 1080p (1920x1080 -> 1920x1072, 16px aligned)
+        val (w1080, h1080) = ResolutionScaler.computeForPreset(3840, 2160, "1080p")
+        assertEquals(1920, w1080)
+        assertEquals(1072, h1080)
+        assertEquals(0, w1080 % 16)
+        assertEquals(0, h1080 % 16)
+
+        // Landscape 4K -> native (3840x2160, already 16px aligned)
+        val (wNative, hNative) = ResolutionScaler.computeForPreset(3840, 2160, "native")
+        assertEquals(3840, wNative)
+        assertEquals(2160, hNative)
+        assertEquals(0, wNative % 16)
+        assertEquals(0, hNative % 16)
+
+        // Landscape 2560x1440 -> 720p (1280x720, 16px aligned)
+        assertEquals(1280 to 720, ResolutionScaler.computeForPreset(2560, 1440, "720p"))
+
+        // Landscape 1920x1080 -> 540p (960x540 -> 960x528, 16px aligned)
+        val (w540, h540) = ResolutionScaler.computeForPreset(1920, 1080, "540p")
+        assertEquals(960, w540)
+        assertEquals(528, h540)
+        assertEquals(0, w540 % 16)
+        assertEquals(0, h540 % 16)
+
+        // Portrait Android phone 1080x2400 -> 720p fits inside 720x1280 => 576x1280 (16px aligned)
+        val (pw720, ph720) = ResolutionScaler.computeForPreset(1080, 2400, "720p")
+        assertEquals(576, pw720)
+        assertEquals(1280, ph720)
+        assertEquals(0, pw720 % 16)
+        assertEquals(0, ph720 % 16)
+
+        // Portrait 1080x2400 -> auto (1200x1920) => 864x1920 (16px aligned)
+        val (pwAuto, phAuto) = ResolutionScaler.computeForPreset(1080, 2400, "auto")
+        assertEquals(864, pwAuto)
+        assertEquals(1920, phAuto)
+        assertEquals(0, pwAuto % 16)
+        assertEquals(0, phAuto % 16)
+
+        // Rotated landscape 2400x1080 -> auto (1920x1200) => 1920x864 (16px aligned)
+        val (lwAuto, lhAuto) = ResolutionScaler.computeForPreset(2400, 1080, "auto")
+        assertEquals(1920, lwAuto)
+        assertEquals(864, lhAuto)
+        assertEquals(0, lwAuto % 16)
+        assertEquals(0, lhAuto % 16)
+
+        // Odd source smaller than cap never upscales and floors to 16px multiple
+        val (ow, oh) = ResolutionScaler.computeEncoderSize(721, 405, 1280, 720)
+        assertEquals(720, ow)
+        assertEquals(400, oh)
+        assertEquals(0, ow % 16)
+        assertEquals(0, oh % 16)
+    }
+
+    @Test
+    fun packetizerCachesSpsPpsPrependsToEveryKeyframeAndSets30ByteHeader() {
+        val sessionId = 0x1122334455667788UL
+        val packetizer = VideoPacketizer(
+            sessionId = sessionId,
+            codecId = VideoFrame.CODEC_H264,
+            bt709 = true,
+            fullRange = false,
+        )
+
+        val spsPps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte())
+        // Codec config buffer is cached and does not emit a standalone frame
+        assertNull(
+            packetizer.packetize(
+                nalBytes = spsPps,
+                width = 1280,
+                height = 720,
+                ptsUs = 0UL,
+                isKeyframe = false,
+                isCodecConfig = true,
+            ),
+        )
+        assertTrue(packetizer.hasCachedConfig)
+
+        // First IDR: receives prepended SPS/PPS + FLAG_KEYFRAME | FLAG_CONFIG | FLAG_SCREEN_CHANGED
+        val idr1 = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x01)
+        val raw1 = packetizer.packetize(
+            nalBytes = idr1,
+            width = 1280,
+            height = 720,
+            screen = 0,
+            ptsUs = 1000UL,
+            isKeyframe = true,
+        )
+        assertNotNull(raw1)
+        val frame1 = VideoFrame.parse(raw1!!)
+        assertEquals(sessionId, frame1.sessionId)
+        assertEquals(0UL, frame1.seq)
+        assertEquals(1280, frame1.width)
+        assertEquals(720, frame1.height)
+        assertEquals(1000UL, frame1.ptsUs)
+        assertTrue(frame1.isKeyframe)
+        assertTrue(frame1.isConfig)
+        assertTrue(frame1.isScreenChanged)
+        assertEquals(VideoFrame.CODEC_H264, frame1.codecId)
+        assertTrue(frame1.isBt709)
+        assertFalse(frame1.isFullRange)
+        assertArrayEquals(spsPps + idr1, frame1.nal)
+
+        // Subsequent P-frame: no config prepend, screenChanged cleared, seq increments
+        val pFrame = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x41, 0x9A.toByte())
+        val raw2 = packetizer.packetize(
+            nalBytes = pFrame,
+            width = 1280,
+            height = 720,
+            screen = 0,
+            ptsUs = 17_666UL,
+            isKeyframe = false,
+        )
+        val frame2 = VideoFrame.parse(raw2!!)
+        assertEquals(1UL, frame2.seq)
+        assertFalse(frame2.isKeyframe)
+        assertFalse(frame2.isConfig)
+        assertFalse(frame2.isScreenChanged)
+        assertArrayEquals(pFrame, frame2.nal)
+
+        // Second IDR after orientation change: prepends cached SPS/PPS AND sets FLAG_SCREEN_CHANGED
+        val idr2 = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x99.toByte())
+        val raw3 = packetizer.packetize(
+            nalBytes = idr2,
+            width = 720,
+            height = 1280,
+            screen = 0,
+            ptsUs = 34_000UL,
+            isKeyframe = true,
+        )
+        val frame3 = VideoFrame.parse(raw3!!)
+        assertEquals(2UL, frame3.seq)
+        assertTrue(frame3.isKeyframe)
+        assertTrue(frame3.isConfig)
+        assertTrue(frame3.isScreenChanged)
+        assertEquals(720, frame3.width)
+        assertEquals(1280, frame3.height)
+        assertArrayEquals(spsPps + idr2, frame3.nal)
+    }
+
+    @Test
+    fun hevcInlineParameterSetsAreNotDoublePrependedAndSeqSurvivesReconfig() {
+        val packetizer = VideoPacketizer(
+            sessionId = 99UL,
+            codecId = VideoFrame.CODEC_HEVC,
+            bt709 = true,
+            fullRange = false,
+        )
+        // HEVC VPS NAL header: type 32 => (32 << 1) = 0x40
+        val vpsSpsPps = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C)
+        packetizer.updateCodecConfig(vpsSpsPps)
+
+        val inlineIdr = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01)
+        val raw = packetizer.packetize(
+            nalBytes = inlineIdr,
+            width = 1920,
+            height = 1080,
+            ptsUs = 500UL,
+            isKeyframe = true,
+        )!!
+        val frame = VideoFrame.parse(raw)
+        assertEquals(VideoFrame.CODEC_HEVC, frame.codecId)
+        assertTrue(frame.isKeyframe)
+        assertTrue(frame.isConfig)
+        // Inline VPS detected -> not duplicated
+        assertArrayEquals(inlineIdr, frame.nal)
+
+        // After reconfig, seq stays monotonic and screenChanged re-triggers
+        packetizer.onEncoderReconfigured(VideoFrame.CODEC_H264)
+        val nextRaw = packetizer.packetize(
+            nalBytes = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x01),
+            width = 1920,
+            height = 1080,
+            ptsUs = 1000UL,
+            isKeyframe = true,
+        )!!
+        val nextFrame = VideoFrame.parse(nextRaw)
+        assertEquals(1UL, nextFrame.seq)
+        assertEquals(VideoFrame.CODEC_H264, nextFrame.codecId)
+        assertTrue(nextFrame.isScreenChanged)
+    }
+}
