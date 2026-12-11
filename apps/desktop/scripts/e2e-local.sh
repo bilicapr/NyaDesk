@@ -94,6 +94,11 @@ if [ -n "${E2E_CODEC:-}" ]; then
   echo "[e2e] host codec=$E2E_CODEC"
 fi
 
+# net-cli drives the daemon over IPC from a helper binary that is neither
+# nyadesk nor nyadesk-host, so the daemon's process-identity allowlist would
+# reject it. Opt the two test daemons out; a normal daemon never sets this.
+export NYADESK_IPC_ALLOW_UNVERIFIED_PEERS=1
+
 echo "[e2e] starting net A (host side)"
 "$ROOT/target/debug/nyadesk-net" --profile e2ea --data-dir "$LOG/data-a" \
   --server http://127.0.0.1:8787 --log-level debug > "$LOG/neta.log" 2>&1 &

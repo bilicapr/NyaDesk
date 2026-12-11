@@ -377,9 +377,26 @@ void main() {
       await tester.tap(find.byTooltip('Show session tools'));
       await tester.pumpAndSettle();
 
+      // Mode toggles get the panel out of the way: the mouse bar must not stay
+      // covered by the overlay.
+      await tester.tap(find.byTooltip('Mouse bar'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
+      expect(port.calls.last.$1, 'mouseBar');
+      expect(port.calls.last.$2, {'sessionId': '44', 'visible': true});
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Direct touch'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ChoiceChip, 'Trackpad'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
+      expect(port.calls.last.$1, 'touchMode');
+      expect(port.calls.last.$2, {'value': 'trackpad', 'sessionId': '44'});
+
+      // The pointer section stays armed for the next panel open.
+      await tester.tap(find.byTooltip('Show session tools'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(TextButton, 'Right click'));
       await tester.pumpAndSettle();
@@ -392,6 +409,7 @@ void main() {
 
       await tester.tap(find.byTooltip('Quick keys'));
       await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
       await tester.tap(find.widgetWithText(FilterChip, 'Ctrl'));
       await tester.tap(find.widgetWithText(ActionChip, 'Tab'));
       await tester.pumpAndSettle();
@@ -400,8 +418,9 @@ void main() {
         'sessionId': '44',
         'codes': [0xe0, 0x2b],
       });
-      await tester.tap(find.byIcon(Icons.close));
+      await tester.tap(find.byKey(const ValueKey('session-sheet-close')));
       await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
 
       await tester.tap(find.byTooltip('Show session tools'));
       await tester.pumpAndSettle();
@@ -412,6 +431,137 @@ void main() {
       expect(find.byTooltip('Keyboard'), findsNothing);
       expect(find.widgetWithText(FilterChip, 'Ctrl'), findsNothing);
       expect(find.text('View only'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'tools expose disconnect and leaving the session restores orientation',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      final platformCalls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          platformCalls.add(call);
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+      List<MethodCall> orientationCalls() => platformCalls
+          .where(
+            (call) => call.method == 'SystemChrome.setPreferredOrientations',
+          )
+          .toList();
+      final port = FakeNativePort();
+      await start(tester, port);
+      port.publish({
+        'controller': {
+          'sessionId': '66',
+          'state': 'connected',
+          'view': true,
+          'control': true,
+          'videoReady': true,
+          'touchMode': 'direct',
+        },
+      });
+      await tester.pumpAndSettle();
+      expect(orientationCalls().last.arguments, [
+        'DeviceOrientation.landscapeLeft',
+        'DeviceOrientation.landscapeRight',
+      ]);
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Disconnect'), findsOneWidget);
+      await tester.tap(find.byTooltip('Disconnect'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
+      expect(find.text('Disconnect the remote session?'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.byType(RemoteSessionPage), findsOneWidget);
+      expect(port.calls.any((call) => call.$1 == 'disconnect'), isFalse);
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Disconnect'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+      await tester.pumpAndSettle();
+      expect(port.calls.last.$1, 'disconnect');
+      expect(orientationCalls().last.arguments, <String>[]);
+      expect(
+        find.byType(RemoteSessionPage, skipOffstage: false),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'keyboard send clears the mirror and shows confirmation feedback',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 720);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform_views,
+        (_) async => null,
+      );
+      final port = FakeNativePort();
+      await start(tester, port);
+      port.publish({
+        'controller': {
+          'sessionId': '77',
+          'state': 'connected',
+          'view': true,
+          'control': true,
+          'videoReady': true,
+          'touchMode': 'direct',
+        },
+      });
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Keyboard'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SessionToolsPanel), findsNothing);
+
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'hello');
+      await tester.pumpAndSettle();
+      expect(
+        port.calls.any(
+          (call) =>
+              call.$1 == 'keyboard' && (call.$2 as Map)['text'] == 'hello',
+        ),
+        isTrue,
+      );
+
+      await tester.tap(find.widgetWithText(FilledButton, 'Send'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(find.text('Sent to remote'), findsOneWidget);
+      expect(port.calls.last.$1, 'keyCombo');
+      expect(port.calls.last.$2, {
+        'sessionId': '77',
+        'codes': [0x28],
+      });
       expect(tester.takeException(), isNull);
     },
   );

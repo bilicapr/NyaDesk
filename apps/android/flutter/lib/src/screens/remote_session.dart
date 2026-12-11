@@ -104,6 +104,28 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     });
   }
 
+  /// Collapses the floating tools panel without treating it as a toggle, so a
+  /// panel action can dismiss the overlay before opening its own surface.
+  /// [keepPointer] leaves the embedded pointer section armed for the next open.
+  void _closeTools({bool keepPointer = false}) {
+    if (!mounted || !_toolsOpen) return;
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    setState(() {
+      _toolsOpen = false;
+      if (!keepPointer) _pointerOpen = false;
+    });
+    _restartHideTimer();
+  }
+
+  /// Leaves landscape locking as soon as the session is dismantled. Android
+  /// would otherwise keep the whole app sideways after the session route pops.
+  void _restoreOrientation() {
+    if (!_changedOrientation) return;
+    _changedOrientation = false;
+    unawaited(SystemChrome.setPreferredOrientations(const []));
+  }
+
   void _sessionChanged() {
     final sessionChanged = _session != app.sessionId;
     if (sessionChanged) {
@@ -191,7 +213,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
       unawaited(app.releaseInputs());
     }
     if (_changedOrientation) {
-      unawaited(SystemChrome.setPreferredOrientations(const []));
+      _restoreOrientation();
     }
     super.dispose();
   }
@@ -222,6 +244,9 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
         );
         if (confirm != true || !mounted || session != app.sessionId) return;
       }
+      // Restore the system orientation before native teardown: dispose() cannot
+      // await the platform call, and the route may be removed the same frame.
+      _restoreOrientation();
       await app.disconnect();
     } finally {
       _exiting = false;
@@ -428,6 +453,10 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                   toggleMouseBar: () =>
                                       unawaited(_toggleMouseBar()),
                                   onClose: _toggleTools,
+                                  onDismiss: () => _closeTools(),
+                                  onModeSelected: () =>
+                                      _closeTools(keepPointer: true),
+                                  onDisconnect: () => unawaited(_exit()),
                                   onHide: _hideControls,
                                   onInteraction: _restartHideTimer,
                                 ),

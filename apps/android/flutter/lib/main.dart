@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
+import 'src/host/host_back_guard.dart';
 import 'src/native/nya_app.dart';
 import 'src/screens/home_shell.dart';
 import 'src/strings.dart';
@@ -49,10 +50,13 @@ class _NyaDeskPhoneState extends State<NyaDeskPhone> {
           'light' => ThemeMode.light,
           _ => ThemeMode.system,
         },
-        home: SessionRouter(
+        home: HostBackGuard(
           app: app,
-          messenger: messenger,
-          child: NyaHomeShell(app: app),
+          child: SessionRouter(
+            app: app,
+            messenger: messenger,
+            child: NyaHomeShell(app: app),
+          ),
         ),
       );
     },

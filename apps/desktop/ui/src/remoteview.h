@@ -290,5 +290,5 @@ private:
     double m_lossPct = 0.0;
     double m_rttMs = -1.0;
     QString m_remoteAddr;
-    bool m_overlayVisible = true;
+    bool m_overlayVisible = false;
 };

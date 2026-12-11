@@ -110,6 +110,11 @@ class NyaApp extends ChangeNotifier {
   bool get captureGranted => host['capture'] == true;
   bool get accessibilityEnabled => host['accessibility'] == true;
   bool get hosting => host['enabled'] == true;
+
+  /// True while this phone is acting as a host: sharing is enabled or a remote
+  /// viewer is already connected. Used to keep the sharing session alive when
+  /// the remote peer sends BACK.
+  bool get isSharing => hosting || viewers.isNotEmpty;
   bool get refreshingPairing => _state['refreshingPairing'] == true;
   int get pairingRemaining =>
       (_state['pairingRemaining'] as num?)?.toInt() ?? 0;

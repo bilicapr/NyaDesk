@@ -50,7 +50,7 @@ struct ControlCenterState {
 
     // Tools & More
     bool viewOnly = false;
-    bool showStats = true;
+    bool showStats = false;
     bool hideFloatBallInFullscreen = false;
     bool hostControlAllowed = false;
     bool hostControlGranted = false;

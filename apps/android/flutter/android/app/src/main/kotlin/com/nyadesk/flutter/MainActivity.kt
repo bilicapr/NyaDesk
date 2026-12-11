@@ -12,6 +12,7 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Rational
 import android.view.KeyEvent
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import com.nyadesk.android.NyaDeskApplication
@@ -19,10 +20,12 @@ import com.nyadesk.android.controller.ControllerForegroundService
 import com.nyadesk.android.controller.PipWindowPolicy
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.launch
 
 class MainActivity : FlutterFragmentActivity() {
     private var bridge: NyaDeskFlutterBridge? = null
+    private var hostChannel: MethodChannel? = null
     private var remoteViews: RemoteSurfaceViewFactory? = null
     private var capturePending = false
     private var pendingAfterNotification: (() -> Unit)? = null
@@ -31,6 +34,23 @@ class MainActivity : FlutterFragmentActivity() {
     // True between entering PiP and resuming full screen; destroying the Activity while
     // this remains set means the user dismissed the PiP window (session must end).
     private var pipDismissPending = false
+
+    /**
+     * While this phone is sharing, BACK from the remote peer must not finish the activity:
+     * finishing unbinds the accessibility service and kills remote input. Android 13+
+     * routes BACK through the OnBackPressedDispatcher, so onBackPressed alone is not enough.
+     */
+    private val hostBackCallback = object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+            if (isHostSharing()) {
+                moveTaskToBack(true)
+                return
+            }
+            isEnabled = false
+            onBackPressedDispatcher.onBackPressed()
+            isEnabled = true
+        }
+    }
 
     private val capture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         capturePending = false
@@ -59,9 +79,21 @@ class MainActivity : FlutterFragmentActivity() {
         remoteViews = factory
         flutterEngine.platformViewsController.registry.registerViewFactory(REMOTE_SURFACE_VIEW, factory)
         bridge = NyaDeskFlutterBridge(this, container, flutterEngine, factory)
+        hostChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, HOST_CHANNEL).apply {
+            setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "moveTaskToBack" -> result.success(moveTaskToBack(true))
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        onBackPressedDispatcher.addCallback(this, hostBackCallback)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        hostBackCallback.remove()
+        hostChannel?.setMethodCallHandler(null)
+        hostChannel = null
         bridge?.close()
         bridge = null
         remoteViews = null
@@ -196,5 +228,28 @@ class MainActivity : FlutterFragmentActivity() {
         // If the Flutter text field has focus, keep hardware keystrokes local to that field.
         if (remoteViews?.handleKey(event) == true) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    override fun onBackPressed() {
+        // While this phone is sharing, BACK from the remote peer must not finish the
+        // activity: finishing unbinds the accessibility service and kills remote input.
+        // The Flutter guard handles the primary path; this is the native fallback.
+        if (isHostSharing()) {
+            moveTaskToBack(true)
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun isHostSharing(): Boolean {
+        val container = (application as NyaDeskApplication).container
+        // A controller session owns the foreground route; let its own back handling run.
+        if (container.controllerSessionManager.state.value.isActive) return false
+        val state = container.hostSessionManager.state.value
+        return state.enabled || state.activeViewers.isNotEmpty()
+    }
+
+    companion object {
+        private const val HOST_CHANNEL = "nyadesk/host"
     }
 }

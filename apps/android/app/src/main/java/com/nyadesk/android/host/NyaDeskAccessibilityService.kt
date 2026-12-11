@@ -5,6 +5,7 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -13,6 +14,7 @@ import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,8 +28,12 @@ import java.util.concurrent.Executors
 class NyaDeskAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val gestureQueue = ArrayDeque<GestureDescription>()
+    private val gestureQueue = ArrayDeque<PendingGesture>()
     private var gestureInFlight = false
+
+    /** Monotonic token so late callbacks/timeouts cannot finish a newer gesture. */
+    private var gestureGeneration = 0
+    private var gestureTimeout: Runnable? = null
 
     // Text / edit-key injection walks the accessibility tree (BFS over all windows' nodes).
     // Run it on a dedicated worker so remote typing cannot stall the main thread.
@@ -85,6 +91,8 @@ class NyaDeskAccessibilityService : AccessibilityService() {
                 endX = action.x,
                 endY = action.y,
                 durationMs = action.durationMs,
+                tapX = action.x,
+                tapY = action.y,
             )
             is HostInputAction.LongPress -> enqueueStroke(
                 startX = action.x,
@@ -133,6 +141,8 @@ class NyaDeskAccessibilityService : AccessibilityService() {
 
     fun cancelPendingGestures() {
         mainHandler.post {
+            gestureGeneration++
+            cancelGestureTimeout()
             gestureQueue.clear()
             gestureInFlight = false
         }
@@ -144,6 +154,8 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         endX: Float,
         endY: Float,
         durationMs: Long,
+        tapX: Float? = null,
+        tapY: Float? = null,
     ) {
         val safeDuration = durationMs.coerceIn(1L, MAX_GESTURE_DURATION_MS)
         val path = Path().apply {
@@ -161,26 +173,34 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         while (gestureQueue.size >= MAX_PENDING_GESTURES) {
             gestureQueue.pollFirst()
         }
-        gestureQueue.addLast(gesture)
+        gestureQueue.addLast(PendingGesture(gesture, tapX, tapY))
         pumpGestureQueue()
     }
 
     private fun pumpGestureQueue() {
         if (gestureInFlight) return
         val next = gestureQueue.pollFirst() ?: return
+        dispatchPendingGesture(next)
+    }
+
+    private fun dispatchPendingGesture(pending: PendingGesture) {
         gestureInFlight = true
+        val generation = ++gestureGeneration
+        scheduleGestureTimeout(generation, pending)
         val accepted = runCatching {
             dispatchGesture(
-                next,
+                pending.description,
                 object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
-                        gestureInFlight = false
+                        if (generation != gestureGeneration) return
+                        finishGestureDispatch()
                         pumpGestureQueue()
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
-                        gestureInFlight = false
-                        pumpGestureQueue()
+                        if (generation != gestureGeneration) return
+                        finishGestureDispatch()
+                        handleGestureCancelled(pending)
                     }
                 },
                 mainHandler,
@@ -188,9 +208,152 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
 
         if (!accepted) {
-            gestureInFlight = false
+            finishGestureDispatch()
+            Log.w(TAG, "dispatchGesture rejected; dropping stroke (queued=${gestureQueue.size})")
             pumpGestureQueue()
         }
+    }
+
+    private fun finishGestureDispatch() {
+        cancelGestureTimeout()
+        gestureInFlight = false
+    }
+
+    /**
+     * A background host can have gestures silently discarded: dispatchGesture() returns true
+     * but neither onCompleted nor onCancelled ever fires. Without this watchdog the queue stays
+     * stuck forever, so reset it and stop retrying.
+     */
+    private fun scheduleGestureTimeout(generation: Int, pending: PendingGesture) {
+        cancelGestureTimeout()
+        val timeout = Runnable {
+            if (generation != gestureGeneration || !gestureInFlight) return@Runnable
+            gestureTimeout = null
+            // Invalidate the token so a late callback for this dropped gesture is ignored.
+            gestureGeneration++
+            gestureInFlight = false
+            val dropped = gestureQueue.size
+            gestureQueue.clear()
+            Log.w(
+                TAG,
+                "Gesture callback missing after ${GESTURE_CALLBACK_TIMEOUT_MS}ms; " +
+                    "assuming dropped by system (cleared queued=$dropped)",
+            )
+            val x = pending.tapX
+            val y = pending.tapY
+            if (x != null && y != null) {
+                tryTapFallback(x, y, source = "timeout")
+            }
+        }
+        gestureTimeout = timeout
+        mainHandler.postDelayed(timeout, GESTURE_CALLBACK_TIMEOUT_MS)
+    }
+
+    private fun cancelGestureTimeout() {
+        gestureTimeout?.let { mainHandler.removeCallbacks(it) }
+        gestureTimeout = null
+    }
+
+    private fun handleGestureCancelled(pending: PendingGesture) {
+        val x = pending.tapX
+        val y = pending.tapY
+        if (x == null || y == null) {
+            // Long press / drag / scroll keep the gesture path: drop this stroke and continue.
+            pumpGestureQueue()
+            return
+        }
+        if (tryTapFallback(x, y, source = "cancelled")) {
+            pumpGestureQueue()
+            return
+        }
+        if (!pending.retried) {
+            Log.w(TAG, "Node click fallback failed; re-dispatching tap once at ($x, $y)")
+            dispatchPendingGesture(pending.copy(retried = true))
+        } else {
+            Log.w(TAG, "Tap dropped after node fallback and one retry at ($x, $y)")
+            pumpGestureQueue()
+        }
+    }
+
+    /**
+     * Fallback for a single tap the gesture pipeline cancelled/dropped: click the deepest
+     * enabled clickable node containing the point. Runs on the main handler (result callbacks
+     * and watchdog both post there), so window traversal is safe.
+     */
+    private fun tryTapFallback(x: Float, y: Float, source: String): Boolean {
+        val target = findDeepestClickableNode(x, y)
+            ?: run {
+                Log.w(TAG, "Tap fallback ($source) found no clickable node at ($x, $y)")
+                return false
+            }
+        return try {
+            val clicked = runCatching {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            }.getOrDefault(false)
+            if (clicked) {
+                Log.i(TAG, "Tap fallback ($source) clicked node at ($x, $y)")
+            }
+            clicked
+        } finally {
+            recycleCompat(target)
+        }
+    }
+
+    /**
+     * Walks every window's tree breadth-first and returns the deepest enabled, clickable node
+     * whose screen bounds contain ([x], [y]). The caller owns the result and must recycle it.
+     */
+    private fun findDeepestClickableNode(x: Float, y: Float): AccessibilityNodeInfo? {
+        val windowList: List<AccessibilityWindowInfo> =
+            runCatching { windows }.getOrNull().orEmpty()
+        if (windowList.isEmpty()) return null
+        val px = x.toInt()
+        val py = y.toInt()
+        val queue = ArrayDeque<TraversalNode>()
+        for (window in windowList) {
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            queue.addLast(TraversalNode(root, depth = 0))
+        }
+        var best: AccessibilityNodeInfo? = null
+        var bestDepth = -1
+        var visited = 0
+        val bounds = Rect()
+        try {
+            while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+                val current = queue.pollFirst() ?: continue
+                val node = current.node
+                visited++
+                if (current.depth < MAX_TRAVERSAL_DEPTH) {
+                    val childCount = runCatching { node.childCount }.getOrDefault(0)
+                    for (i in 0 until childCount) {
+                        runCatching { node.getChild(i) }.getOrNull()?.let {
+                            queue.addLast(TraversalNode(it, current.depth + 1))
+                        }
+                    }
+                }
+                val inside = runCatching {
+                    node.getBoundsInScreen(bounds)
+                    bounds.contains(px, py)
+                }.getOrDefault(false)
+                val clickable = inside &&
+                    runCatching { node.isClickable && node.isEnabled }.getOrDefault(false)
+                if (clickable && current.depth >= bestDepth) {
+                    best?.let { recycleCompat(it) }
+                    best = node
+                    bestDepth = current.depth
+                } else {
+                    recycleCompat(node)
+                }
+            }
+        } finally {
+            while (queue.isNotEmpty()) {
+                val leftover = queue.pollFirst()?.node ?: continue
+                if (leftover !== best) {
+                    recycleCompat(leftover)
+                }
+            }
+        }
+        return best
     }
 
     private fun executeGlobalAction(action: HostGlobalAction) {
@@ -328,15 +491,18 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         return node.text?.toString().orEmpty()
     }
 
+    /**
+     * Flutter text fields frequently report a stale or nonsensical selection (-1, or past the
+     * end of a just-updated text). Such a cursor cannot be trusted: fall back to the end of the
+     * text so remote typing appends instead of landing in the middle.
+     */
     private fun resolveSelection(node: AccessibilityNodeInfo, textLength: Int): Pair<Int, Int> {
         val rawStart = node.textSelectionStart
         val rawEnd = node.textSelectionEnd
-        if (rawStart < 0 || rawEnd < 0) {
+        if (rawStart < 0 || rawEnd < 0 || rawStart > textLength || rawEnd > textLength) {
             return textLength to textLength
         }
-        val start = rawStart.coerceIn(0, textLength)
-        val end = rawEnd.coerceIn(0, textLength)
-        return if (start <= end) start to end else end to start
+        return if (rawStart <= rawEnd) rawStart to rawEnd else rawEnd to rawStart
     }
 
     private fun applyNodeText(node: AccessibilityNodeInfo, newText: String, cursorPos: Int) {
@@ -344,7 +510,9 @@ class NyaDeskAccessibilityService : AccessibilityService() {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, newText)
         }
         if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            setNodeSelection(node, cursorPos, cursorPos)
+            // Put the caret after the inserted text so the next remote keystroke follows it.
+            val cursor = cursorPos.coerceIn(0, newText.length)
+            setNodeSelection(node, cursor, cursor)
         }
     }
 
@@ -372,6 +540,17 @@ class NyaDeskAccessibilityService : AccessibilityService() {
     }
 
     private class TraversalNode(val node: AccessibilityNodeInfo, val depth: Int)
+
+    /**
+     * One queued stroke plus the tap point used for the node-click fallback. Only [Tap]
+     * actions carry [tapX]/[tapY]; long press, drag, and scroll stay on the gesture path.
+     */
+    private data class PendingGesture(
+        val description: GestureDescription,
+        val tapX: Float? = null,
+        val tapY: Float? = null,
+        val retried: Boolean = false,
+    )
 
     private fun findEditableInRoot(): AccessibilityNodeInfo? {
         val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
@@ -418,6 +597,7 @@ class NyaDeskAccessibilityService : AccessibilityService() {
         private const val TAG = "NyaDeskA11yService"
         private const val MAX_PENDING_GESTURES = 8
         private const val MAX_GESTURE_DURATION_MS = 2_000L
+        private const val GESTURE_CALLBACK_TIMEOUT_MS = 800L
         private const val MAX_TRAVERSAL_NODES = 500
         private const val MAX_TRAVERSAL_DEPTH = 30
 

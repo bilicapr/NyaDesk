@@ -81,6 +81,9 @@ class SessionToolsPanel extends StatelessWidget {
     required this.mouseBarVisible,
     required this.toggleMouseBar,
     required this.onClose,
+    required this.onDismiss,
+    required this.onModeSelected,
+    required this.onDisconnect,
     required this.onHide,
     this.onInteraction,
   });
@@ -92,8 +95,25 @@ class SessionToolsPanel extends StatelessWidget {
   final bool mouseBarVisible;
   final VoidCallback toggleMouseBar;
   final VoidCallback onClose;
+
+  /// Collapses the panel before an action opens another surface or mode.
+  final VoidCallback onDismiss;
+
+  /// Collapses the panel after an input mode is selected, keeping the pointer
+  /// section available the next time the panel opens.
+  final VoidCallback onModeSelected;
+
+  /// Runs the same confirmation flow as the status-bar back button.
+  final VoidCallback onDisconnect;
   final VoidCallback onHide;
   final VoidCallback? onInteraction;
+
+  /// An action that opens a sheet, launches a picker or enters an input mode
+  /// must not leave this panel covering the video.
+  void _dismissThen(VoidCallback action) {
+    onDismiss();
+    action();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -114,30 +134,30 @@ class SessionToolsPanel extends StatelessWidget {
           _ControlButton(
             icon: mouseBarVisible ? Icons.mouse : Icons.mouse_outlined,
             label: t.text('mouseBar'),
-            onTap: toggleMouseBar,
+            onTap: () => _dismissThen(toggleMouseBar),
           ),
         _ControlButton(
           icon: Icons.keyboard_outlined,
           label: t.text('keyboard'),
-          onTap: () => openPanel(SessionPanel.keyboard),
+          onTap: () => _dismissThen(() => openPanel(SessionPanel.keyboard)),
         ),
         _ControlButton(
           icon: Icons.bolt_outlined,
           label: t.text('quickKeys'),
-          onTap: () => openPanel(SessionPanel.shortcuts),
+          onTap: () => _dismissThen(() => openPanel(SessionPanel.shortcuts)),
         ),
         if (app.peerIsAndroid)
           _ControlButton(
             icon: Icons.navigation_outlined,
             label: t.text('navigation'),
-            onTap: () => openPanel(SessionPanel.navigation),
+            onTap: () => _dismissThen(() => openPanel(SessionPanel.navigation)),
           ),
       ],
       if (app.hasControl)
         _ControlButton(
           icon: Icons.upload_file_outlined,
           label: t.text('sendFile'),
-          onTap: () => unawaited(app.pickAndSendFile()),
+          onTap: () => _dismissThen(() => unawaited(app.pickAndSendFile())),
         ),
       if (app.hasControl)
         _ControlButton(
@@ -168,17 +188,23 @@ class SessionToolsPanel extends StatelessWidget {
       _ControlButton(
         icon: Icons.tune,
         label: t.text('sessionDisplay'),
-        onTap: () => openPanel(SessionPanel.display),
+        onTap: () => _dismissThen(() => openPanel(SessionPanel.display)),
       ),
       _ControlButton(
         icon: Icons.network_check,
         label: t.text('connectionDetails'),
-        onTap: () => openPanel(SessionPanel.details),
+        onTap: () => _dismissThen(() => openPanel(SessionPanel.details)),
       ),
       _ControlButton(
         icon: Icons.fullscreen_exit,
         label: t.text('fullscreen'),
         onTap: onHide,
+      ),
+      _ControlButton(
+        icon: Icons.link_off,
+        label: t.text('disconnect'),
+        danger: true,
+        onTap: () => _dismissThen(onDisconnect),
       ),
     ];
     return Listener(
@@ -218,6 +244,7 @@ class SessionToolsPanel extends StatelessWidget {
                   SessionPointerControls(
                     app: app,
                     onClose: togglePointer,
+                    onModeSelected: onModeSelected,
                     embedded: true,
                   ),
                   const Divider(height: 12),
@@ -242,15 +269,18 @@ class _ControlButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
+    this.danger = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final bool danger;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final color = danger ? theme.colorScheme.error : theme.colorScheme.primary;
     return Tooltip(
       message: label,
       excludeFromSemantics: true,
@@ -268,7 +298,7 @@ class _ControlButton extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(icon, size: 23, color: theme.colorScheme.primary),
+                  Icon(icon, size: 23, color: color),
                   const SizedBox(height: 4),
                   ExcludeSemantics(
                     child: Text(
@@ -276,7 +306,9 @@ class _ControlButton extends StatelessWidget {
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
-                      style: theme.textTheme.labelSmall,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: danger ? color : null,
+                      ),
                     ),
                   ),
                 ],
@@ -302,30 +334,45 @@ class SessionSheet extends StatelessWidget {
       padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: SafeArea(
         top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // The header stays outside the scroll view so the close button is
+            // always reachable, even when a tall panel (shortcuts, navigation)
+            // fills the sheet and the keyboard reduces the visible height.
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 2, 8, 0),
+              child: Row(
                 children: [
                   Expanded(
                     child: Text(title, style: theme.textTheme.titleLarge),
                   ),
+                  const SizedBox(width: 8),
                   IconButton(
+                    key: const ValueKey('session-sheet-close'),
                     tooltip: MaterialLocalizations.of(
                       context,
                     ).closeButtonTooltip,
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.close),
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(56, 56),
+                      padding: const EdgeInsets.all(14),
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close, size: 24),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
-              child,
-            ],
-          ),
+            ),
+            const SizedBox(height: 4),
+            Flexible(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
+                child: child,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -432,12 +479,21 @@ class SessionPointerControls extends StatelessWidget {
     super.key,
     required this.app,
     required this.onClose,
+    this.onModeSelected,
     this.embedded = false,
   });
 
   final NyaApp app;
   final VoidCallback onClose;
+
+  /// Invoked after an input mode is chosen so the host panel can collapse.
+  final VoidCallback? onModeSelected;
   final bool embedded;
+
+  void _selectMode(bool trackpad) {
+    unawaited(app.setTouchMode(trackpad));
+    onModeSelected?.call();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -462,12 +518,12 @@ class SessionPointerControls extends StatelessWidget {
                         ChoiceChip(
                           label: Text(t.text('directTouch')),
                           selected: !trackpad,
-                          onSelected: (_) => unawaited(app.setTouchMode(false)),
+                          onSelected: (_) => _selectMode(false),
                         ),
                         ChoiceChip(
                           label: Text(t.text('trackpad')),
                           selected: trackpad,
-                          onSelected: (_) => unawaited(app.setTouchMode(true)),
+                          onSelected: (_) => _selectMode(true),
                         ),
                       ],
                     ),
@@ -573,6 +629,11 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
   Future<void> _queue = Future.value();
   String _sent = '';
   bool _suppress = false;
+  bool _sending = false;
+  int _failures = 0;
+  String? _feedback;
+  bool _feedbackError = false;
+  Timer? _feedbackTimer;
 
   @override
   void initState() {
@@ -594,7 +655,9 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
   void _onInputChanged() => _flush();
 
   void _enqueue(Future<void> Function() action) {
-    _queue = _queue.then((_) => action()).catchError((Object _) {});
+    _queue = _queue.then((_) => action()).catchError((Object _) {
+      _failures++;
+    });
   }
 
   /// Sends only the delta: backspace for the changed tail, then the new text.
@@ -623,14 +686,34 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
     });
   }
 
-  void _sendEnter() {
+  Future<void> _sendEnter() async {
+    if (_sending) return;
     final value = _input.value;
     if (value.composing.isValid && !value.composing.isCollapsed) {
       // Commit the current IME composition before the Enter keystroke.
       _input.value = value.copyWith(composing: TextRange.empty);
     }
+    final failuresBefore = _failures;
     _flush();
-    _enqueue(() => widget.app.key(0x28)); // HID Enter
+    _feedbackTimer?.cancel();
+    setState(() {
+      _sending = true;
+      _feedback = null;
+    });
+    await _queue;
+    final delivered = await widget.app.key(0x28); // HID Enter
+    if (!mounted) return;
+    final ok = delivered && _failures == failuresBefore;
+    if (ok) _clearMirror();
+    setState(() {
+      _sending = false;
+      _feedback = ok ? 'textSent' : 'actionFailed';
+      _feedbackError = !ok;
+    });
+    _feedbackTimer = Timer(const Duration(seconds: 2), () {
+      if (!mounted) return;
+      setState(() => _feedback = null);
+    });
   }
 
   /// Clears the local mirror without deleting text on the remote side, so typing
@@ -644,6 +727,7 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
 
   @override
   void dispose() {
+    _feedbackTimer?.cancel();
     _input.removeListener(_onInputChanged);
     _input.dispose();
     super.dispose();
@@ -652,31 +736,72 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
   @override
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
+    final theme = Theme.of(context);
+    final feedback = _feedback;
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.end,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          controller: _input,
-          autofocus: true,
-          autocorrect: false,
-          maxLength: 500,
-          textInputAction: TextInputAction.send,
-          onSubmitted: (_) => _sendEnter(),
-          decoration: InputDecoration(
-            labelText: t.text('remoteText'),
-            counterText: '',
-            suffixIcon: IconButton(
-              icon: const Icon(Icons.restart_alt),
-              tooltip: t.text('clearText'),
-              onPressed: _clearMirror,
+        // Keep the send button beside the field: in the forced-landscape sheet
+        // the on-screen keyboard leaves little vertical room for a second row.
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _input,
+                autofocus: true,
+                autocorrect: false,
+                maxLength: 500,
+                textInputAction: TextInputAction.send,
+                onSubmitted: (_) => unawaited(_sendEnter()),
+                decoration: InputDecoration(
+                  labelText: t.text('remoteText'),
+                  counterText: '',
+                  suffixIcon: IconButton(
+                    icon: const Icon(Icons.restart_alt),
+                    tooltip: t.text('clearText'),
+                    onPressed: _clearMirror,
+                  ),
+                ),
+              ),
             ),
-          ),
+            const SizedBox(width: 10),
+            FilledButton.icon(
+              onPressed: _sending ? null : () => unawaited(_sendEnter()),
+              icon: const Icon(Icons.keyboard_return),
+              label: Text(t.text('send')),
+            ),
+          ],
         ),
-        const SizedBox(height: 12),
-        FilledButton.icon(
-          onPressed: _sendEnter,
-          icon: const Icon(Icons.keyboard_return),
-          label: Text(t.text('send')),
+        SizedBox(
+          height: 22,
+          child: feedback == null
+              ? null
+              : Align(
+                  alignment: Alignment.centerRight,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        _feedbackError
+                            ? Icons.error_outline
+                            : Icons.check_circle_outline,
+                        size: 16,
+                        color: _feedbackError
+                            ? theme.colorScheme.error
+                            : theme.colorScheme.primary,
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        t.text(feedback),
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: _feedbackError
+                              ? theme.colorScheme.error
+                              : theme.colorScheme.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
         ),
       ],
     );
