@@ -21,30 +21,85 @@ enum SessionPanel {
   };
 }
 
-class SessionControlBar extends StatelessWidget {
-  const SessionControlBar({
+/// Compact translucent entry pinned to the video edge; opens the tools panel.
+class SessionToolsEntry extends StatelessWidget {
+  const SessionToolsEntry({
     super.key,
-    required this.rail,
-    required this.app,
-    required this.openPanel,
-    required this.togglePointer,
-    required this.mouseBarVisible,
-    required this.toggleMouseBar,
-    this.onInteraction,
+    required this.open,
+    required this.dimmed,
+    required this.onPressed,
   });
 
-  final bool rail;
-  final NyaApp app;
-  final ValueChanged<SessionPanel> openPanel;
-  final VoidCallback togglePointer;
-  final bool mouseBarVisible;
-  final VoidCallback toggleMouseBar;
-  final VoidCallback? onInteraction;
+  final bool open;
+  final bool dimmed;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
     final scheme = Theme.of(context).colorScheme;
+    final label = t.text(open ? 'collapseTools' : 'expandTools');
+    return Opacity(
+      opacity: dimmed ? 0.48 : 0.92,
+      child: Material(
+        color: scheme.surface.withValues(alpha: 0.72),
+        elevation: 4,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: Tooltip(
+          message: label,
+          child: Semantics(
+            button: true,
+            label: label,
+            child: InkWell(
+              onTap: onPressed,
+              customBorder: const CircleBorder(),
+              child: SizedBox.square(
+                dimension: 46,
+                child: Icon(
+                  open ? Icons.close : Icons.tune,
+                  size: 22,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Floating tools panel shown over the video. It never takes layout space.
+class SessionToolsPanel extends StatelessWidget {
+  const SessionToolsPanel({
+    super.key,
+    required this.app,
+    required this.openPanel,
+    required this.togglePointer,
+    required this.pointerOpen,
+    required this.mouseBarVisible,
+    required this.toggleMouseBar,
+    required this.onClose,
+    required this.onHide,
+    this.onInteraction,
+  });
+
+  final NyaApp app;
+  final ValueChanged<SessionPanel> openPanel;
+  final VoidCallback togglePointer;
+  final bool pointerOpen;
+  final bool mouseBarVisible;
+  final VoidCallback toggleMouseBar;
+  final VoidCallback onClose;
+  final VoidCallback onHide;
+  final VoidCallback? onInteraction;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final inputEnabled = app.videoReady && app.hasControl;
     final trackpad = app.controller['touchMode'] == 'trackpad';
     final actions = <Widget>[
@@ -115,47 +170,68 @@ class SessionControlBar extends StatelessWidget {
         label: t.text('sessionDisplay'),
         onTap: () => openPanel(SessionPanel.display),
       ),
+      _ControlButton(
+        icon: Icons.network_check,
+        label: t.text('connectionDetails'),
+        onTap: () => openPanel(SessionPanel.details),
+      ),
+      _ControlButton(
+        icon: Icons.fullscreen_exit,
+        label: t.text('fullscreen'),
+        onTap: onHide,
+      ),
     ];
     return Listener(
       onPointerDown: (_) => onInteraction?.call(),
       child: Material(
-        color: scheme.surface,
-        child: rail
-            ? SizedBox(
-                width: 92,
-                child: Align(
-                  alignment: Alignment.center,
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Column(children: actions),
+        color: scheme.surface.withValues(alpha: 0.94),
+        elevation: 8,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(10, 6, 10, 10),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(left: 8),
+                        child: Text(
+                          t.text('sessionActions'),
+                          style: theme.textTheme.titleMedium,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: t.text('collapseTools'),
+                      onPressed: onClose,
+                      icon: const Icon(Icons.close),
+                    ),
+                  ],
+                ),
+                if (pointerOpen) ...[
+                  SessionPointerControls(
+                    app: app,
+                    onClose: togglePointer,
+                    embedded: true,
                   ),
+                  const Divider(height: 12),
+                ],
+                Wrap(
+                  children: [
+                    for (final action in actions)
+                      SizedBox(width: 70, child: action),
+                  ],
                 ),
-              )
-            : Padding(
-                padding: const EdgeInsets.fromLTRB(4, 4, 4, 2),
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    // With many actions the row would overflow; fall back to a
-                    // horizontal scroll while keeping every key reachable.
-                    final width = (constraints.maxWidth / actions.length)
-                        .clamp(48.0, 84.0)
-                        .toDouble();
-                    final row = Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        for (final action in actions)
-                          SizedBox(width: width, child: action),
-                      ],
-                    );
-                    return width * actions.length > constraints.maxWidth
-                        ? SingleChildScrollView(
-                            scrollDirection: Axis.horizontal,
-                            child: row,
-                          )
-                        : row;
-                  },
-                ),
-              ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -356,10 +432,12 @@ class SessionPointerControls extends StatelessWidget {
     super.key,
     required this.app,
     required this.onClose,
+    this.embedded = false,
   });
 
   final NyaApp app;
   final VoidCallback onClose;
+  final bool embedded;
 
   @override
   Widget build(BuildContext context) {
@@ -367,8 +445,9 @@ class SessionPointerControls extends StatelessWidget {
     final trackpad = app.controller['touchMode'] == 'trackpad';
     return Material(
       color: Theme.of(context).colorScheme.surfaceContainerLow,
+      borderRadius: embedded ? BorderRadius.circular(14) : null,
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxHeight: 148),
+        constraints: BoxConstraints(maxHeight: embedded ? 220 : 148),
         child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(12, 4, 4, 8),
           child: Column(
@@ -527,7 +606,8 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
 
     var prefix = 0;
     final limit = current.length < _sent.length ? current.length : _sent.length;
-    while (prefix < limit && current.codeUnitAt(prefix) == _sent.codeUnitAt(prefix)) {
+    while (prefix < limit &&
+        current.codeUnitAt(prefix) == _sent.codeUnitAt(prefix)) {
       prefix++;
     }
     final deletions = _sent.length - prefix;

@@ -164,8 +164,9 @@ class NyaStrings {
       'appearance': 'Display',
       'applyImmediate': 'Changes take effect immediately',
       'sessionActions': 'Session controls',
-      'expandTools': 'Show remote toolbar',
-      'collapseTools': 'Hide toolbar',
+      'expandTools': 'Show session tools',
+      'collapseTools': 'Hide session tools',
+      'fullscreen': 'Full screen',
       'privacyScreen': 'Privacy screen',
       'privacyScreenOn': 'Privacy screen on · Press Ctrl+Shift+F12 to exit',
       'exitPrivacyScreen': 'Exit privacy screen',
@@ -390,8 +391,9 @@ class NyaStrings {
       'appearance': '界面显示',
       'applyImmediate': '更改立即生效',
       'sessionActions': '远控操作',
-      'expandTools': '显示远控工具栏',
-      'collapseTools': '收起工具栏',
+      'expandTools': '显示远控工具',
+      'collapseTools': '收起远控工具',
+      'fullscreen': '全屏',
       'privacyScreen': '隐私屏',
       'privacyScreenOn': '隐私屏已开启 · 按 Ctrl+Shift+F12 退出',
       'exitPrivacyScreen': '退出隐私屏',
@@ -454,8 +456,7 @@ class NyaStrings {
       'fpsSuffix': '{count} 帧/秒',
       'kbpsSuffix': '{count} 千比特/秒',
       'serverSetupTitle': '先设置信令服务器',
-      'serverSetupHint':
-          '当前仍是默认回环地址，手机无法访问。请先在设置中填写信令服务器地址。',
+      'serverSetupHint': '当前仍是默认回环地址，手机无法访问。请先在设置中填写信令服务器地址。',
       'openSettings': '打开设置',
       'serverUrlHint': '例如 https://signal.example.com 或 192.168.1.10:8787',
       'serverLoopbackWarning': '仍在使用默认回环地址，手机无法访问。',
@@ -597,8 +598,9 @@ class NyaStrings {
       'appearance': '介面顯示',
       'applyImmediate': '變更立即生效',
       'sessionActions': '遠端操作',
-      'expandTools': '顯示遠端工具列',
-      'collapseTools': '收合工具列',
+      'expandTools': '顯示遠端工具',
+      'collapseTools': '收合遠端工具',
+      'fullscreen': '全螢幕',
       'privacyScreen': '隱私螢幕',
       'privacyScreenOn': '隱私螢幕已開啟 · 按 Ctrl+Shift+F12 退出',
       'exitPrivacyScreen': '退出隱私螢幕',
@@ -661,8 +663,7 @@ class NyaStrings {
       'fpsSuffix': '{count} 影格/秒',
       'kbpsSuffix': '{count} 千位元/秒',
       'serverSetupTitle': '先設定信令伺服器',
-      'serverSetupHint':
-          '目前仍是預設回送位址，手機無法存取。請先在設定中填寫信令伺服器位址。',
+      'serverSetupHint': '目前仍是預設回送位址，手機無法存取。請先在設定中填寫信令伺服器位址。',
       'openSettings': '開啟設定',
       'serverUrlHint': '例如 https://signal.example.com 或 192.168.1.10:8787',
       'serverLoopbackWarning': '仍在使用預設回送位址，手機無法存取。',
@@ -713,7 +714,8 @@ class NyaStrings {
       'sessionDisplay': '画面',
       'pointer': 'ポインタとタッチ',
       'trackpadHelp': '1 本指で移動、タップでクリック、2 本指タップで右クリック、2 本指でスクロール、ピンチで拡大縮小します。',
-      'directTouchHelp': '画面を直接タップまたはドラッグ。2 本指タップで右クリック、2 本指でスクロール、ピンチで拡大縮小できます。',
+      'directTouchHelp':
+          '画面を直接タップまたはドラッグ。2 本指タップで右クリック、2 本指でスクロール、ピンチで拡大縮小できます。',
       'leftClick': '左クリック',
       'middleClick': '中クリック',
       'rightClick': '右クリック',
@@ -804,8 +806,9 @@ class NyaStrings {
       'appearance': '表示設定',
       'applyImmediate': '変更はすぐ適用されます',
       'sessionActions': 'セッション操作',
-      'expandTools': 'ツールバーを表示',
-      'collapseTools': 'ツールバーを閉じる',
+      'expandTools': 'セッションツールを表示',
+      'collapseTools': 'セッションツールを閉じる',
+      'fullscreen': '全画面',
       'privacyScreen': 'プライバシー画面',
       'privacyScreenOn': 'プライバシー画面が有効です · Ctrl+Shift+F12 で終了',
       'exitPrivacyScreen': 'プライバシー画面を終了',
@@ -874,8 +877,7 @@ class NyaStrings {
       'serverUrlHint': '例：https://signal.example.com または 192.168.1.10:8787',
       'serverLoopbackWarning': '既定のループバックアドレスのままです。スマートフォンからは接続できません。',
       'connectingElapsed': '接続中… {seconds} 秒経過',
-      'connectTimeoutHint':
-          '40 秒以上接続できません。ネットワークと設定のシグナリングサーバーアドレスを確認してください。',
+      'connectTimeoutHint': '40 秒以上接続できません。ネットワークと設定のシグナリングサーバーアドレスを確認してください。',
       'lastUsed': '最終使用',
       'lastUsedJustNow': 'たった今',
       'lastUsedMinutesAgo': '{count} 分前',
@@ -884,35 +886,24 @@ class NyaStrings {
       'lastUsedDaysAgo': '{count} 日前',
       'removeRecentTitle': 'このデバイスを削除しますか？',
       'removeRecentDescription': '最近の接続とお気に入りから削除されます。',
-      'errorServerUnreachable':
-          'シグナリングサーバーに接続できません。アドレスとネットワークを確認して再試行してください。',
+      'errorServerUnreachable': 'シグナリングサーバーに接続できません。アドレスとネットワークを確認して再試行してください。',
       'errorPeerOffline': '相手のデバイスはオフラインです。電源とサーバー接続を確認してください。',
-      'errorAuthFailed':
-          'セッションパスワードが違うか、操作が拒否されました。パスワードを確認してください。',
-      'errorCandidatesEmpty':
-          '相手へのネットワーク経路が見つかりません。別のネットワークかリレーを試してください。',
+      'errorAuthFailed': 'セッションパスワードが違うか、操作が拒否されました。パスワードを確認してください。',
+      'errorCandidatesEmpty': '相手へのネットワーク経路が見つかりません。別のネットワークかリレーを試してください。',
       'errorConnectTimeout':
           '接続がタイムアウトしました。直接接続が遮断されている可能性があります。再試行するかリレーを有効にしてください。',
-      'errorHandshakeFailed':
-          '安全な接続を確立できませんでした。再試行するかネットワークを切り替えてください。',
-      'errorIdentityMismatch':
-          '相手デバイスの識別情報が変わりました。デバイスIDを確認してください。',
-      'errorRelayUnavailable':
-          'リレーを利用できません。リレー設定を確認するか別のネットワークを試してください。',
+      'errorHandshakeFailed': '安全な接続を確立できませんでした。再試行するかネットワークを切り替えてください。',
+      'errorIdentityMismatch': '相手デバイスの識別情報が変わりました。デバイスIDを確認してください。',
+      'errorRelayUnavailable': 'リレーを利用できません。リレー設定を確認するか別のネットワークを試してください。',
       'errorNetworkLost': 'ネットワーク接続が切断されました。再接続してください。',
-      'errorVersionMismatch':
-          'バージョンに互換性がありません。両方のデバイスで NyaDesk を更新してください。',
-      'errorPairingInvalid':
-          'ペアリングコードが無効か期限切れです。相手側でコードを更新してください。',
-      'errorPairingUnavailable':
-          'ペアリングコードは使用中か利用できません。相手に新しいコードを依頼してください。',
+      'errorVersionMismatch': 'バージョンに互換性がありません。両方のデバイスで NyaDesk を更新してください。',
+      'errorPairingInvalid': 'ペアリングコードが無効か期限切れです。相手側でコードを更新してください。',
+      'errorPairingUnavailable': 'ペアリングコードは使用中か利用できません。相手に新しいコードを依頼してください。',
       'errorRateLimited': '試行回数が多すぎます。しばらく待って再試行してください。',
-      'errorServerAuth':
-          'シグナリングサーバーがこのデバイスを拒否しました。アドレスを確認してください。',
+      'errorServerAuth': 'シグナリングサーバーがこのデバイスを拒否しました。アドレスを確認してください。',
       'errorInsecureHttp':
           'サーバーアドレスが HTTP ですが、安全でない HTTP が無効です。設定で許可する（LAN・開発用のみ）か、HTTPS を使用してください。',
-      'errorSignalRejected':
-          '相手のデバイスが接続を拒否しました。デバイスIDまたはコードを確認してください。',
+      'errorSignalRejected': '相手のデバイスが接続を拒否しました。デバイスIDまたはコードを確認してください。',
     },
   };
 }

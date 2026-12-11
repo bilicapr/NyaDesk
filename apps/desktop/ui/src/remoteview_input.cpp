@@ -15,6 +15,10 @@
 
 namespace {
 
+// Mouse-move throttle: 2ms => 500Hz sampling. High-rate mice are coalesced to
+// one packet per 2ms window instead of a packet per event.
+constexpr int kMouseMoveIntervalMs = 2;
+
 // Qt::Key -> USB HID Usage Code (Keyboard/Keypad, 0x07 page).
 quint16 qtKeyToHid(int key, Qt::KeyboardModifiers) {
     if (key >= Qt::Key_A && key <= Qt::Key_Z)
@@ -477,7 +481,7 @@ void RemoteView::mouseMoveEvent(QMouseEvent *event) {
     if (!m_controlEnabled)
         return;
     const QPointF pos = event->position();
-    if (!m_mouseMoveClock.isValid() || m_mouseMoveClock.elapsed() >= 8) {
+    if (!m_mouseMoveClock.isValid() || m_mouseMoveClock.elapsed() >= kMouseMoveIntervalMs) {
         m_mouseFlushTimer.stop();
         m_hasPendingMousePos = false;
         if (sendMouseMove(pos))
@@ -486,7 +490,8 @@ void RemoteView::mouseMoveEvent(QMouseEvent *event) {
         m_pendingMousePos = pos;
         m_hasPendingMousePos = true;
         if (!m_mouseFlushTimer.isActive()) {
-            const int remaining = qMax(1, int(8 - m_mouseMoveClock.elapsed()));
+            const int remaining =
+                qMax(1, int(kMouseMoveIntervalMs - m_mouseMoveClock.elapsed()));
             m_mouseFlushTimer.start(remaining);
         }
     }

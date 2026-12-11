@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QList>
-#include <QRect>
 #include <QWidget>
 
 class QToolButton;
@@ -21,8 +20,9 @@ public:
     void setExpanded(bool expanded);
     bool expanded() const { return m_expanded; }
 
-    // Vertical center of the video rectangle, flush against its right edge.
-    void placeIn(const QRect &videoRect);
+    // Vertically centered against the host's client area, flush with its right
+    // edge and always clamped inside it.
+    void placeInHost();
 
 signals:
     void navKeysRequested(const QList<quint16> &codes);
@@ -39,7 +39,6 @@ private:
     QToolButton *m_collapseButton = nullptr;
     QToolButton *m_fullscreenButton = nullptr;
     QList<QToolButton *> m_navButtons;
-    QRect m_videoRect;
     bool m_controlEnabled = true;
     bool m_fullscreen = false;
     bool m_expanded = true;

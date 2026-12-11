@@ -133,7 +133,7 @@ class SessionStatusBar extends StatelessWidget {
             ),
             if (onHide != null)
               IconButton(
-                tooltip: t.text('collapseTools'),
+                tooltip: t.text('fullscreen'),
                 icon: const Icon(Icons.fullscreen),
                 onPressed: onHide,
               ),
@@ -163,9 +163,8 @@ class SessionConnectionNotice extends StatelessWidget {
     final description = switch (stage) {
       SessionStage.authorizing => t.text('pleaseApprove'),
       SessionStage.waitingPermission => t.text('pleaseAllowView'),
-      SessionStage.failed => error.isEmpty
-          ? t.text('peerOffline')
-          : connectErrorText(t, error),
+      SessionStage.failed =>
+        error.isEmpty ? t.text('peerOffline') : connectErrorText(t, error),
       SessionStage.closed => t.text('sessionClosedHint'),
       _ => null,
     };

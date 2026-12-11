@@ -2,7 +2,7 @@ name: nyadesk_phone
 description: Shared NyaDesk interface for Android and iOS.
 publish_to: none
 # Keep in sync with the version fields in ../app/build.gradle.kts.
-version: 0.2.70+14
+version: 0.2.71+15
 
 environment:
   sdk: ^3.12.2

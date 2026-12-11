@@ -25,6 +25,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
   var _quality = SessionQuality();
   bool _immersive = false;
   bool _pipImmersive = false;
+  bool _toolsOpen = false;
   bool _pointerOpen = false;
   bool _mouseBarOpen = false;
   bool _exiting = false;
@@ -57,22 +58,50 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
   void _restartHideTimer() {
     _hideTimer?.cancel();
     _hideTimer = null;
-    if (!mounted || _disposing || _immersive || _panel != null || !_autoHideReady) return;
+    if (!mounted ||
+        _disposing ||
+        _immersive ||
+        _toolsOpen ||
+        _panel != null ||
+        !_autoHideReady) {
+      return;
+    }
     _hideTimer = Timer(_autoHideDelay, () {
       _hideTimer = null;
-      if (!mounted || _disposing || _immersive || _panel != null || !_autoHideReady) return;
+      if (!mounted ||
+          _disposing ||
+          _immersive ||
+          _toolsOpen ||
+          _panel != null ||
+          !_autoHideReady) {
+        return;
+      }
       setState(() => _immersive = true);
     });
   }
 
-  void _showControls() {
-    setState(() => _immersive = false);
-    _restartHideTimer();
+  void _toggleTools() {
+    if (!mounted || _disposing || !app.canView || app.inPip) return;
+    _hideTimer?.cancel();
+    _hideTimer = null;
+    setState(() {
+      _toolsOpen = !_toolsOpen;
+      if (_toolsOpen) {
+        _immersive = false;
+      } else {
+        _pointerOpen = false;
+      }
+    });
+    if (!_toolsOpen) _restartHideTimer();
   }
 
   void _hideControls() {
     _hideTimer?.cancel();
-    setState(() => _immersive = true);
+    setState(() {
+      _immersive = true;
+      _toolsOpen = false;
+      _pointerOpen = false;
+    });
   }
 
   void _sessionChanged() {
@@ -92,6 +121,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     // only the video surface remains.
     if (app.inPip) {
       _removeSheet();
+      _toolsOpen = false;
       _pointerOpen = false;
       if (_mouseBarOpen) {
         _mouseBarOpen = false;
@@ -104,6 +134,10 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     } else if (_pipImmersive) {
       _immersive = false;
       _pipImmersive = false;
+    }
+    if (sessionChanged || !app.canView) {
+      _toolsOpen = false;
+      _pointerOpen = false;
     }
     if (sessionChanged || !app.hasControl || !app.videoReady) {
       _pointerOpen = false;
@@ -198,6 +232,12 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     if (_sheet?.isActive == true) return;
     _hideTimer?.cancel();
     _hideTimer = null;
+    if (_toolsOpen || _pointerOpen) {
+      setState(() {
+        _toolsOpen = false;
+        _pointerOpen = false;
+      });
+    }
     final t = NyaStrings(Localizations.localeOf(context));
     final navigator = Navigator.of(context);
     final sheet = ModalBottomSheetRoute<void>(
@@ -308,111 +348,107 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
             body: SafeArea(
               child: LayoutBuilder(
                 builder: (context, bounds) {
-                  final rail = bounds.maxWidth >= 540 && bounds.maxHeight < 480;
-                  final showControls = app.canView && !_immersive;
-                  return Column(
+                  final showChrome = app.canView && !app.inPip;
+                  final showStatus = !app.inPip && !_immersive;
+                  return Stack(
+                    key: const ValueKey('remote-canvas'),
+                    fit: StackFit.expand,
                     children: [
-                      if (!_immersive)
-                        SessionStatusBar(
-                          device: device,
+                      if (app.canView)
+                        RemoteViewport(
+                          key: ValueKey(app.sessionId),
+                          isIOS: app.isIOS,
+                          sessionId: app.sessionId,
+                        ),
+                      if (!stage.showingVideo)
+                        SessionConnectionNotice(
                           stage: stage,
-                          latency: app.connected
-                              ? sessionMetric(controller['rtt'])
-                              : null,
+                          app: app,
                           onExit: _exit,
-                          onDetails: () {
-                            _restartHideTimer();
-                            _openPanel(SessionPanel.details);
-                          },
-                          onHide: stage.showingVideo ? _hideControls : null,
                         ),
-                      if (app.privacyScreenOn && app.canView)
-                        SessionPrivacyBanner(
-                          onExit: () => unawaited(_exitPrivacyScreen()),
-                          onInteraction: _restartHideTimer,
+                      if (!app.inPip)
+                        Positioned(
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              if (showStatus)
+                                SessionStatusBar(
+                                  device: device,
+                                  stage: stage,
+                                  latency: app.connected
+                                      ? sessionMetric(controller['rtt'])
+                                      : null,
+                                  onExit: _exit,
+                                  onDetails: () {
+                                    _restartHideTimer();
+                                    _openPanel(SessionPanel.details);
+                                  },
+                                  onHide: stage.showingVideo
+                                      ? _hideControls
+                                      : null,
+                                ),
+                              if (app.canView && app.privacyScreenOn)
+                                SessionPrivacyBanner(
+                                  onExit: () => unawaited(_exitPrivacyScreen()),
+                                  onInteraction: _restartHideTimer,
+                                ),
+                            ],
+                          ),
                         ),
-                      Expanded(
-                        key: const ValueKey('remote-canvas'),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                children: [
-                                  Expanded(
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        if (app.canView)
-                                          RemoteViewport(
-                                            key: ValueKey(app.sessionId),
-                                            isIOS: app.isIOS,
-                                            sessionId: app.sessionId,
-                                          ),
-                                        if (!stage.showingVideo)
-                                          SessionConnectionNotice(
-                                            stage: stage,
-                                            app: app,
-                                            onExit: _exit,
-                                          ),
-                                        if (_immersive)
-                                          Positioned(
-                                            right: 10,
-                                            bottom: 10,
-                                            child: IconButton.filledTonal(
-                                              tooltip: t.text('expandTools'),
-                                              onPressed: _showControls,
-                                              constraints:
-                                                  const BoxConstraints.tightFor(
-                                                    width: 48,
-                                                    height: 48,
-                                                  ),
-                                              icon: const Icon(
-                                                Icons.handyman_outlined,
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
-                                  ),
-                                  if (showControls && _pointerOpen)
-                                    Listener(
-                                      onPointerDown: (_) =>
-                                          _restartHideTimer(),
-                                      child: SessionPointerControls(
-                                        app: app,
-                                        onClose: _togglePointer,
-                                      ),
-                                    ),
-                                  if (showControls && app.fileTransfer != null)
-                                    SessionFileTransferBanner(
-                                      transfer: app.fileTransfer!,
-                                    ),
-                                  if (showControls && !rail)
-                                    SessionControlBar(
-                                      rail: false,
-                                      app: app,
-                                      openPanel: _openPanel,
-                                      togglePointer: _togglePointer,
-                                      mouseBarVisible: _mouseBarOpen,
-                                      toggleMouseBar: () => unawaited(_toggleMouseBar()),
-                                      onInteraction: _restartHideTimer,
-                                    ),
-                                ],
+                      if (showChrome && app.fileTransfer != null)
+                        Positioned(
+                          left: 12,
+                          right: 72,
+                          bottom: 16,
+                          child: SessionFileTransferBanner(
+                            transfer: app.fileTransfer!,
+                          ),
+                        ),
+                      if (showChrome && _toolsOpen)
+                        Positioned.fill(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Padding(
+                              padding: const EdgeInsets.only(right: 64),
+                              child: ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: (bounds.maxHeight - 96)
+                                      .clamp(160.0, bounds.maxHeight)
+                                      .toDouble(),
+                                ),
+                                child: SessionToolsPanel(
+                                  app: app,
+                                  openPanel: _openPanel,
+                                  togglePointer: _togglePointer,
+                                  pointerOpen: _pointerOpen,
+                                  mouseBarVisible: _mouseBarOpen,
+                                  toggleMouseBar: () =>
+                                      unawaited(_toggleMouseBar()),
+                                  onClose: _toggleTools,
+                                  onHide: _hideControls,
+                                  onInteraction: _restartHideTimer,
+                                ),
                               ),
                             ),
-                            if (showControls && rail)
-                              SessionControlBar(
-                                rail: true,
-                                app: app,
-                                openPanel: _openPanel,
-                                togglePointer: _togglePointer,
-                                mouseBarVisible: _mouseBarOpen,
-                                toggleMouseBar: () => unawaited(_toggleMouseBar()),
-                                onInteraction: _restartHideTimer,
-                              ),
-                          ],
+                          ),
                         ),
-                      ),
+                      if (showChrome)
+                        Positioned.fill(
+                          child: Align(
+                            alignment: Alignment.centerRight,
+                            child: Padding(
+                              padding: const EdgeInsets.only(right: 8),
+                              child: SessionToolsEntry(
+                                open: _toolsOpen,
+                                dimmed: !app.hasControl,
+                                onPressed: _toggleTools,
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   );
                 },

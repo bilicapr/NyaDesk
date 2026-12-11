@@ -39,7 +39,7 @@ object TouchpadPointerMath {
         dyPx: Float,
         referenceWidthPx: Float,
         referenceHeightPx: Float,
-        dtMs: Long = 16L,
+        dtMs: Long = 2L,
         sensitivity: Float = 1.25f,
     ): NormalizedPoint {
         val refW = referenceWidthPx.coerceAtLeast(1f)
@@ -48,7 +48,7 @@ object TouchpadPointerMath {
         if (dist <= 0.0) return NormalizedPoint(currentX, currentY)
 
         // Speed in pixels/ms; smooth acceleration curve between 0.75x (micro) and 2.6x (fast flick).
-        val clampedDt = dtMs.coerceIn(4L, 64L).toDouble()
+        val clampedDt = dtMs.coerceIn(2L, 64L).toDouble()
         val speedPxPerMs = dist / clampedDt
         val accel = (0.75 + speedPxPerMs.pow(1.15) * 0.95).coerceIn(0.75, 2.6)
 
@@ -131,10 +131,14 @@ class TouchInputController(
     private var cursorX: Double = 0.5
     private var cursorY: Double = 0.5
 
-    // 125 Hz (8 ms) mouse move coalescing matching desktop RemoteView.
+    // 500 Hz (2 ms) mouse move coalescing.
     private var lastMoveSentMs: Long = 0L
     private var pendingMove: InputEvent.MouseMove? = null
-    private val flushMoveRunnable = Runnable { flushPendingMove(forceDrop = false) }
+    private var moveFlushScheduled = false
+    private val flushMoveRunnable = Runnable {
+        moveFlushScheduled = false
+        flushPendingMove(forceDrop = false)
+    }
 
     // Hardware mouse button tracking
     private var lastMouseButtons: Set<Int> = emptySet()
@@ -403,7 +407,7 @@ class TouchInputController(
                 val dy = event.y
                 if (dx != 0f || dy != 0f) {
                     val rect = coordinateMapper.transformedVideoRect()
-                    val dt = (now - lastMoveTimeMs).coerceIn(4L, 64L)
+                    val dt = (now - lastMoveTimeMs).coerceIn(2L, 64L)
                     lastMoveTimeMs = now
                     val next = TouchpadPointerMath.applyRelativeDelta(
                         currentX = cursorX,
@@ -805,6 +809,7 @@ class TouchInputController(
 
     private fun sendMouseMoveImmediate(x: Double, y: Double) {
         handler.removeCallbacks(flushMoveRunnable)
+        moveFlushScheduled = false
         pendingMove = null
         lastMoveSentMs = SystemClock.uptimeMillis()
         onInputEvent(InputEvent.MouseMove(x = x, y = y, screen = screenProvider()))
@@ -816,18 +821,24 @@ class TouchInputController(
         val elapsed = now - lastMoveSentMs
         if (elapsed >= MOUSE_MOVE_INTERVAL_MS) {
             handler.removeCallbacks(flushMoveRunnable)
+            moveFlushScheduled = false
             pendingMove = null
             lastMoveSentMs = now
             onInputEvent(move)
         } else {
             pendingMove = move
-            handler.removeCallbacks(flushMoveRunnable)
-            handler.postDelayed(flushMoveRunnable, (MOUSE_MOVE_INTERVAL_MS - elapsed).coerceAtLeast(1L))
+            // Keep the already scheduled flush: re-posting on every event would
+            // starve the pending sample under continuous high-rate input.
+            if (!moveFlushScheduled) {
+                moveFlushScheduled = true
+                handler.postDelayed(flushMoveRunnable, (MOUSE_MOVE_INTERVAL_MS - elapsed).coerceAtLeast(1L))
+            }
         }
     }
 
     private fun flushPendingMove(forceDrop: Boolean) {
         handler.removeCallbacks(flushMoveRunnable)
+        moveFlushScheduled = false
         val pending = pendingMove
         pendingMove = null
         if (!forceDrop && pending != null && controlEnabled) {
@@ -880,6 +891,6 @@ class TouchInputController(
     }
 
     companion object {
-        private const val MOUSE_MOVE_INTERVAL_MS = 8L // ~125 Hz coalescing
+        private const val MOUSE_MOVE_INTERVAL_MS = 2L // ~500 Hz coalescing
     }
 }

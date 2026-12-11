@@ -2,7 +2,6 @@
 #include "preferences.h"
 #include "remoteviewwindow.h"
 
-#include <QAction>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QColor>
@@ -97,6 +96,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     m_view = new RemoteView(this);
     m_view->setSessionId(sessionId.toULongLong());
     setCentralWidget(m_view);
+    m_view->installEventFilter(this);
 
     // Wire zero-GUI-hop direct video packet delivery from NetClient's Media IO thread.
     m_videoGate = std::make_shared<VideoSinkGate>();
@@ -175,42 +175,8 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     if (auto *tb = findChild<QWidget *>(QStringLiteral("titleBar")))
         tb->setProperty("remote", true);
 
-    // --- Top bar right actions: remote-audio switch + quick mute icon + debug + "控制中心" pill ---
-    m_audioAction = new QAction(this);
-    m_audioAction->setCheckable(true);
-    m_audioAction->setChecked(!m_state.muted);
-    connect(m_audioAction, &QAction::toggled, this, [this](bool enabled) {
-        applyAudioMute(!enabled);
-        showToast(enabled ? I18n::tr("已开启远程声音") : I18n::tr("已静音远程声音"));
-    });
-
-    m_audioButton = new QPushButton(this);
-    m_audioButton->setObjectName(QStringLiteral("controlCenterBtn"));
-    m_audioButton->setCheckable(true);
-    m_audioButton->setIconSize(QSize(14, 14));
-    m_audioButton->setCursor(Qt::PointingHandCursor);
-    m_audioButton->setFixedHeight(28);
-    m_audioButton->setFocusPolicy(Qt::NoFocus);
-    I18n::bind(m_audioButton, &QWidget::setToolTip,
-               QT_TRANSLATE_NOOP("NyaDesk", "开启或关闭远程声音"));
-    connect(m_audioButton, &QPushButton::clicked, m_audioAction, &QAction::toggle);
-    addTitleAction(m_audioButton);
-    updateAudioButton();
-
-    m_muteButton = new QPushButton(this);
-    m_muteButton->setObjectName(QStringLiteral("titleIconBtn"));
-    m_muteButton->setFixedSize(28, 28);
-    m_muteButton->setIconSize(QSize(15, 15));
-    m_muteButton->setCursor(Qt::PointingHandCursor);
-    m_muteButton->setFocusPolicy(Qt::NoFocus);
-    I18n::bind(m_muteButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "切换静音"));
-    updateMuteIcon();
-    connect(m_muteButton, &QPushButton::clicked, this, [this] {
-        applyAudioMute(!m_state.muted);
-        m_menu->setState(m_state);
-        showToast(m_state.muted ? I18n::tr("已静音远程声音") : I18n::tr("已开启远程声音"));
-    });
-    addTitleAction(m_muteButton);
+    // --- Top bar right actions: only the "控制中心" pill. Audio mute and the
+    // debug log live inside the control center menu (声音 / 打开调试日志与性能诊断). ---
 
     // Floating Android navigation rail (scrcpy style); hidden unless the peer
     // reports Android and the first frame is ready.
@@ -220,19 +186,6 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
             &RemoteViewWindow::sendAndroidNavKeys);
     connect(m_androidRail, &AndroidNavRail::fullscreenRequested, this,
             &RemoteViewWindow::toggleFullscreen);
-
-    m_debugButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "调试"), this);
-    m_debugButton->setObjectName(QStringLiteral("controlCenterBtn"));
-    AppStyle::bindColorIcon(m_debugButton, QStringLiteral("bug"), QColor(0x1f, 0x23, 0x29), 14);
-    m_debugButton->setIconSize(QSize(14, 14));
-    m_debugButton->setCursor(Qt::PointingHandCursor);
-    m_debugButton->setFixedHeight(28);
-    m_debugButton->setFocusPolicy(Qt::NoFocus);
-    I18n::bind(m_debugButton, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "打开调试日志与性能诊断（查看丢帧与低帧率原因）"));
-    connect(m_debugButton, &QPushButton::clicked, this, [this] {
-        DebugLog::showDialog(this, m_sessionId);
-    });
-    addTitleAction(m_debugButton);
 
     m_controlCenterButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "控制中心"), this);
     m_controlCenterButton->setObjectName(QStringLiteral("controlCenterBtn"));
@@ -602,13 +555,10 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
 
     connect(Preferences::instance(), &Preferences::themeChanged, this, [this] {
         rebuildScreenTabs();
-        updateMuteIcon();
     });
     I18n::update(this, [this] {
         rebuildScreenTabs();
         updateSignalIndicator();
-        updateMuteIcon();
-        updateAudioButton();
         m_floatingBar->adjustSize();
         if (m_disconnectBanner->isVisible()) {
             m_disconnectBanner->adjustSize();
@@ -941,41 +891,10 @@ void RemoteViewWindow::updatePerfPill() {
         m_perfPill->setText(text);
 }
 
-void RemoteViewWindow::updateMuteIcon() {
-    if (!m_muteButton)
-        return;
-    m_muteButton->setIcon(Icons::icon(
-        m_state.muted ? QStringLiteral("volume-off") : QStringLiteral("volume-on"),
-        QColor(0x4e, 0x59, 0x69), 15));
-}
-
-void RemoteViewWindow::updateAudioButton() {
-    if (!m_audioButton)
-        return;
-    const bool enabled = !m_state.muted;
-    // The caption follows the state: 声音 when audible, 静音 when muted.
-    const QString text = enabled ? I18n::tr("声音") : I18n::tr("静音");
-    {
-        const QSignalBlocker actionBlocker(m_audioAction);
-        if (m_audioAction) {
-            m_audioAction->setChecked(enabled);
-            m_audioAction->setText(text);
-        }
-    }
-    const QSignalBlocker buttonBlocker(m_audioButton);
-    m_audioButton->setChecked(enabled);
-    m_audioButton->setText(text);
-    m_audioButton->setIcon(Icons::icon(
-        enabled ? QStringLiteral("volume-on") : QStringLiteral("volume-off"),
-        QColor(0x1f, 0x23, 0x29), 14));
-}
-
 void RemoteViewWindow::applyAudioMute(bool muted) {
     m_state.muted = muted;
     if (m_net)
         m_net->setAudioMuted(muted);
-    updateMuteIcon();
-    updateAudioButton();
 }
 
 bool RemoteViewWindow::canSyncClipboard() const {
@@ -1017,6 +936,12 @@ bool RemoteViewWindow::event(QEvent *e) {
     return FramelessWindow::event(e);
 }
 
+bool RemoteViewWindow::eventFilter(QObject *watched, QEvent *event) {
+    if (watched == m_view && event->type() == QEvent::Resize)
+        positionAndroidRail();
+    return FramelessWindow::eventFilter(watched, event);
+}
+
 void RemoteViewWindow::setVideoCodecs(const QJsonArray &codecs) {
     m_state.hevcAvailable = codecs.contains(QStringLiteral("hevc"))
                             && nyadesk_decoder_supports_hevc();
@@ -1055,11 +980,14 @@ void RemoteViewWindow::updateAndroidNav() {
 void RemoteViewWindow::positionAndroidRail() {
     if (!m_androidRail || !m_view)
         return;
-    m_androidRail->placeIn(m_view->videoRect());
+    // The rail anchors to the RemoteView client area, not the video rectangle:
+    // it must stay inside the window even when the picture is letterboxed.
+    m_androidRail->placeInHost();
 }
 
 void RemoteViewWindow::resetAndroidWindowOrientation() {
     m_appliedOrientation = AppliedOrientation::None;
+    m_lastSourceOrientation = AppliedOrientation::None;
 }
 
 void RemoteViewWindow::applyAndroidWindowOrientation(const QSize &sourceSize) {
@@ -1074,9 +1002,19 @@ void RemoteViewWindow::applyAndroidWindowOrientation(const QSize &sourceSize) {
     const bool portrait = sourceSize.height() > sourceSize.width();
     const AppliedOrientation desired =
         portrait ? AppliedOrientation::Portrait : AppliedOrientation::Landscape;
-    // Only react to an actual orientation change (or the first frame), so a
-    // window resized by hand is never repeatedly overridden.
-    if (m_appliedOrientation == desired)
+    // A real phone rotation, not just resolution/screen churn: only then is the
+    // window allowed to override a size the user picked by hand.
+    const bool sourceRotated = m_lastSourceOrientation != AppliedOrientation::None &&
+                               m_lastSourceOrientation != desired;
+    m_lastSourceOrientation = desired;
+    if (sourceRotated)
+        m_userResized = false;
+    // Never fight a user-dragged size; only a portrait/landscape flip re-fits.
+    if (m_userResized)
+        return;
+    // Without a rotation, repeated source-size updates for the same direction
+    // must not resize the window again.
+    if (m_appliedOrientation == desired && !sourceRotated)
         return;
 
     const QScreen *targetScreen = screen();
@@ -1110,12 +1048,16 @@ void RemoteViewWindow::applyAndroidWindowOrientation(const QSize &sourceSize) {
         }
     }
 
-    resize(targetWidth, videoHeight + kTitleBarHeight);
+    const QSize target(targetWidth, videoHeight + kTitleBarHeight);
+    m_programmaticSize = target;
+    m_programmaticResize = true;
+    resize(target);
     const QRect frame = frameGeometry();
     if (avail.isValid() && !avail.contains(frame)) {
         move(avail.x() + qMax(0, (avail.width() - frame.width()) / 2),
              avail.y() + qMax(0, (avail.height() - frame.height()) / 2));
     }
+    m_programmaticResize = false;
     m_appliedOrientation = desired;
     positionAndroidRail();
 }
@@ -1141,11 +1083,17 @@ void RemoteViewWindow::toggleFullscreen() {
         toggleMiniWindow(false);
     m_state.fullscreen = !m_state.fullscreen;
     if (m_state.fullscreen) {
+        m_normalGeometry = geometry();
+        m_programmaticResize = true;
         setTitleBarVisible(false);
         showFullScreen();
+        m_programmaticResize = false;
     } else {
+        m_programmaticSize = m_normalGeometry.size();
+        m_programmaticResize = true;
         showNormal();
         setTitleBarVisible(true);
+        m_programmaticResize = false;
     }
     m_menu->setState(m_state);
     updateFloatingBarVisibility();
@@ -1165,17 +1113,23 @@ void RemoteViewWindow::toggleMiniWindow(bool enabled) {
     m_state.miniWindow = enabled;
     if (enabled) {
         m_normalGeometry = geometry();
+        m_programmaticSize = QSize(640, 400);
+        m_programmaticResize = true;
         setWindowFlag(Qt::WindowStaysOnTopHint, true);
         show();
         resize(640, 400);
+        m_programmaticResize = false;
         setWindowOpacity(double(m_state.miniOpacity) / 100.0);
         showToast(I18n::tr("已开启小窗置顶模式 (Ctrl+Alt+U 退出)"));
     } else {
+        m_programmaticSize = m_normalGeometry.isValid() ? m_normalGeometry.size() : QSize();
+        m_programmaticResize = true;
         setWindowFlag(Qt::WindowStaysOnTopHint, false);
         setWindowOpacity(1.0);
         show();
         if (m_normalGeometry.isValid())
             setGeometry(m_normalGeometry);
+        m_programmaticResize = false;
         applyAndroidWindowOrientation(m_view->sourceSize());
         showToast(I18n::tr("已退出小窗模式"));
     }
@@ -1216,6 +1170,17 @@ void RemoteViewWindow::showToast(const QString &message) {
 
 void RemoteViewWindow::resizeEvent(QResizeEvent *event) {
     FramelessWindow::resizeEvent(event);
+    // Track user drags separately from our own resize() calls so the Android
+    // orientation fit stops overriding a size the user picked by hand. The
+    // first resize on show has an invalid old size and is not a user gesture.
+    if (!m_programmaticResize && !m_state.fullscreen && isVisible() &&
+        event->oldSize().isValid()) {
+        const bool expectedProgrammatic =
+            m_programmaticSize.isValid() && event->size() == m_programmaticSize;
+        if (!expectedProgrammatic)
+            m_userResized = true;
+        m_programmaticSize = QSize();
+    }
     if (m_floatingBar && m_floatingBar->isVisible())
         m_floatingBar->move((m_view->width() - m_floatingBar->width()) / 2, 12);
     if (m_toast && m_toast->isVisible()) {

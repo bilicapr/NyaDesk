@@ -160,6 +160,10 @@ void main() {
       expect(app.peerPlatform, '');
       expect(app.peerIsAndroid, isFalse);
       expect(find.byTooltip('Navigation'), findsNothing);
+      // Navigation lives inside the floating tools panel.
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Navigation'), findsNothing);
 
       port.publish({
         'controller': {...connected, 'peerPlatform': ' Android '},
@@ -173,14 +177,18 @@ void main() {
       await tester.pumpAndSettle();
       final nav = find.byType(SessionNavigationKeys);
       expect(nav, findsOneWidget);
-      await tester.tap(find.descendant(of: nav, matching: find.byTooltip('Back')));
+      await tester.tap(
+        find.descendant(of: nav, matching: find.byTooltip('Back')),
+      );
       await tester.pumpAndSettle();
       expect(port.calls.last.$1, 'keyCombo');
       expect(port.calls.last.$2, {
         'sessionId': '55',
         'codes': [0x29],
       });
-      await tester.tap(find.descendant(of: nav, matching: find.byTooltip('Home')));
+      await tester.tap(
+        find.descendant(of: nav, matching: find.byTooltip('Home')),
+      );
       await tester.pumpAndSettle();
       expect(port.calls.last.$2, {
         'sessionId': '55',
@@ -326,7 +334,7 @@ void main() {
   });
 
   testWidgets(
-    'remote toolbar works on a compact canvas and respects revocation',
+    'floating session tools stay off the layout and respect revocation',
     (tester) async {
       tester.view.physicalSize = const Size(320, 680);
       tester.view.devicePixelRatio = 1;
@@ -348,11 +356,27 @@ void main() {
       };
       port.publish({'controller': connected});
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Hide toolbar'));
+
+      // No persistent control bar: the compact floating entry is the only chrome.
+      expect(find.byTooltip('Keyboard'), findsNothing);
+      expect(find.byTooltip('Show session tools'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('Keyboard'), findsOneWidget);
+
+      // The panel collapses from its own header without touching the canvas.
+      await tester.tap(
+        find.descendant(
+          of: find.byType(SessionToolsPanel),
+          matching: find.byTooltip('Hide session tools'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.byTooltip('Keyboard'), findsNothing);
-      await tester.tap(find.byTooltip('Show remote toolbar'));
+      await tester.tap(find.byTooltip('Show session tools'));
       await tester.pumpAndSettle();
+
       await tester.tap(find.byTooltip('Direct touch'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(ChoiceChip, 'Trackpad'));
@@ -376,6 +400,11 @@ void main() {
         'sessionId': '44',
         'codes': [0xe0, 0x2b],
       });
+      await tester.tap(find.byIcon(Icons.close));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byTooltip('Show session tools'));
+      await tester.pumpAndSettle();
       port.publish({
         'controller': {...connected, 'control': false},
       });

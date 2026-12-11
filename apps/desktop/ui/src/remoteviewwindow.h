@@ -18,7 +18,6 @@
 class NetClient;
 class RemoteView;
 class AndroidNavRail;
-class QAction;
 class QLabel;
 class QPushButton;
 class QTabBar;
@@ -49,6 +48,7 @@ signals:
 
 protected:
     bool event(QEvent *e) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 
@@ -76,8 +76,6 @@ private:
     void revokeRemoteControl();
     void updateSignalIndicator();
     void updatePerfPill();
-    void updateMuteIcon();
-    void updateAudioButton();
     void applyAudioMute(bool muted);
     void updateFloatingBarVisibility();
     void showToast(const QString &message);
@@ -105,12 +103,8 @@ private:
     QLabel *m_signalBars = nullptr;
     QLabel *m_perfPill = nullptr;
     QLabel *m_duration = nullptr;
-    QAction *m_audioAction = nullptr;
-    QPushButton *m_audioButton = nullptr;
-    QPushButton *m_muteButton = nullptr;
     // Floating Android navigation rail, only visible for an Android peer.
     AndroidNavRail *m_androidRail = nullptr;
-    QPushButton *m_debugButton = nullptr;
     QPushButton *m_controlCenterButton = nullptr;
 
     // Fullscreen floating pill, toast, and unexpected disconnect banner
@@ -130,6 +124,18 @@ private:
     QString m_peerPlatform;
     enum class AppliedOrientation { None, Portrait, Landscape };
     AppliedOrientation m_appliedOrientation = AppliedOrientation::None;
+    // Direction of the last video source size seen, used to distinguish a real
+    // phone rotation from other source-size churn (resolution/screen changes).
+    AppliedOrientation m_lastSourceOrientation = AppliedOrientation::None;
+    // Set while this window resizes itself; keeps resizeEvent from mistaking a
+    // programmatic resize for a user drag.
+    bool m_programmaticResize = false;
+    // Expected size of the next programmatic resize, in case the platform
+    // delivers the resize event asynchronously.
+    QSize m_programmaticSize;
+    // True once the user dragged an edge/corner; auto-fit must not override it
+    // until the video source actually rotates.
+    bool m_userResized = false;
     bool m_frameReady = false;
     QRect m_normalGeometry;
     QByteArray m_lastClipboardHash;

@@ -204,7 +204,7 @@ class VirtualMouseBarView @JvmOverloads constructor(
                         val dx = event.x - lastTouchX
                         val dy = event.y - lastTouchY
                         if (dx != 0f || dy != 0f) {
-                            val dt = (event.eventTime - lastTouchTime).coerceIn(4L, 64L)
+                            val dt = (event.eventTime - lastTouchTime).coerceIn(2L, 64L)
                             onRelativeMove?.invoke(dx, dy, dt)
                         }
                     }

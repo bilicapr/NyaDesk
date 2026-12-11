@@ -138,20 +138,21 @@ void AndroidNavRail::applyExpandedState() {
         m_fullscreenButton->setVisible(m_expanded);
     updateCollapseButton();
     adjustSize();
-    if (m_videoRect.isValid())
-        placeIn(m_videoRect);
+    placeInHost();
 }
 
-void AndroidNavRail::placeIn(const QRect &videoRect) {
-    if (videoRect.isValid() && !videoRect.isEmpty())
-        m_videoRect = videoRect;
+void AndroidNavRail::placeInHost() {
     QWidget *host = parentWidget();
-    if (!host || !m_videoRect.isValid() || m_videoRect.isEmpty())
+    if (!host)
         return;
     adjustSize();
-    const int x = m_videoRect.right() - width() - kRailInset + 1;
-    const int y = m_videoRect.top() + (m_videoRect.height() - height()) / 2;
-    const int maxX = qMax(6, host->width() - width() - 6);
-    const int maxY = qMax(6, host->height() - height() - 6);
-    move(qBound(6, x, maxX), qBound(6, y, maxY));
+    // Anchor to the host client area, not the video rectangle: depending on the
+    // scale mode the picture can leave black bars, but the rail must always sit
+    // inside the window, flush with its right edge.
+    const QRect area = host->rect();
+    const int x = area.width() - width() - kRailInset;
+    const int y = (area.height() - height()) / 2;
+    const int maxX = qMax(0, area.width() - width());
+    const int maxY = qMax(0, area.height() - height());
+    move(qBound(0, x, maxX), qBound(0, y, maxY));
 }
