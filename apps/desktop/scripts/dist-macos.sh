@@ -35,12 +35,17 @@ mkdir -p "$build_dir"
 (cd net && go build -trimpath -ldflags "-s -w" -o "../$build_dir/nyadesk-net" ./cmd/nyadesk-net)
 cargo build --locked --release -p nyadesk-host --target-dir "$build_dir/cargo"
 
+# Qt comes from Homebrew on a supported host, or from any Qt kit named through
+# QT_PREFIX (aqtinstall, the online installer, a framework build). The kit prefix
+# is also the only reliable way to find macdeployqt afterwards.
 qt_prefix=${QT_PREFIX:-$(brew --prefix qtbase 2>/dev/null || true)}
 qt_svg=${QT_SVG_PREFIX:-$(brew --prefix qtsvg 2>/dev/null || true)}
 qt_tools=${QT_TOOLS_PREFIX:-$(brew --prefix qttools 2>/dev/null || true)}
 if [[ -n $qt_prefix ]]; then
   export CMAKE_PREFIX_PATH="$qt_prefix${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
   export QT_ADDITIONAL_PACKAGES_PREFIX_PATH="$qt_svg:$qt_tools"
+elif [[ -n ${CMAKE_PREFIX_PATH:-} ]]; then
+  qt_prefix=${CMAKE_PREFIX_PATH%%:*}
 fi
 
 cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
@@ -88,7 +93,11 @@ fi
 if [[ -n $deployqt ]]; then
   "$deployqt" "$bundle" -always-overwrite -verbose=1
 else
-  echo "[dist-macos] macdeployqt not found; the bundle will rely on an installed Qt" >&2
+  # Shipping a bundle that still links the build host's Qt kit would run only on
+  # a machine with the same Qt installed, so fail instead of silently producing a
+  # non-relocatable package.
+  echo "[dist-macos] macdeployqt not found; set QT_PREFIX to a Qt kit that has it" >&2
+  exit 1
 fi
 
 # ---- sign -------------------------------------------------------------------
