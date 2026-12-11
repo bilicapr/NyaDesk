@@ -193,4 +193,87 @@ class VideoPacketizerTest {
         assertEquals(VideoFrame.CODEC_H264, nextFrame.codecId)
         assertTrue(nextFrame.isScreenChanged)
     }
+
+    @Test
+    fun preparePacketProducesBytesIdenticalToPacketizeForTheSameAccessUnit() {
+        val cachedConfig = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E)
+        val withStartCode = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x01, 0x02)
+        val withoutStartCode = byteArrayOf(0x65, 0x88.toByte(), 0x01, 0x02)
+        val interFrame = byteArrayOf(0x00, 0x00, 0x01, 0x41, 0x9A.toByte(), 0x03)
+
+        data class Case(val nal: ByteArray, val keyframe: Boolean, val hasStartCode: Boolean, val firstByte: Int)
+
+        val cases = listOf(
+            // Keyframe whose payload has no inline parameter sets -> config gets prepended.
+            Case(withStartCode, true, true, 0x65),
+            // Keyframe that already carries SPS inline -> no prepend.
+            Case(
+                byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x00, 0x01, 0x65, 0x01),
+                true, true, 0x67,
+            ),
+            // Inter frame, 3-byte start code retained as-is.
+            Case(interFrame, false, true, 0x41),
+            // Buffer without any start code -> one is synthesised.
+            Case(withoutStartCode, true, false, 0x65),
+        )
+
+        for (case in cases) {
+            val viaPacketize = VideoPacketizer(sessionId = 5UL, codecId = VideoFrame.CODEC_H264).apply {
+                updateCodecConfig(cachedConfig)
+            }
+            val expected = viaPacketize.packetize(
+                nalBytes = case.nal,
+                width = 1080,
+                height = 1920,
+                screen = 0,
+                ptsUs = 12_345UL,
+                isKeyframe = case.keyframe,
+            )
+
+            val viaPrepare = VideoPacketizer(sessionId = 5UL, codecId = VideoFrame.CODEC_H264).apply {
+                updateCodecConfig(cachedConfig)
+            }
+            val slot = viaPrepare.preparePacket(
+                nalSize = case.nal.size,
+                width = 1080,
+                height = 1920,
+                screen = 0,
+                ptsUs = 12_345UL,
+                isKeyframe = case.keyframe,
+                hasStartCode = case.hasStartCode,
+                firstNalHeaderByte = case.firstByte,
+            )
+            assertNotNull(slot)
+            assertEquals(case.nal.size, slot!!.capacity)
+            System.arraycopy(case.nal, 0, slot.packet, slot.payloadOffset, case.nal.size)
+
+            assertArrayEquals(expected, slot.packet)
+            // seq must advance identically on both paths.
+            assertEquals(viaPacketize.currentSeq, viaPrepare.currentSeq)
+        }
+    }
+
+    @Test
+    fun preparePacketRejectsOversizedAccessUnitWithoutAdvancingSeq() {
+        val packetizer = VideoPacketizer(sessionId = 1UL, codecId = VideoFrame.CODEC_H264)
+        val seqBefore = packetizer.currentSeq
+        val slot = packetizer.preparePacket(
+            nalSize = VideoFrame.MAX_FRAME_BYTES,
+            width = 1920,
+            height = 1080,
+            screen = 0,
+            ptsUs = 0UL,
+            isKeyframe = false,
+            hasStartCode = true,
+            firstNalHeaderByte = 0x41,
+        )
+        assertNull(slot)
+        assertEquals(seqBefore, packetizer.currentSeq)
+        assertNull(
+            packetizer.preparePacket(
+                nalSize = 0, width = 1920, height = 1080, screen = 0, ptsUs = 0UL,
+                isKeyframe = false, hasStartCode = true, firstNalHeaderByte = 0x41,
+            ),
+        )
+    }
 }

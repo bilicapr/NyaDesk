@@ -77,20 +77,165 @@ object AnnexBParser {
      * Parses Annex-B start-code delimited NAL units (`00 00 01` or `00 00 00 01`).
      */
     fun parseNalUnits(data: ByteArray, codecId: Int): List<NalSlice> {
-        val normCodec = normalizeCodecId(codecId)
-        if (normCodec == VideoFrame.CODEC_AV1 || data.size < 4) return emptyList()
+        val scan = scan(data, codecId)
+        if (scan.size == 0) return emptyList()
+        val result = ArrayList<NalSlice>(scan.size)
+        for (idx in 0 until scan.size) {
+            result.add(scan.slice(data, idx))
+        }
+        return result
+    }
 
-        val starts = ArrayList<Pair<Int, Int>>(6) // (startCodeOffset, nalOffset)
-        var i = 0
+    /**
+     * Single-pass Annex-B scanner. [VideoFrameGate.evaluate] needs the NAL list *and* three
+     * derived facts (IDR present, parameter sets present, parameter-sets-only) for every frame;
+     * scanning the payload once and answering all three from the same pass removes three
+     * redundant O(n) walks per decoded frame.
+     *
+     * Returned arrays are primitively typed and exactly sized, so a typical frame allocates
+     * one [NalScan] plus three small int arrays instead of a `List<Pair>` plus a
+     * `List<NalSlice>` plus one [NalSlice] object per unit.
+     */
+    class NalScan internal constructor(
+        private val startCodeOffsets: IntArray,
+        private val nalOffsets: IntArray,
+        private val nalTypes: IntArray,
+        private val ends: IntArray,
+        val size: Int,
+        val codecId: Int,
+    ) {
+        /** True when at least one IDR/CRA NAL (or H.264 IDR) is present. */
+        var hasIdr: Boolean = false
+            internal set
+
+        /** True when at least one parameter-set NAL (SPS/PPS/VPS) is present. */
+        var hasParameterSets: Boolean = false
+            internal set
+
+        /** True when every parsed NAL is a parameter set (i.e. a config-only access unit). */
+        var onlyParameterSets: Boolean = false
+            internal set
+
+        val isEmpty: Boolean get() = size == 0
+
+        fun slice(data: ByteArray, index: Int): NalSlice = NalSlice(
+            startCodeOffset = startCodeOffsets[index],
+            nalOffset = nalOffsets[index],
+            endOffset = ends[index],
+            nalType = nalTypes[index],
+        )
+
+        fun nalTypeAt(index: Int): Int = nalTypes[index]
+
+        /** Extracts cached CSD without re-walking the payload. */
+        fun extractCsd(data: ByteArray): ExtractedCsd? {
+            if (size == 0) return null
+            return when (codecId) {
+                VideoFrame.CODEC_H264 -> {
+                    var spsIdx = -1
+                    var ppsIdx = -1
+                    for (i in 0 until size) {
+                        when (nalTypes[i]) {
+                            H264_NAL_SPS -> if (spsIdx < 0) spsIdx = i
+                            H264_NAL_PPS -> if (ppsIdx < 0) ppsIdx = i
+                        }
+                    }
+                    if (spsIdx < 0 && ppsIdx < 0) return null
+                    val spsBytes = if (spsIdx >= 0) {
+                        data.copyOfRange(startCodeOffsets[spsIdx], ends[spsIdx])
+                    } else {
+                        null
+                    }
+                    val ppsBytes = if (ppsIdx >= 0) {
+                        data.copyOfRange(startCodeOffsets[ppsIdx], ends[ppsIdx])
+                    } else {
+                        null
+                    }
+                    val combined = ByteArrayOutputStream(
+                        (spsBytes?.size ?: 0) + (ppsBytes?.size ?: 0),
+                    ).apply {
+                        if (spsBytes != null) write(spsBytes)
+                        if (ppsBytes != null) write(ppsBytes)
+                    }.toByteArray()
+                    ExtractedCsd(csd0 = spsBytes, csd1 = ppsBytes, combinedAnnexB = combined)
+                }
+
+                VideoFrame.CODEC_HEVC -> {
+                    var vpsIdx = -1
+                    var spsIdx = -1
+                    var ppsIdx = -1
+                    for (i in 0 until size) {
+                        when (nalTypes[i]) {
+                            HEVC_NAL_VPS -> if (vpsIdx < 0) vpsIdx = i
+                            HEVC_NAL_SPS -> if (spsIdx < 0) spsIdx = i
+                            HEVC_NAL_PPS -> if (ppsIdx < 0) ppsIdx = i
+                        }
+                    }
+                    if (vpsIdx < 0 && spsIdx < 0 && ppsIdx < 0) return null
+                    val total = listOf(vpsIdx, spsIdx, ppsIdx)
+                        .filter { it >= 0 }
+                        .sumOf { ends[it] - startCodeOffsets[it] }
+                    val combined = ByteArrayOutputStream(total).apply {
+                        if (vpsIdx >= 0) write(data, startCodeOffsets[vpsIdx], ends[vpsIdx] - startCodeOffsets[vpsIdx])
+                        if (spsIdx >= 0) write(data, startCodeOffsets[spsIdx], ends[spsIdx] - startCodeOffsets[spsIdx])
+                        if (ppsIdx >= 0) write(data, startCodeOffsets[ppsIdx], ends[ppsIdx] - startCodeOffsets[ppsIdx])
+                    }.toByteArray()
+                    ExtractedCsd(csd0 = combined, csd1 = null, combinedAnnexB = combined)
+                }
+
+                else -> null
+            }
+        }
+    }
+
+    private val EMPTY_SCAN = NalScan(IntArray(0), IntArray(0), IntArray(0), IntArray(0), 0, VideoFrame.CODEC_H264)
+
+    /**
+     * Scans [data] once for Annex-B start codes, classifying every NAL unit and deriving the
+     * IDR / parameter-set predicates the gate needs. Never returns null; an unparseable or
+     * non-Annex-B payload yields an empty scan.
+     */
+    fun scan(data: ByteArray, codecId: Int): NalScan {
+        val normCodec = normalizeCodecId(codecId)
+        if (normCodec == VideoFrame.CODEC_AV1 || data.size < 4) {
+            return EMPTY_SCAN.withCodec(normCodec)
+        }
+
         val limit = data.size - 3
+        var count = 0
+        var i = 0
         while (i <= limit) {
             if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
                 if (data[i + 2].toInt() == 1) {
-                    starts.add(i to (i + 3))
+                    count++
                     i += 3
                     continue
                 } else if (i + 3 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
-                    starts.add(i to (i + 4))
+                    count++
+                    i += 4
+                    continue
+                }
+            }
+            i++
+        }
+        if (count == 0) return EMPTY_SCAN.withCodec(normCodec)
+
+        val startCodes = IntArray(count)
+        val nalOffsets = IntArray(count)
+        var found = 0
+        i = 0
+        while (i <= limit && found < count) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                if (data[i + 2].toInt() == 1) {
+                    startCodes[found] = i
+                    nalOffsets[found] = i + 3
+                    found++
+                    i += 3
+                    continue
+                } else if (i + 3 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                    startCodes[found] = i
+                    nalOffsets[found] = i + 4
+                    found++
                     i += 4
                     continue
                 }
@@ -98,21 +243,44 @@ object AnnexBParser {
             i++
         }
 
-        if (starts.isEmpty()) return emptyList()
-
-        val result = ArrayList<NalSlice>(starts.size)
-        for (idx in starts.indices) {
-            val (scOff, nalOff) = starts[idx]
-            val endOff = if (idx + 1 < starts.size) starts[idx + 1].first else data.size
+        // Compact away start codes that are immediately followed by the next start code.
+        val ends = IntArray(found)
+        val types = IntArray(found)
+        var valid = 0
+        for (idx in 0 until found) {
+            val nalOff = nalOffsets[idx]
+            val endOff = if (idx + 1 < found) startCodes[idx + 1] else data.size
             if (nalOff >= endOff) continue
             val headerByte = data[nalOff].toInt() and 0xFF
             val nalType = when (normCodec) {
                 VideoFrame.CODEC_HEVC -> (headerByte ushr 1) and 0x3F
                 else -> headerByte and 0x1F
             }
-            result.add(NalSlice(scOff, nalOff, endOff, nalType))
+            startCodes[valid] = startCodes[idx]
+            nalOffsets[valid] = nalOff
+            ends[valid] = endOff
+            types[valid] = nalType
+            valid++
         }
-        return result
+
+        val scan = NalScan(startCodes, nalOffsets, types, ends, valid, normCodec)
+        var idr = false
+        var params = false
+        var allParams = valid > 0
+        for (idx in 0 until valid) {
+            val t = types[idx]
+            if (isIdrNal(t, normCodec)) idr = true
+            if (isParameterSetNal(t, normCodec)) params = true else allParams = false
+        }
+        scan.hasIdr = idr
+        scan.hasParameterSets = params
+        scan.onlyParameterSets = allParams
+        return scan
+    }
+
+    private fun NalScan.withCodec(codecId: Int): NalScan {
+        if (this.codecId == codecId) return this
+        return NalScan(IntArray(0), IntArray(0), IntArray(0), IntArray(0), 0, codecId)
     }
 
     fun isParameterSetNal(nalType: Int, codecId: Int): Boolean = when (normalizeCodecId(codecId)) {
@@ -128,60 +296,40 @@ object AnnexBParser {
     }
 
     fun containsIdr(data: ByteArray, codecId: Int): Boolean =
-        parseNalUnits(data, codecId).any { isIdrNal(it.nalType, codecId) }
+        scan(data, codecId).hasIdr
 
     fun containsParameterSets(data: ByteArray, codecId: Int): Boolean =
-        parseNalUnits(data, codecId).any { isParameterSetNal(it.nalType, codecId) }
+        scan(data, codecId).hasParameterSets
 
     fun containsOnlyParameterSets(data: ByteArray, codecId: Int): Boolean {
-        val units = parseNalUnits(data, codecId)
-        return units.isNotEmpty() && units.all { isParameterSetNal(it.nalType, codecId) }
+        val scan = scan(data, codecId)
+        return !scan.isEmpty && scan.onlyParameterSets
     }
 
     /**
      * Extracts cached codec configuration (SPS/PPS for H.264, VPS/SPS/PPS for HEVC).
      * Returns null if no parameter sets are present in [data].
      */
-    fun extractCsd(data: ByteArray, codecId: Int): ExtractedCsd? {
-        val normCodec = normalizeCodecId(codecId)
-        val units = parseNalUnits(data, normCodec)
-        if (units.isEmpty()) return null
-
-        return when (normCodec) {
-            VideoFrame.CODEC_H264 -> {
-                val sps = units.firstOrNull { it.nalType == H264_NAL_SPS }
-                val pps = units.firstOrNull { it.nalType == H264_NAL_PPS }
-                if (sps == null && pps == null) return null
-                val spsBytes = sps?.let { data.copyOfRange(it.startCodeOffset, it.endOffset) }
-                val ppsBytes = pps?.let { data.copyOfRange(it.startCodeOffset, it.endOffset) }
-                val combined = ByteArrayOutputStream().apply {
-                    if (spsBytes != null) write(spsBytes)
-                    if (ppsBytes != null) write(ppsBytes)
-                }.toByteArray()
-                ExtractedCsd(csd0 = spsBytes, csd1 = ppsBytes, combinedAnnexB = combined)
-            }
-            VideoFrame.CODEC_HEVC -> {
-                val vps = units.firstOrNull { it.nalType == HEVC_NAL_VPS }
-                val sps = units.firstOrNull { it.nalType == HEVC_NAL_SPS }
-                val pps = units.firstOrNull { it.nalType == HEVC_NAL_PPS }
-                if (vps == null && sps == null && pps == null) return null
-                val combined = ByteArrayOutputStream().apply {
-                    if (vps != null) write(data, vps.startCodeOffset, vps.totalLength)
-                    if (sps != null) write(data, sps.startCodeOffset, sps.totalLength)
-                    if (pps != null) write(data, pps.startCodeOffset, pps.totalLength)
-                }.toByteArray()
-                ExtractedCsd(csd0 = combined, csd1 = null, combinedAnnexB = combined)
-            }
-            else -> null
-        }
-    }
+    fun extractCsd(data: ByteArray, codecId: Int): ExtractedCsd? =
+        scan(data, codecId).extractCsd(data)
 
     /**
      * Prepends [csd] before [accessUnit] if [accessUnit] does not already contain parameter sets.
      */
-    fun prependCsdIfMissing(accessUnit: ByteArray, csd: ExtractedCsd?, codecId: Int): ByteArray {
+    fun prependCsdIfMissing(accessUnit: ByteArray, csd: ExtractedCsd?, codecId: Int): ByteArray =
+        prependCsdIfMissing(accessUnit, csd, containsParameterSets(accessUnit, codecId))
+
+    /**
+     * Overload for callers that already scanned [accessUnit] for parameter sets, so a keyframe
+     * is not walked through twice on the hot path.
+     */
+    fun prependCsdIfMissing(
+        accessUnit: ByteArray,
+        csd: ExtractedCsd?,
+        hasParameterSets: Boolean,
+    ): ByteArray {
         if (csd == null || csd.combinedAnnexB.isEmpty()) return accessUnit
-        if (containsParameterSets(accessUnit, codecId)) return accessUnit
+        if (hasParameterSets) return accessUnit
         val out = ByteArray(csd.combinedAnnexB.size + accessUnit.size)
         System.arraycopy(csd.combinedAnnexB, 0, out, 0, csd.combinedAnnexB.size)
         System.arraycopy(accessUnit, 0, out, csd.combinedAnnexB.size, accessUnit.size)
@@ -317,6 +465,11 @@ class VideoFrameGate(
 
         val normCodec = AnnexBParser.normalizeCodecId(frame.codecId)
 
+        // One Annex-B walk per frame answers all four questions the gate needs
+        // (cached CSD, IDR present, parameter-sets-only, keyframe). Scanning the payload
+        // four times here used to dominate the per-frame cost on the host hot path.
+        val scan = AnnexBParser.scan(frame.nal, normCodec)
+
         // If codec changed, old cached CSD belongs to the previous codec and must be cleared.
         if ((activeConfig != null && activeConfig!!.codecId != normCodec) ||
             (cachedCsdCodecId != null && cachedCsdCodecId != normCodec)
@@ -326,7 +479,7 @@ class VideoFrameGate(
         }
 
         // Update cached CSD whenever FLAG_CONFIG is set or parameter sets appear in the NAL stream.
-        val extracted = AnnexBParser.extractCsd(frame.nal, normCodec)
+        val extracted = scan.extractCsd(frame.nal)
         if (extracted != null) {
             cachedCsd = mergeCsd(cachedCsd, extracted, normCodec)
             cachedCsdCodecId = normCodec
@@ -340,9 +493,11 @@ class VideoFrameGate(
             cachedCsdCodecId = normCodec
         }
 
+        val containsIdr = scan.hasIdr
+
         // Handle config-only packets (e.g. SPS/PPS sent separately before IDR).
-        val isConfigOnly = (frame.isConfig && !frame.isKeyframe && !AnnexBParser.containsIdr(frame.nal, normCodec)) ||
-            AnnexBParser.containsOnlyParameterSets(frame.nal, normCodec)
+        val isConfigOnly = (frame.isConfig && !frame.isKeyframe && !containsIdr) ||
+            (!scan.isEmpty && scan.onlyParameterSets)
         if (isConfigOnly) {
             val csd = cachedCsd
             if (csd != null) {
@@ -353,7 +508,7 @@ class VideoFrameGate(
             }
         }
 
-        val isKeyframe = frame.isKeyframe || AnnexBParser.containsIdr(frame.nal, normCodec)
+        val isKeyframe = frame.isKeyframe || containsIdr
 
         // Sequence gap tracking (matching desktop RemoteView::enqueueVideoPacket).
         var idrNeeded = false
@@ -418,7 +573,7 @@ class VideoFrameGate(
 
         // On keyframes (especially after reconfigure), ensure SPS/PPS/VPS precede the IDR slice.
         val payload = if (isKeyframe) {
-            AnnexBParser.prependCsdIfMissing(frame.nal, cachedCsd, normCodec)
+            AnnexBParser.prependCsdIfMissing(frame.nal, cachedCsd, scan.hasParameterSets)
         } else {
             frame.nal
         }

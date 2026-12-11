@@ -136,6 +136,92 @@ class VideoPacketizer(
      *   prepended onto the next keyframe (`FLAG_KEYFRAME | FLAG_CONFIG`) as one self-contained AU.
      * - Returns `null` if the payload is empty or exceeds [VideoFrame.MAX_FRAME_BYTES].
      */
+    /**
+     * Pre-computed packet layout for the in-place encode path.
+     *
+     * [payloadOffset] is where the caller must write exactly `nalSize` bytes; everything before
+     * it (30-byte header, prepended codec config, Annex-B start code) is already written.
+     */
+    class PacketSlot internal constructor(
+        val packet: ByteArray,
+        val payloadOffset: Int,
+    ) {
+        val capacity: Int get() = packet.size - payloadOffset
+    }
+
+    /**
+     * Phase 1 of the in-place packetizer: reserves the packet, writes header + codec config +
+     * start code, and leaves the NAL payload region untouched so the caller can copy MediaCodec
+     * output straight into [PacketSlot.packet] at [PacketSlot.payloadOffset].
+     *
+     * This removes the intermediate `ByteArray` and the second full-payload `arraycopy` that the
+     * classic [packetize] path pays per frame.
+     *
+     * Returns null — without touching `seq` or the last-frame state — when the frame cannot fit.
+     *
+     * @param hasStartCode whether the source NAL buffer already begins with an Annex-B start code.
+     * @param firstNalHeaderByte the leading byte of the first NAL unit (the byte after the start
+     *   code), used to detect inline parameter sets without re-reading the buffer.
+     */
+    @Synchronized
+    fun preparePacket(
+        nalSize: Int,
+        width: Int,
+        height: Int,
+        screen: Int,
+        ptsUs: ULong,
+        isKeyframe: Boolean,
+        hasStartCode: Boolean,
+        firstNalHeaderByte: Int,
+    ): PacketSlot? {
+        if (nalSize <= 0) return null
+
+        val prefixLen = if (hasStartCode) 0 else ANNEX_B_START_CODE.size
+        val hasInlineConfig = startsWithParameterSet(firstNalHeaderByte, codecId, hasStartCode)
+        val configToPrepend = if (isKeyframe && !hasInlineConfig) cachedConfig else null
+        val configLen = configToPrepend?.size ?: 0
+
+        val totalLen = VideoFrame.HEADER_SIZE + configLen + prefixLen + nalSize
+        if (totalLen > VideoFrame.MAX_FRAME_BYTES) return null
+
+        val hasConfigFlag = hasInlineConfig || configToPrepend != null
+        val screenChanged = lastWidth != width || lastHeight != height || lastScreen != screen
+        val flags = VideoFrame.buildFlags(
+            keyframe = isKeyframe,
+            config = hasConfigFlag,
+            screenChanged = screenChanged,
+            codecId = codecId,
+            bt709 = bt709,
+            fullRange = fullRange,
+        )
+
+        val packet = ByteArray(totalLen)
+        VideoFrameHeader(
+            sessionId = sessionId,
+            seq = seq,
+            flags = flags,
+            screen = screen,
+            width = width,
+            height = height,
+            ptsUs = ptsUs,
+        ).writeTo(packet, 0)
+        seq += 1UL
+        lastWidth = width
+        lastHeight = height
+        lastScreen = screen
+
+        var offset = VideoFrame.HEADER_SIZE
+        if (configToPrepend != null) {
+            System.arraycopy(configToPrepend, 0, packet, offset, configToPrepend.size)
+            offset += configToPrepend.size
+        }
+        if (prefixLen > 0) {
+            System.arraycopy(ANNEX_B_START_CODE, 0, packet, offset, prefixLen)
+            offset += prefixLen
+        }
+        return PacketSlot(packet, offset)
+    }
+
     @Synchronized
     fun packetize(
         nalBytes: ByteArray,
@@ -153,53 +239,33 @@ class VideoPacketizer(
             return null
         }
 
-        val normalizedNal = ensureAnnexBPrefix(nalBytes)
-        val hasInlineConfig = startsWithParameterSet(normalizedNal, codecId)
-        val configToPrepend = if (isKeyframe && !hasInlineConfig) cachedConfig else null
-
-        val payloadLen = (configToPrepend?.size ?: 0) + normalizedNal.size
-        val totalLen = VideoFrame.HEADER_SIZE + payloadLen
-        if (totalLen > VideoFrame.MAX_FRAME_BYTES) {
-            return null
+        // Copy MediaCodec output straight into the outgoing packet. The old path first
+        // materialised an Annex-B-prefixed copy and then copied that copy again into the
+        // packet, i.e. every frame paid two full-payload copies plus one throwaway
+        // allocation. Here the payload is written exactly once.
+        val hasPrefix = hasAnnexBStartCode(nalBytes)
+        val headerIdx = when {
+            hasPrefix && nalBytes.size >= 5 &&
+                nalBytes[0] == 0.toByte() && nalBytes[1] == 0.toByte() &&
+                nalBytes[2] == 0.toByte() && nalBytes[3] == 1.toByte() -> 4
+            hasPrefix -> 3
+            else -> 0
         }
+        val firstByte = if (nalBytes.size > headerIdx) nalBytes[headerIdx].toInt() and 0xFF else -1
 
-        val hasConfigFlag = hasInlineConfig || configToPrepend != null
-        val screenChanged = lastWidth != width || lastHeight != height || lastScreen != screen
-
-        val flags = VideoFrame.buildFlags(
-            keyframe = isKeyframe,
-            config = hasConfigFlag,
-            screenChanged = screenChanged,
-            codecId = codecId,
-            bt709 = bt709,
-            fullRange = fullRange,
-        )
-
-        val frameSeq = seq
-        seq += 1UL
-        lastWidth = width
-        lastHeight = height
-        lastScreen = screen
-
-        val packet = ByteArray(totalLen)
-        val header = VideoFrameHeader(
-            sessionId = sessionId,
-            seq = frameSeq,
-            flags = flags,
-            screen = screen,
+        val slot = preparePacket(
+            nalSize = nalBytes.size,
             width = width,
             height = height,
+            screen = screen,
             ptsUs = ptsUs,
-        )
-        header.writeTo(packet, 0)
+            isKeyframe = isKeyframe,
+            hasStartCode = hasPrefix,
+            firstNalHeaderByte = firstByte,
+        ) ?: return null
 
-        var offset = VideoFrame.HEADER_SIZE
-        if (configToPrepend != null) {
-            System.arraycopy(configToPrepend, 0, packet, offset, configToPrepend.size)
-            offset += configToPrepend.size
-        }
-        System.arraycopy(normalizedNal, 0, packet, offset, normalizedNal.size)
-        return packet
+        System.arraycopy(nalBytes, 0, slot.packet, slot.payloadOffset, nalBytes.size)
+        return slot.packet
     }
 
     companion object {
@@ -238,8 +304,16 @@ class VideoPacketizer(
         /**
          * Inspects the leading Annex-B NAL unit to detect whether parameter sets
          * (H.264 SPS=7 / PPS=8, HEVC VPS=32 / SPS=33 / PPS=34) are already inline.
+         *
+         * @param hasStartCode pass the caller's already-computed [hasAnnexBStartCode] result;
+         *   when false there is nothing to inspect and the check short-circuits.
          */
-        fun startsWithParameterSet(annexB: ByteArray, codecId: Int): Boolean {
+        fun startsWithParameterSet(
+            annexB: ByteArray,
+            codecId: Int,
+            hasStartCode: Boolean = hasAnnexBStartCode(annexB),
+        ): Boolean {
+            if (!hasStartCode) return false
             val headerIdx = when {
                 annexB.size >= 5 &&
                     annexB[0] == 0.toByte() &&
@@ -252,14 +326,27 @@ class VideoPacketizer(
                     annexB[2] == 1.toByte() -> 3
                 else -> return false
             }
-            val firstNalByte = annexB[headerIdx].toInt() and 0xFF
+            if (headerIdx >= annexB.size) return false
+            return startsWithParameterSet(annexB[headerIdx].toInt() and 0xFF, codecId, true)
+        }
+
+        /**
+         * Classifies an already-extracted leading NAL header byte, so callers that scanned the
+         * start code themselves do not pay for a second scan.
+         */
+        fun startsWithParameterSet(
+            firstNalHeaderByte: Int,
+            codecId: Int,
+            hasStartCode: Boolean,
+        ): Boolean {
+            if (!hasStartCode || firstNalHeaderByte < 0) return false
             return when (codecId) {
                 VideoFrame.CODEC_HEVC -> {
-                    val nalType = (firstNalByte ushr 1) and 0x3F
+                    val nalType = (firstNalHeaderByte ushr 1) and 0x3F
                     nalType == 32 || nalType == 33 || nalType == 34
                 }
                 else -> {
-                    val nalType = firstNalByte and 0x1F
+                    val nalType = firstNalHeaderByte and 0x1F
                     nalType == 7 || nalType == 8
                 }
             }

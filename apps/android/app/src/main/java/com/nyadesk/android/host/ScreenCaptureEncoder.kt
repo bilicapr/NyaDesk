@@ -564,22 +564,63 @@ class ScreenCaptureEncoder(
         outputBuffer.position(info.offset)
         outputBuffer.limit(info.offset + info.size)
 
-        val payload = ByteArray(info.size)
-        outputBuffer.get(payload)
-
         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
         val isKeyframe = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
-        val ptsUs = computeMonotonicPtsUs(info.presentationTimeUs)
-        return packetizer.packetize(
-            nalBytes = payload,
+        if (isConfig) {
+            // Codec config is consumed internally and never reaches the wire, so the extra
+            // copy here is unavoidable and rare (once per format change).
+            val payload = ByteArray(info.size)
+            outputBuffer.get(payload)
+            packetizer.packetize(
+                nalBytes = payload,
+                width = frameWidth,
+                height = frameHeight,
+                screen = config.screen,
+                ptsUs = 0uL,
+                isKeyframe = isKeyframe,
+                isCodecConfig = true,
+            )
+            return null
+        }
+
+        // Read the Annex-B prefix state and first NAL header byte straight from the codec
+        // buffer, then let the packetizer reserve the exact packet layout. The payload is
+        // copied once — from the codec buffer into the outgoing packet — instead of being
+        // staged into an intermediate ByteArray and copied a second time.
+        val available = outputBuffer.remaining()
+        val b0 = if (available >= 1) outputBuffer.get(info.offset) else 0.toByte()
+        val hasStartCode3 = available >= 3 &&
+            b0 == 0.toByte() &&
+            outputBuffer.get(info.offset + 1) == 0.toByte() &&
+            outputBuffer.get(info.offset + 2) == 1.toByte()
+        val hasStartCode4 = hasStartCode3 &&
+            available >= 4 &&
+            outputBuffer.get(info.offset + 3) == 1.toByte()
+        val hasStartCode = hasStartCode4 || hasStartCode3
+        val headerOffset = info.offset + if (hasStartCode4) 4 else if (hasStartCode3) 3 else 0
+        val firstHeaderByte = if (headerOffset < info.offset + available) {
+            outputBuffer.get(headerOffset).toInt() and 0xFF
+        } else {
+            -1
+        }
+
+        val ptsUs = computeMonotonicPtsUs(info.presentationTimeUs).toULong()
+        val slot = packetizer.preparePacket(
+            nalSize = available,
             width = frameWidth,
             height = frameHeight,
             screen = config.screen,
-            ptsUs = ptsUs.toULong(),
+            ptsUs = ptsUs,
             isKeyframe = isKeyframe,
-            isCodecConfig = isConfig,
-        )
+            hasStartCode = hasStartCode,
+            firstNalHeaderByte = firstHeaderByte,
+        ) ?: return null
+
+        outputBuffer.position(info.offset)
+        outputBuffer.limit(info.offset + available)
+        outputBuffer.get(slot.packet, slot.payloadOffset, available)
+        return slot.packet
     }
 
     private fun computeMonotonicPtsUs(codecPtsUs: Long): Long {
