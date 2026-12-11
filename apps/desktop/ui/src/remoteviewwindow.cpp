@@ -155,21 +155,20 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         requestMonitorList();
     });
 
+    // Status widgets live at the right end of the title bar next to 控制中心, so
+    // the left side stays for the peer name and the screen tabs.
     m_signalBars = new QLabel(leftBar);
     m_signalBars->setFixedSize(16, 16);
     m_signalBars->setAlignment(Qt::AlignCenter);
     m_signalBars->setStyleSheet(QStringLiteral("background:transparent;"));
-    leftRow->addWidget(m_signalBars);
     updateSignalIndicator();
 
     m_perfPill = new QLabel(QStringLiteral("--ms · 0fps"), leftBar);
     m_perfPill->setObjectName(QStringLiteral("remotePerfPill"));
     I18n::bind(m_perfPill, &QWidget::setToolTip, QT_TRANSLATE_NOOP("NyaDesk", "实时延迟与解码帧率"));
-    leftRow->addWidget(m_perfPill);
 
     m_duration = new QLabel(QStringLiteral("00:00:00"), leftBar);
     m_duration->setObjectName(QStringLiteral("remoteDuration"));
-    leftRow->addWidget(m_duration);
 
     installTitleBar(leftBar);
     if (auto *tb = findChild<QWidget *>(QStringLiteral("titleBar")))
@@ -198,6 +197,9 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     connect(m_controlCenterButton, &QPushButton::clicked, this, [this] {
         openControlCenter(m_controlCenterButton);
     });
+    addTitleAction(m_signalBars);
+    addTitleAction(m_perfPill);
+    addTitleAction(m_duration);
     addTitleAction(m_controlCenterButton);
 
     // --- Control Center Cascading Menu ---

@@ -5,11 +5,16 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <exception>
+#include <thread>
 
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QColor>
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -31,6 +36,7 @@
 // dbghelp.h depends on the Windows base types, so windows.h goes first.
 #include <windows.h>
 #include <dbghelp.h>
+#include <psapi.h>
 #endif
 
 namespace {
@@ -66,6 +72,35 @@ QString escapeHtml(const QString &s) {
     return out;
 }
 
+struct ProcessHealth {
+    quint64 rssBytes = 0;
+    quint32 handles = 0;
+};
+
+// Sampled for the black-box heartbeat, so a leak shows up as a rising number
+// across the last few records instead of "it died and we have no idea why".
+ProcessHealth sampleProcessHealth() {
+    ProcessHealth health;
+#ifdef Q_OS_WIN
+    DWORD handles = 0;
+    if (GetProcessHandleCount(GetCurrentProcess(), &handles))
+        health.handles = handles;
+    // K32GetProcessMemoryInfo is exported from kernel32 since Windows 7;
+    // resolving it dynamically keeps psapi.lib out of the link line.
+    using GetProcessMemoryInfoFn = BOOL(WINAPI *)(HANDLE, PROCESS_MEMORY_COUNTERS *, DWORD);
+    static GetProcessMemoryInfoFn memoryInfo = [] {
+        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+        return kernel ? reinterpret_cast<GetProcessMemoryInfoFn>(
+                            reinterpret_cast<void *>(GetProcAddress(kernel, "K32GetProcessMemoryInfo")))
+                      : nullptr;
+    }();
+    PROCESS_MEMORY_COUNTERS counters{};
+    if (memoryInfo && memoryInfo(GetCurrentProcess(), &counters, sizeof(counters)))
+        health.rssBytes = counters.WorkingSetSize;
+#endif
+    return health;
+}
+
 } // namespace
 
 QString DebugEntry::formatted() const {
@@ -93,6 +128,73 @@ QString DebugLog::logDirectory() {
 
 #ifdef Q_OS_WIN
 namespace {
+
+QString moduleForAddress(quintptr address) {
+    HMODULE moduleHandle = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &moduleHandle) &&
+        moduleHandle) {
+        wchar_t modulePath[MAX_PATH] = {};
+        if (GetModuleFileNameW(moduleHandle, modulePath, MAX_PATH)) {
+            return QString::fromWCharArray(modulePath) +
+                   QStringLiteral("+0x%1")
+                       .arg(address - reinterpret_cast<quintptr>(moduleHandle), 0, 16);
+        }
+    }
+    return QStringLiteral("unknown");
+}
+
+QString currentStackText(int maxFrames) {
+    void *frames[64] = {};
+    const int wanted = qBound(1, maxFrames, 64);
+    const USHORT count = CaptureStackBackTrace(0, static_cast<DWORD>(wanted), frames, nullptr);
+    QString text;
+    for (USHORT i = 0; i < count; ++i) {
+        const quintptr frame = reinterpret_cast<quintptr>(frames[i]);
+        text += QStringLiteral("#%1 0x%2 %3\n")
+                    .arg(i, 2)
+                    .arg(frame, 0, 16)
+                    .arg(moduleForAddress(frame));
+    }
+    if (text.isEmpty())
+        text = QStringLiteral("(no frames)\n");
+    return text;
+}
+
+QString readHeartbeatText() {
+    QFile file(DebugLog::heartbeatPath());
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text))
+        return QString();
+    return QString::fromUtf8(file.readAll());
+}
+
+// Written before the minidump: a plain text file the user can open and paste
+// back, which needs no debugger and no symbols to be useful.
+void writeCrashTextReport(const QString &title, const QString &detail) {
+    const QString dir = DebugLog::logDirectory();
+    QDir().mkpath(dir);
+    const QString path = DebugLog::crashReportPath();
+    QString report;
+    report += QStringLiteral("NyaDesk crash report\n");
+    report += QStringLiteral("reason       : %1\n").arg(title);
+    report += QStringLiteral("time         : %1\n")
+                  .arg(QDateTime::currentDateTime().toString(
+                      QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")));
+    report += QStringLiteral("version      : %1\n").arg(QCoreApplication::applicationVersion());
+    report += QStringLiteral("exe          : %1\n").arg(QCoreApplication::applicationFilePath());
+    report += QStringLiteral("pid          : %1\n").arg(QCoreApplication::applicationPid());
+    report += QStringLiteral("thread       : %1\n").arg(GetCurrentThreadId());
+    if (!detail.isEmpty())
+        report += detail;
+    const QString heartbeat = readHeartbeatText();
+    report += QStringLiteral("\n--- black box (last heartbeat) ---\n");
+    report += heartbeat.isEmpty() ? QStringLiteral("(no heartbeat on disk)\n") : heartbeat;
+    QFile file(path);
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        file.write(report.toUtf8());
+}
+
 LONG WINAPI nyadeskCrashHandler(EXCEPTION_POINTERS *info) {
     static std::atomic<bool> handling{false};
     if (handling.exchange(true))
@@ -103,19 +205,15 @@ LONG WINAPI nyadeskCrashHandler(EXCEPTION_POINTERS *info) {
         reinterpret_cast<quintptr>(info->ExceptionRecord->ExceptionAddress);
     // Name the faulting module and its offset so a report can be symbolised
     // against the shipped PDB without a debugger attached.
-    QString module = QStringLiteral("unknown");
-    HMODULE moduleHandle = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(address), &moduleHandle) &&
-        moduleHandle) {
-        wchar_t modulePath[MAX_PATH] = {};
-        if (GetModuleFileNameW(moduleHandle, modulePath, MAX_PATH)) {
-            module = QString::fromWCharArray(modulePath);
-            module += QStringLiteral("+0x%1")
-                          .arg(address - reinterpret_cast<quintptr>(moduleHandle), 0, 16);
-        }
-    }
+    const QString module = moduleForAddress(address);
+    QString detail;
+    detail += QStringLiteral("exception    : 0x%1\n")
+                  .arg(static_cast<qulonglong>(info->ExceptionRecord->ExceptionCode), 8, 16,
+                       QLatin1Char('0'));
+    detail += QStringLiteral("address      : 0x%1\n").arg(address, 0, 16);
+    detail += QStringLiteral("module       : %1\n").arg(module);
+    detail += QStringLiteral("\n--- stack (innermost first) ---\n");
+    detail += currentStackText(48);
     // Minidump: enough to identify the crashing stack after the fact.
     const QString dir = DebugLog::logDirectory();
     QDir().mkpath(dir);
@@ -136,6 +234,7 @@ LONG WINAPI nyadeskCrashHandler(EXCEPTION_POINTERS *info) {
                           nullptr, nullptr);
         CloseHandle(dumpFile);
     }
+    writeCrashTextReport(QStringLiteral("unhandled exception"), detail);
     const QString message =
         QStringLiteral("Unhandled exception 0x%1 at 0x%2 (%3), dump: %4 (crash, process terminating)")
             .arg(static_cast<qulonglong>(info->ExceptionRecord->ExceptionCode),
@@ -145,13 +244,201 @@ LONG WINAPI nyadeskCrashHandler(EXCEPTION_POINTERS *info) {
     DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("ERR"), message);
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
+// A thrown exception nobody caught, a joinable thread destroyed, or an explicit
+// std::terminate all end the process without reaching the SEH filter above.
+[[noreturn]] void nyadeskTerminateHandler() {
+    static std::atomic<bool> handling{false};
+    if (!handling.exchange(true)) {
+        QString detail = QStringLiteral("note         : std::terminate called\n");
+        detail += QStringLiteral("\n--- stack (innermost first) ---\n");
+        detail += currentStackText(40);
+        writeCrashTextReport(QStringLiteral("std::terminate"), detail);
+        DebugLog::instance()->append(
+            QStringLiteral("UI"), QStringLiteral("ERR"),
+            QStringLiteral("std::terminate reached: crash report written, process aborting"));
+    }
+    std::abort();
+}
+
 } // namespace
 #endif
 
 void DebugLog::installCrashHandler() {
 #ifdef Q_OS_WIN
     SetUnhandledExceptionFilter(nyadeskCrashHandler);
+    std::set_terminate(nyadeskTerminateHandler);
 #endif
+}
+
+QString DebugLog::heartbeatPath() {
+    return QDir(logDirectory()).filePath(QStringLiteral("heartbeat.txt"));
+}
+
+QString DebugLog::crashReportPath(const QString &suffix) {
+    const QString stamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    const QString name =
+        suffix.isEmpty() ? QStringLiteral("crash-%1.txt").arg(stamp)
+                         : QStringLiteral("crash-%1-%2.txt").arg(stamp, suffix);
+    return QDir(logDirectory()).filePath(name);
+}
+
+void DebugLog::writeHeartbeatFile(const QString &text) {
+    const QString path = heartbeatPath();
+    QDir().mkpath(logDirectory());
+    const QString temp = path + QStringLiteral(".tmp");
+    QFile file(temp);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return;
+    const QByteArray bytes = text.toUtf8();
+    if (file.write(bytes) != bytes.size()) {
+        file.close();
+        QFile::remove(temp);
+        return;
+    }
+    file.close();
+    // Replace instead of rewrite: a crash mid-write then leaves the previous
+    // heartbeat intact rather than a truncated file.
+    QFile::remove(path);
+    QFile::rename(temp, path);
+}
+
+QString DebugLog::heartbeatTextLocked() const {
+    const ProcessHealth health = sampleProcessHealth();
+    QString text;
+    text += QStringLiteral("NyaDesk black box\n");
+    text += QStringLiteral("pid          : %1\n").arg(QCoreApplication::applicationPid());
+    text += QStringLiteral("exe          : %1\n").arg(QCoreApplication::applicationFilePath());
+    text += QStringLiteral("version      : %1\n").arg(QCoreApplication::applicationVersion());
+    text += QStringLiteral("started      : %1\n").arg(m_sessionStartStamp);
+    text += QStringLiteral("updated      : %1\n")
+                .arg(QDateTime::currentDateTime().toString(
+                    QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")));
+    text += QStringLiteral("working set  : %1 MB\n")
+                .arg(health.rssBytes / (1024.0 * 1024.0), 0, 'f', 1);
+    text += QStringLiteral("handles      : %1\n").arg(health.handles);
+    text += QStringLiteral("log file     : %1\n").arg(m_logFilePath);
+    if (!m_uiPerf.isEmpty() || !m_hostPerf.isEmpty()) {
+        text += QStringLiteral("sessions     : %1\n")
+                    .arg(qMax(m_uiPerf.size(), m_hostPerf.size()));
+        for (auto it = m_uiPerf.constBegin(); it != m_uiPerf.constEnd(); ++it) {
+            const UiPerfSnapshot &ui = it.value();
+            const HostPerfSnapshot host = m_hostPerf.value(it.key());
+            text += QStringLiteral("  %1 ui rxfps=%2 decfps=%3 loss=%4%% kbps=%5 decode=%6/%7ms q=%8 codec=%9 %10\n")
+                        .arg(it.key())
+                        .arg(ui.rxFps, 0, 'f', 1)
+                        .arg(ui.decFps, 0, 'f', 1)
+                        .arg(ui.lossPct, 0, 'f', 1)
+                        .arg(ui.kbps, 0, 'f', 0)
+                        .arg(ui.decAvgMs, 0, 'f', 1)
+                        .arg(ui.decMaxMs, 0, 'f', 1)
+                        .arg(ui.queueLen)
+                        .arg(ui.codec, ui.resolution);
+            text += QStringLiteral("  %1 host capfps=%2 encfps=%3 %4x%5 txkbps=%6 abr=%7 q=%8 ipc=%9/%10ms\n")
+                        .arg(it.key())
+                        .arg(host.capFps, 0, 'f', 1)
+                        .arg(host.encFps, 0, 'f', 1)
+                        .arg(host.width)
+                        .arg(host.height)
+                        .arg(host.txKbps, 0, 'f', 0)
+                        .arg(host.abrKbps)
+                        .arg(host.qPending)
+                        .arg(host.ipcAvgMs, 0, 'f', 1)
+                        .arg(host.ipcMaxMs, 0, 'f', 1);
+        }
+    }
+    text += QStringLiteral("--- log tail (newest last) ---\n");
+    const int total = static_cast<int>(m_entries.size());
+    for (int i = qMax(0, total - 120); i < total; ++i) {
+        const DebugEntry &entry = m_entries[static_cast<size_t>(i)];
+        QString message = entry.message;
+        message.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        if (message.size() > 240)
+            message = message.left(240) + QStringLiteral("...");
+        text += QStringLiteral("[%1] [%2] [%3] %4\n")
+                    .arg(entry.time, entry.source, entry.level, message);
+    }
+    return text;
+}
+
+void DebugLog::runBlackBox() {
+    while (!m_blackBoxStop.load()) {
+        // Compose under the lock, write outside it: the UI thread appends a log
+        // line per video frame and must never wait on the disk.
+        QString text;
+        {
+            QMutexLocker locker(&m_mutex);
+            text = heartbeatTextLocked();
+        }
+        writeHeartbeatFile(text);
+        std::unique_lock<std::mutex> guard(m_blackBoxWaitMutex);
+        m_blackBoxWait.wait_for(guard, std::chrono::seconds(2),
+                                [this] { return m_blackBoxStop.load(); });
+    }
+}
+
+void DebugLog::startCrashBlackBox() {
+    if (m_blackBoxStarted)
+        return;
+    m_blackBoxStarted = true;
+    m_sessionStartStamp =
+        QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    const QString dir = logDirectory();
+    QDir().mkpath(dir);
+    // A heartbeat left on disk means the previous process died without running
+    // its shutdown path: that is the crash evidence, report it immediately.
+    const QString previous = heartbeatPath();
+    if (QFile::exists(previous)) {
+        QString text;
+        QFile file(previous);
+        if (file.open(QIODevice::ReadOnly | QIODevice::Text))
+            text = QString::fromUtf8(file.readAll());
+        file.close();
+        const QString archive =
+            QDir(dir).filePath(QStringLiteral("previous-session-%1.txt")
+                                   .arg(QDateTime::currentDateTime().toString(
+                                       QStringLiteral("yyyyMMdd-HHmmss"))));
+        QFile copy(archive);
+        if (copy.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            copy.write(text.toUtf8());
+        copy.close();
+        append(QStringLiteral("UI"), QStringLiteral("WARN"),
+               QStringLiteral("上次运行没有正常结束，黑匣子现场已保存到 %1").arg(archive));
+        const QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        for (int i = qMax(0, lines.size() - 4); i < lines.size(); ++i)
+            append(QStringLiteral("UI"), QStringLiteral("WARN"),
+                   QStringLiteral("上次末行: %1").arg(lines.at(i).left(200)));
+        const QDir logs(dir);
+        const QStringList stale =
+            logs.entryList({QStringLiteral("previous-session-*.txt")}, QDir::Files, QDir::Time);
+        for (int i = 5; i < stale.size(); ++i)
+            QFile::remove(logs.filePath(stale.at(i)));
+        QFile::remove(previous);
+    }
+    QString initial;
+    {
+        QMutexLocker locker(&m_mutex);
+        initial = heartbeatTextLocked();
+    }
+    writeHeartbeatFile(initial);
+    m_blackBoxStop.store(false);
+    m_blackBoxThread = std::thread([this] { runBlackBox(); });
+}
+
+void DebugLog::markCleanExit() {
+    if (m_blackBoxStarted) {
+        m_blackBoxStop.store(true);
+        {
+            std::lock_guard<std::mutex> guard(m_blackBoxWaitMutex);
+            m_blackBoxWait.notify_all();
+        }
+        if (m_blackBoxThread.joinable())
+            m_blackBoxThread.join();
+        m_blackBoxStarted = false;
+    }
+    // No heartbeat on disk tells the next start that this exit was clean.
+    QFile::remove(heartbeatPath());
 }
 
 void DebugLog::writeLogFileLocked(const DebugEntry &entry) {

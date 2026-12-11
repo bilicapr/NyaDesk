@@ -67,6 +67,10 @@ int main(int argc, char **argv) {
                                  QStringLiteral("NyaDesk v%1 started").arg(QStringLiteral(NYADESK_VERSION)));
     DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
                                  QStringLiteral("Logs: %1").arg(DebugLog::logDirectory()));
+    // Starts the heartbeat thread and reports a previous run that never shut
+    // down. Must run after the first lines are logged so the very first
+    // heartbeat already carries the startup context.
+    DebugLog::instance()->startCrashBlackBox();
     DebugLog::instance()->append(
         QStringLiteral("UI"), QStringLiteral("INFO"),
         QStringLiteral("System: %1 (%2), exe: %3")

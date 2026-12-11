@@ -57,19 +57,24 @@ func TestProbeSeesPeerProbeSentBeforeRoundStarted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// a.early[id] is a pointer in the map, so a missing key yields nil rather
+	// than an empty entry; read it through a guarded helper.
+	bufferedEarly := func() int {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if entry := a.early[id]; entry != nil {
+			return len(entry.srcs)
+		}
+		return 0
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		a.mu.Lock()
-		buffered := len(a.early[id].srcs)
-		a.mu.Unlock()
-		if buffered > 0 {
+		if bufferedEarly() > 0 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	a.mu.Lock()
-	buffered := len(a.early[id].srcs)
-	a.mu.Unlock()
+	buffered := bufferedEarly()
 	if buffered == 0 {
 		t.Fatal("peer probes were not remembered before the round started")
 	}

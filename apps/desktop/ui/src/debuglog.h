@@ -2,7 +2,11 @@
 
 #include "framelessdialog.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
+#include <thread>
 
 #include <QDateTime>
 #include <QJsonObject>
@@ -96,6 +100,17 @@ public:
     static QString logDirectory();
     static void showDialog(QWidget *parent = nullptr, const QString &sessionId = {});
 
+    // Crash black box. A crash is a single instant: by the time the process is
+    // gone the QMessageHandler path may never run, and a kill from outside (GPU
+    // driver reset, OOM, TerminateProcess) skips the SEH handler entirely. So a
+    // background thread keeps rewriting heartbeat.txt with the log tail and the
+    // process health every couple of seconds; startCrashBlackBox() reports a
+    // previous run that never reached markCleanExit().
+    void startCrashBlackBox();
+    void markCleanExit();
+    static QString heartbeatPath();
+    static QString crashReportPath(const QString &suffix = {});
+
     void append(const QString &source, const QString &level, const QString &message);
     void appendProcessOutput(const QString &source, const QByteArray &chunk);
     void updateUiPerf(const QString &sessionId, const UiPerfSnapshot &snap);
@@ -124,6 +139,11 @@ private:
     void writeLogFileLocked(const DebugEntry &entry);
     bool openLogFileLocked();
     void pruneLogFilesLocked();
+    // Called with m_mutex held: renders the tail of the log plus the live
+    // counters a crash report needs.
+    QString heartbeatTextLocked() const;
+    void runBlackBox();
+    static void writeHeartbeatFile(const QString &text);
 
     mutable QMutex m_mutex;
     std::deque<DebugEntry> m_entries;
@@ -135,6 +155,12 @@ private:
     QFile *m_logFile = nullptr;
     QString m_logFilePath;
     qint64 m_logFileSize = 0;
+    QString m_sessionStartStamp;
+    std::thread m_blackBoxThread;
+    std::atomic<bool> m_blackBoxStop{false};
+    bool m_blackBoxStarted = false;
+    std::mutex m_blackBoxWaitMutex;
+    std::condition_variable m_blackBoxWait;
 };
 
 class DebugDialog : public FramelessDialog {

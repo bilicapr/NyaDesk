@@ -283,6 +283,9 @@ MainWindow::MainWindow(QWidget *parent) : FramelessWindow(parent) {
         stopDaemonProcesses();
         DebugLog::instance()->append(QStringLiteral("UI"), QStringLiteral("INFO"),
                                      QStringLiteral("aboutToQuit: helpers stopped"));
+        // Clears the black-box heartbeat; a leftover one is what tells the next
+        // launch that this process died instead of exiting.
+        DebugLog::instance()->markCleanExit();
     });
     // 远程协助剪贴板识别：自动检测形如「设备 ID：xxx / 配对码：xxx」的分享文案。
     if (QClipboard *clip = QGuiApplication::clipboard()) {
