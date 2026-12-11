@@ -160,7 +160,10 @@ void RemoteView::clear() {
         m_activeFrame.reset();
         m_frameDirty = false;
     }
-    m_sourceSize = QSize();
+    if (m_sourceSize.isValid()) {
+        m_sourceSize = QSize();
+        emit sourceSizeChanged(m_sourceSize);
+    }
     if (m_waitingLabel)
         m_waitingLabel->show();
     update();

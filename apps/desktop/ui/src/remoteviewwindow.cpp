@@ -20,12 +20,14 @@
 #include <QMouseEvent>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScreen>
 #include <QSettings>
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QTabBar>
 #include <QVBoxLayout>
 
+#include "androidnavrail.h"
 #include "debuglog.h"
 #include "icons.h"
 #include "netclient.h"
@@ -210,34 +212,14 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
     });
     addTitleAction(m_muteButton);
 
-    // Android navigation keys; the group is hidden unless the peer reports Android.
-    m_androidNav = new QWidget(this);
-    auto *navRow = new QHBoxLayout(m_androidNav);
-    navRow->setContentsMargins(0, 0, 0, 0);
-    navRow->setSpacing(4);
-    auto addNavButton = [this, navRow](const char *textSource, const char *tipSource,
-                                       const QList<quint16> &codes) {
-        auto *btn = I18n::make<QPushButton>(textSource, m_androidNav);
-        btn->setObjectName(QStringLiteral("controlCenterBtn"));
-        btn->setFixedHeight(28);
-        btn->setFocusPolicy(Qt::NoFocus);
-        btn->setCursor(Qt::PointingHandCursor);
-        I18n::bind(btn, &QWidget::setToolTip, tipSource);
-        connect(btn, &QPushButton::clicked, this, [this, codes] { sendAndroidNavKeys(codes); });
-        navRow->addWidget(btn);
-        return btn;
-    };
-    m_androidBackBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "返回"),
-                                    QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 返回键 (Esc)"),
-                                    {0x29});
-    m_androidHomeBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "主页"),
-                                    QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 主页键 (Home)"),
-                                    {0x4A});
-    m_androidRecentsBtn = addNavButton(QT_TRANSLATE_NOOP("NyaDesk", "最近任务"),
-                                       QT_TRANSLATE_NOOP("NyaDesk", "发送 Android 最近任务键 (Alt+Tab)"),
-                                       {0xE2, 0x2B});
-    m_androidNav->hide();
-    addTitleAction(m_androidNav);
+    // Floating Android navigation rail (scrcpy style); hidden unless the peer
+    // reports Android and the first frame is ready.
+    m_androidRail = new AndroidNavRail(m_view);
+    m_androidRail->hide();
+    connect(m_androidRail, &AndroidNavRail::navKeysRequested, this,
+            &RemoteViewWindow::sendAndroidNavKeys);
+    connect(m_androidRail, &AndroidNavRail::fullscreenRequested, this,
+            &RemoteViewWindow::toggleFullscreen);
 
     m_debugButton = I18n::make<QPushButton>(QT_TRANSLATE_NOOP("NyaDesk", "调试"), this);
     m_debugButton->setObjectName(QStringLiteral("controlCenterBtn"));
@@ -304,6 +286,7 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
             [this](RemoteView::ScaleMode mode) {
                 m_state.scaleMode = mode;
                 m_view->setScaleMode(mode);
+                positionAndroidRail();
                 m_menu->setState(m_state);
                 showToast(mode == RemoteView::ScaleMode::Fit ? I18n::tr("窗口：自适应")
                                                              : I18n::tr("窗口：实际大小 1:1"));
@@ -573,12 +556,19 @@ RemoteViewWindow::RemoteViewWindow(NetClient *net, const QString &sessionId,
         m_renderedScreen = index;
         m_frameReady = true;
         updateAndroidNav();
+        positionAndroidRail();
         if (m_requestedScreen >= 0 && m_requestedScreen != index)
             return;
         m_requestedScreen = -1;
         m_screenSwitchTimer.stop();
         updateSelectedScreen(index);
     });
+    connect(m_view, &RemoteView::sourceSizeChanged, this, [this](const QSize &size) {
+        m_frameReady = size.isValid() && !size.isEmpty() && !m_sessionEnded;
+        updateAndroidNav();
+        applyAndroidWindowOrientation(size);
+        positionAndroidRail();
+    }, Qt::QueuedConnection);
     connect(m_view, &RemoteView::idrRecoveryNeeded, this, [this] {
         sendControl(QJsonObject{{QStringLiteral("action"), QStringLiteral("force_idr")}});
     });
@@ -823,6 +813,7 @@ void RemoteViewWindow::notifyRemoteDisconnected(const QString &reason) {
     m_sessionEnded = true;
     m_peerPlatform.clear();
     m_frameReady = false;
+    resetAndroidWindowOrientation();
     m_state.hostControlGranted = false;
     m_state.hostControlAllowed = false;
     m_menu->setState(m_state);
@@ -1037,26 +1028,96 @@ void RemoteViewWindow::setPeerPlatform(const QString &platform) {
     if (name == m_peerPlatform)
         return;
     m_peerPlatform = name;
+    resetAndroidWindowOrientation();
     updateAndroidNav();
+    applyAndroidWindowOrientation(m_view->sourceSize());
 }
 
 void RemoteViewWindow::updateAndroidNav() {
-    if (!m_androidNav)
-        return;
     const bool android =
         m_peerPlatform.compare(QStringLiteral("Android"), Qt::CaseInsensitive) == 0;
-    const bool enabled = android && !m_sessionEnded && hasEffectiveControl() && m_frameReady;
     m_state.peerAndroid = android;
     m_state.videoReady = m_frameReady;
     if (m_menu)
         m_menu->setState(m_state);
-    m_androidNav->setVisible(android);
-    // Navigation keys are sent as complete press+release pairs, so disabling
-    // the buttons never leaves a key stuck on the controlled side.
-    for (QPushButton *btn : {m_androidBackBtn, m_androidHomeBtn, m_androidRecentsBtn}) {
-        if (btn)
-            btn->setEnabled(enabled);
+    if (!m_androidRail)
+        return;
+    const bool show = android && !m_sessionEnded && m_frameReady;
+    m_androidRail->setControlEnabled(hasEffectiveControl());
+    m_androidRail->setFullscreen(m_state.fullscreen);
+    m_androidRail->setVisible(show);
+    if (show) {
+        positionAndroidRail();
+        m_androidRail->raise();
     }
+}
+
+void RemoteViewWindow::positionAndroidRail() {
+    if (!m_androidRail || !m_view)
+        return;
+    m_androidRail->placeIn(m_view->videoRect());
+}
+
+void RemoteViewWindow::resetAndroidWindowOrientation() {
+    m_appliedOrientation = AppliedOrientation::None;
+}
+
+void RemoteViewWindow::applyAndroidWindowOrientation(const QSize &sourceSize) {
+    if (m_sessionEnded || sourceSize.isEmpty() || !sourceSize.isValid())
+        return;
+    if (m_peerPlatform.compare(QStringLiteral("Android"), Qt::CaseInsensitive) != 0)
+        return;
+    // Fullscreen and the mini window own their geometry; re-evaluate on exit.
+    if (m_state.fullscreen || m_state.miniWindow)
+        return;
+
+    const bool portrait = sourceSize.height() > sourceSize.width();
+    const AppliedOrientation desired =
+        portrait ? AppliedOrientation::Portrait : AppliedOrientation::Landscape;
+    // Only react to an actual orientation change (or the first frame), so a
+    // window resized by hand is never repeatedly overridden.
+    if (m_appliedOrientation == desired)
+        return;
+
+    const QScreen *targetScreen = screen();
+    if (!targetScreen)
+        targetScreen = QGuiApplication::primaryScreen();
+    const QRect avail = targetScreen ? targetScreen->availableGeometry()
+                                     : QRect(0, 0, 1920, 1080);
+
+    int targetWidth = 0;
+    int videoHeight = 0;
+    // resize() sizes the client area; keep room for the 40px title bar so the
+    // video itself, not the decorated window, matches the source ratio.
+    constexpr int kTitleBarHeight = 40;
+    if (portrait) {
+        videoHeight = qRound(avail.height() * 0.85);
+        targetWidth = qRound(videoHeight * double(sourceSize.width()) / double(sourceSize.height()));
+        targetWidth = qMax(300, targetWidth);
+        if (targetWidth > qRound(avail.width() * 0.9)) {
+            targetWidth = qRound(avail.width() * 0.9);
+            videoHeight =
+                qRound(targetWidth * double(sourceSize.height()) / double(sourceSize.width()));
+        }
+    } else {
+        videoHeight = qMin(qRound(avail.height() * 0.8), 860);
+        targetWidth = qRound(videoHeight * double(sourceSize.width()) / double(sourceSize.height()));
+        targetWidth = qMax(640, targetWidth);
+        if (targetWidth > qRound(avail.width() * 0.9)) {
+            targetWidth = qRound(avail.width() * 0.9);
+            videoHeight =
+                qRound(targetWidth * double(sourceSize.height()) / double(sourceSize.width()));
+        }
+    }
+
+    resize(targetWidth, videoHeight + kTitleBarHeight);
+    const QRect frame = frameGeometry();
+    if (avail.isValid() && !avail.contains(frame)) {
+        move(avail.x() + qMax(0, (avail.width() - frame.width()) / 2),
+             avail.y() + qMax(0, (avail.height() - frame.height()) / 2));
+    }
+    m_appliedOrientation = desired;
+    positionAndroidRail();
 }
 
 void RemoteViewWindow::sendAndroidNavKeys(const QList<quint16> &codes) {
@@ -1088,6 +1149,12 @@ void RemoteViewWindow::toggleFullscreen() {
     }
     m_menu->setState(m_state);
     updateFloatingBarVisibility();
+    if (m_androidRail) {
+        m_androidRail->setFullscreen(m_state.fullscreen);
+        positionAndroidRail();
+    }
+    if (!m_state.fullscreen)
+        applyAndroidWindowOrientation(m_view->sourceSize());
 }
 
 void RemoteViewWindow::toggleMiniWindow(bool enabled) {
@@ -1109,6 +1176,7 @@ void RemoteViewWindow::toggleMiniWindow(bool enabled) {
         show();
         if (m_normalGeometry.isValid())
             setGeometry(m_normalGeometry);
+        applyAndroidWindowOrientation(m_view->sourceSize());
         showToast(I18n::tr("已退出小窗模式"));
     }
     m_menu->setState(m_state);
@@ -1156,6 +1224,7 @@ void RemoteViewWindow::resizeEvent(QResizeEvent *event) {
     }
     if (m_disconnectBanner && m_disconnectBanner->isVisible())
         positionDisconnectBanner();
+    positionAndroidRail();
 }
 
 void RemoteViewWindow::requestDisconnect() {
@@ -1167,6 +1236,7 @@ void RemoteViewWindow::closeEvent(QCloseEvent *event) {
     m_view->setControlEnabled(false);
     m_peerPlatform.clear();
     m_frameReady = false;
+    resetAndroidWindowOrientation();
     updateAndroidNav();
     detachVideoSink();
     m_view->clear();

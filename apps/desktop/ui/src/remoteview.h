@@ -15,6 +15,7 @@
 #include <QOpenGLWidget>
 #include <QPointF>
 #include <QSet>
+#include <QSize>
 #include <QString>
 #include <QTimer>
 
@@ -100,6 +101,9 @@ public:
     double currentRenderFps() const { return m_renderFps; }
     int decodedCodecId() const { return m_codecId.load(std::memory_order_relaxed); }
     QSize sourceSize() const { return m_sourceSize; }
+    // The rectangle the video is actually drawn into (letterboxed when the
+    // aspect ratio differs), in widget coordinates.
+    QRect videoRect() const { return imageRect(); }
 
 public slots:
     // Legacy compatibility slot: payload = 30-byte frame header + Annex-B access unit.
@@ -113,6 +117,7 @@ signals:
     void viewOnlyShortcut();
     void toggleFloatBallShortcut();
     void screenChanged(int screenIndex);
+    void sourceSizeChanged(const QSize &size);
     void idrRecoveryNeeded();
     void screenshotSaved(const QString &filePath, bool ok);
 

@@ -511,7 +511,11 @@ void RemoteView::paintGL() {
     }
 
     if (frameToUpload) {
-        m_sourceSize = QSize(int(frameToUpload->width), int(frameToUpload->height));
+        const QSize frameSize(int(frameToUpload->width), int(frameToUpload->height));
+        if (frameSize != m_sourceSize) {
+            m_sourceSize = frameSize;
+            emit sourceSizeChanged(m_sourceSize);
+        }
         const int scr = int(frameToUpload->screen);
         if (scr != m_lastScreen) {
             m_lastScreen = scr;

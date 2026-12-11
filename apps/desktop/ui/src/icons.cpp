@@ -282,6 +282,22 @@ const QHash<QString, const char *> &svgBodies() {
         {QStringLiteral("chevron-right"),
          "<polyline points=\"9 18 15 12 9 6\"/>"},
 
+        {QStringLiteral("chevron-left"),
+         "<polyline points=\"15 18 9 12 15 6\"/>"},
+
+        {QStringLiteral("arrow-left"),
+         "<line x1=\"19\" y1=\"12\" x2=\"5\" y2=\"12\"/>"
+         "<polyline points=\"12 19 5 12 12 5\"/>"},
+
+        {QStringLiteral("home"),
+         "<path d=\"M3 10.5L12 3l9 7.5\"/>"
+         "<path d=\"M5 9.5V21h14V9.5\"/>"
+         "<path d=\"M10 21v-6h4v6\"/>"},
+
+        {QStringLiteral("recents"),
+         "<rect x=\"4\" y=\"5\" width=\"16\" height=\"14\" rx=\"2\"/>"
+         "<rect x=\"7\" y=\"8\" width=\"5\" height=\"8\" rx=\"1\"/>"},
+
         {QStringLiteral("dot"),
          "<circle cx=\"12\" cy=\"12\" r=\"5\" fill=\"currentColor\" stroke=\"none\"/>"},
 

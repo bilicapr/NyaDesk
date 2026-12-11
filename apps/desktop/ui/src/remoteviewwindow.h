@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QList>
 #include <QPointer>
+#include <QSize>
 #include <QString>
 #include <QTimer>
 
@@ -16,6 +17,7 @@
 
 class NetClient;
 class RemoteView;
+class AndroidNavRail;
 class QAction;
 class QLabel;
 class QPushButton;
@@ -66,6 +68,9 @@ private:
     bool hasEffectiveControl() const;
     void updateAndroidNav();
     void sendAndroidNavKeys(const QList<quint16> &codes);
+    void applyAndroidWindowOrientation(const QSize &sourceSize);
+    void positionAndroidRail();
+    void resetAndroidWindowOrientation();
     void sendClipboardSyncIntent();
     void setViewOnly(bool enabled);
     void revokeRemoteControl();
@@ -103,11 +108,8 @@ private:
     QAction *m_audioAction = nullptr;
     QPushButton *m_audioButton = nullptr;
     QPushButton *m_muteButton = nullptr;
-    // Android navigation keys, only visible for an Android peer.
-    QWidget *m_androidNav = nullptr;
-    QPushButton *m_androidBackBtn = nullptr;
-    QPushButton *m_androidHomeBtn = nullptr;
-    QPushButton *m_androidRecentsBtn = nullptr;
+    // Floating Android navigation rail, only visible for an Android peer.
+    AndroidNavRail *m_androidRail = nullptr;
     QPushButton *m_debugButton = nullptr;
     QPushButton *m_controlCenterButton = nullptr;
 
@@ -126,6 +128,8 @@ private:
     QString m_transport;
     QString m_sessionId;
     QString m_peerPlatform;
+    enum class AppliedOrientation { None, Portrait, Landscape };
+    AppliedOrientation m_appliedOrientation = AppliedOrientation::None;
     bool m_frameReady = false;
     QRect m_normalGeometry;
     QByteArray m_lastClipboardHash;

@@ -6,6 +6,8 @@ set(CMAKE_AUTORCC ON)
 add_executable(nyadesk-ui WIN32
     src/main.cpp
     src/appstyle.cpp
+    src/androidnavrail.cpp
+    src/androidnavrail.h
     src/approvalpopup.cpp
     src/approvalpopup.h
     src/audiooutput.cpp
