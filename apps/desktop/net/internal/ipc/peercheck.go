@@ -62,6 +62,13 @@ func allowedPeerExecutable(exe string) bool {
 		own = resolved
 	}
 	ownDir := filepath.Dir(own)
+	// The peer's image has to be resolved as well, not just the daemon's. macOS
+	// hands out /var/folders/... for temp and home paths while the canonical
+	// form is /private/var/folders/..., so resolving only one side made the
+	// comparison fail and locked the UI out of its own daemon on macOS.
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
 	dir := filepath.Dir(exe)
 	name := strings.ToLower(filepath.Base(exe))
 	name = strings.TrimSuffix(name, ".exe")

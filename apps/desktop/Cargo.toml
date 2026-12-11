@@ -3,7 +3,7 @@ resolver = "3"
 members = ["core", "host"]
 
 [workspace.package]
-version = "0.2.74"
+version = "0.2.75"
 edition = "2024"
 rust-version = "1.89"
 
