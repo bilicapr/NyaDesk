@@ -46,6 +46,10 @@ struct SessionNetFeedback {
     dropped: u64,
     #[serde(default)]
     congested: bool,
+    /// "relay" when the session rides the Cloudflare relay. Absent on older
+    /// `nyadesk-net` builds, which keeps the pre-existing LAN thresholds.
+    #[serde(default)]
+    transport: String,
 }
 
 pub(super) struct CaptureWorker {
@@ -186,6 +190,7 @@ impl Host<'_> {
                     video_queue_len: fb.video_queue_len,
                     dropped: fb.dropped,
                     congested: fb.congested,
+                    relayed: fb.transport == "relay",
                     seq: session.net_feedback_seq,
                 });
         }

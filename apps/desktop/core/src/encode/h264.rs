@@ -5,8 +5,9 @@ use openh264::encoder::{
     VuiConfig,
 };
 use openh264::formats::YUVSource;
-use openh264::{OpenH264API, Timestamp, nal_units};
+use openh264::{OpenH264API, Timestamp};
 
+use super::nal;
 use crate::frame::{ColorRange, ColorSpace, Frame, FrameData};
 
 pub const MAX_WIDTH: u32 = 3840;
@@ -367,7 +368,7 @@ impl H264Encoder {
                     if unit.keyframe {
                         self.request_idr = false;
                     }
-                    let has_config = has_config_nal(self.codec, &unit.annex_b);
+                    let has_config = unit.has_config;
                     return Ok(Some(AccessUnit {
                         annex_b: unit.annex_b,
                         keyframe: unit.keyframe,
@@ -393,11 +394,10 @@ impl H264Encoder {
                     if unit.keyframe {
                         self.request_idr = false;
                     }
-                    let has_config = has_config_nal(self.codec, &unit.annex_b);
                     return Ok(Some(AccessUnit {
                         annex_b: unit.annex_b,
                         keyframe: unit.keyframe,
-                        has_config,
+                        has_config: unit.has_config,
                         codec: self.codec,
                         color_space: frame.color_space,
                         color_range: frame.color_range,
@@ -534,16 +534,7 @@ impl H264Encoder {
 }
 
 fn has_config_nal(codec: Codec, annex_b: &[u8]) -> bool {
-    nal_units(annex_b).any(|nal| {
-        let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
-        let Some(&byte) = nal.get(header) else {
-            return false;
-        };
-        match codec {
-            Codec::H264 => matches!(byte & 0x1f, 7 | 8),
-            Codec::Hevc => matches!((byte >> 1) & 0x3f, 32 | 33 | 34),
-        }
-    })
+    nal::scan(codec, annex_b).has_config
 }
 
 struct I420Slice<'a> {
@@ -580,6 +571,7 @@ fn invalid(message: &'static str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openh264::nal_units;
 
     pub(crate) fn padded_i420() -> Frame {
         Frame {

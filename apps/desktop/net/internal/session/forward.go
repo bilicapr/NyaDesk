@@ -56,7 +56,18 @@ type netFeedbackEvent struct {
 	VideoQueueLen int     `json:"video_queue_len"`
 	Dropped       uint64  `json:"dropped"`
 	Congested     bool    `json:"congested"`
+	// Transport tells Host which path carried this sample. A relayed session
+	// has a structural latency floor (one extra hop through the Worker), so the
+	// raw RTT and the dropped-frame count are not congestion signals there: the
+	// drops are the *result* of the relay's throughput ceiling, and feeding them
+	// back turned ABR into the 8000→1200→2131→819 kbps sawtooth.
+	Transport string `json:"transport,omitempty"`
 }
+
+// relayCongestedFloorRTTMs is the RTT above which a relayed path is considered
+// merely slow rather than congested. Queued RTT on a relayed session routinely
+// exceeds 1 s while the path is still delivering every frame the ceiling allows.
+const relayCongestedFloorRTTMs = 3000.0
 
 func validateInput(in *inputEvent) bool {
 	switch in.Kind {
@@ -240,8 +251,16 @@ func (m *Manager) enqueueHostAudio(e *entry, frame []byte) {
 
 func (m *Manager) requestHostIDR(e *entry) {
 	now := time.Now()
+	// An IDR is a whole intra frame; on a ~2 Mbit/s relay each one costs well
+	// over half a second of the path. Requesting them every 400 ms kept the
+	// link permanently busy with keyframes, which is most of why the relayed
+	// session sat at 1807 ms of queued delay.
+	throttle := 400 * time.Millisecond
+	if e.transport == "relay" {
+		throttle = 2 * time.Second
+	}
 	e.idrMu.Lock()
-	if now.Sub(e.lastIDRSent) < 400*time.Millisecond {
+	if now.Sub(e.lastIDRSent) < throttle {
 		e.idrMu.Unlock()
 		return
 	}
@@ -275,6 +294,7 @@ func (m *Manager) emitImmediateCongestion(e *entry) {
 		VideoQueueLen: len(e.video),
 		Dropped:       e.hostDropped.Load(),
 		Congested:     true,
+		Transport:     e.transport,
 	})
 }
 
@@ -426,7 +446,17 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				}
 				maxMs := float64(wMax) / 1000.0
 				rttMs := float64(e.lastRTTUs.Load()) / 1000.0
-				congested := avgMs > 25.0 || maxMs > 80.0 || qLen >= 3 || droppedDelta > 0
+				// A relayed path has a structural latency floor and a throughput
+				// ceiling that Host cannot raise. Reporting its dropped frames as
+				// congestion made ABR chase its own tail: frames dropped because
+				// the relay was full were read as a signal to lower the bitrate,
+				// and every lowered bitrate freed room for the next step-up. Judge
+				// a relay by whether the queue keeps backing up, not by counters
+				// that the ceiling itself produces.
+				relayed := e.transport == "relay"
+				droppedIsSignal := !relayed
+				congested := avgMs > 25.0 || maxMs > 80.0 || qLen >= 3 ||
+					(droppedIsSignal && droppedDelta > 0)
 				causes := make([]string, 0, 4)
 				if avgMs > 25.0 {
 					causes = append(causes, "avg_write_ms")
@@ -437,7 +467,7 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				if qLen >= 3 {
 					causes = append(causes, "video_queue_len")
 				}
-				if droppedDelta > 0 {
+				if droppedIsSignal && droppedDelta > 0 {
 					causes = append(causes, "dropped_frames")
 				}
 				congestionCause := "none"
@@ -456,6 +486,7 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 						VideoQueueLen: qLen,
 						Dropped:       totalDropped,
 						Congested:     congested,
+						Transport:     e.transport,
 					})
 				}
 

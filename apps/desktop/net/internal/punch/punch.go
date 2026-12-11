@@ -304,20 +304,30 @@ func allowLoopbackCandidates() bool {
 	return os.Getenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES") == "1"
 }
 
-// hasRoutableIPv6 reports whether any interface carries a non-loopback,
-// non-link-local IPv6 address. Without one a udp6 socket can only produce
-// candidates the peer cannot reach (fe80:: means nothing outside the local
-// link), which used to flood the offer with dead paths and stall hole punching.
+// hasRoutableIPv6 reports whether a udp6 socket could produce anything usable:
+// a non-loopback, non-link-local IPv6 address exists, either on an interface or
+// as the source address the kernel picks for an IPv6 route. Without one a udp6
+// socket can only yield candidates the peer cannot reach (fe80:: means nothing
+// outside the local link), which used to flood the offer with dead paths and
+// stall hole punching.
+//
+// The route lookup matters on Android, where netlink enumeration is denied and
+// the interface table comes back empty even though the device has IPv6.
 func hasRoutableIPv6() bool {
 	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return false
-	}
-	for _, a := range addrs {
-		prefix, err := netip.ParsePrefix(a.String())
-		if err != nil {
-			continue
+	if err == nil {
+		for _, a := range addrs {
+			prefix, perr := netip.ParsePrefix(a.String())
+			if perr != nil {
+				continue
+			}
+			ip := prefix.Addr().Unmap()
+			if ip.Is6() && ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() {
+				return true
+			}
 		}
+	}
+	for _, prefix := range discoverLocalAddrs() {
 		ip := prefix.Addr().Unmap()
 		if ip.Is6() && ip.IsGlobalUnicast() && !ip.IsLinkLocalUnicast() && !ip.IsLoopback() {
 			return true
@@ -325,6 +335,12 @@ func hasRoutableIPv6() bool {
 	}
 	return false
 }
+
+// hasBindableIPv6 reports whether binding a udp6 socket is worth it at all.
+// Kept separate from hasRoutableIPv6 because the two questions differ — a host
+// whose only IPv6 is ULA can still carry probe traffic and STUN replies even
+// though its own address is not a path a peer can dial.
+func hasBindableIPv6() bool { return hasRoutableIPv6() }
 
 type OpenOptions struct {
 	PreferPhysicalUDP bool
@@ -422,6 +438,86 @@ func (s Sockets) InvalidateSTUNCache() {
 	}
 }
 
+// interfacePrefixes returns the interface address list, falling back to
+// connected-UDP source-address discovery when enumeration fails.
+//
+// On Android, Go's interface enumeration goes through netlink and is refused by
+// SELinux ("avc: denied { bind } ... netlink_route_socket"), so
+// net.InterfaceAddrs returns an error and every host candidate disappears: the
+// peer then sees a candidate list with srflx only and can never punch on the
+// local network. Learning the source address by dialing a public destination
+// needs no interface table — the kernel picks the address during route lookup.
+func interfacePrefixes(log *slog.Logger) []netip.Prefix {
+	addrs, err := net.InterfaceAddrs()
+	if err == nil && len(addrs) > 0 {
+		out := make([]netip.Prefix, 0, len(addrs))
+		for _, a := range addrs {
+			if prefix, perr := netip.ParsePrefix(a.String()); perr == nil {
+				out = append(out, prefix)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if err != nil {
+		log.Warn("interface address enumeration failed; using route discovery", "error", err)
+	} else {
+		log.Warn("interface address enumeration returned nothing; using route discovery")
+	}
+	out := discoverLocalAddrs()
+	for _, prefix := range out {
+		log.Info("interface address discovered via route", "addr", prefix.String())
+	}
+	return out
+}
+
+// discoverLocalAddrs learns this host's own addresses per family by connecting a
+// UDP socket to a destination and reading back the chosen source address. No
+// packets are sent: connect on UDP only performs a route lookup.
+func discoverLocalAddrs() []netip.Prefix {
+	var out []netip.Prefix
+	seen := make(map[netip.Addr]bool)
+	for _, network := range []string{"udp4", "udp6"} {
+		for _, dest := range routeProbeDestinations(network) {
+			conn, err := net.Dial(network, dest)
+			if err != nil {
+				continue
+			}
+			local, ok := conn.LocalAddr().(*net.UDPAddr)
+			_ = conn.Close()
+			if !ok || local == nil {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(local.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			if !ip.IsGlobalUnicast() && !ip.IsLoopback() {
+				continue
+			}
+			if seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			bits := 32
+			if ip.Is6() {
+				bits = 128
+			}
+			out = append(out, netip.PrefixFrom(ip, bits))
+		}
+	}
+	return out
+}
+
+func routeProbeDestinations(network string) []string {
+	if network == "udp6" {
+		return []string{"[2606:4700:4700::1111]:53", "[2001:4860:4860::8888]:53"}
+	}
+	return []string{"8.8.8.8:53", "1.1.1.1:53", "223.5.5.5:53"}
+}
+
 func isVirtualOrDeprioritizedIP(ip netip.Addr) bool {
 	// Deprioritize carrier-grade NAT (100.64.0.0/10), Docker/WSL/Hyper-V typical private ranges,
 	// or ULA IPv6 (fc00::/7) relative to globally routable addresses, without rejecting them outright.
@@ -444,10 +540,7 @@ func isVirtualOrDeprioritizedIP(ip netip.Addr) bool {
 
 func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 	log := s.logger()
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		log.Warn("interface address enumeration failed", "error", err)
-	}
+	prefixes := interfacePrefixes(log)
 	all := s.all()
 	var deprioritized []struct {
 		addr   netip.AddrPort
@@ -464,25 +557,20 @@ func (s Sockets) localHostCandidates(add func(netip.AddrPort, string, string)) {
 			continue
 		}
 		port := local.Port()
-		for _, a := range addrs {
-			prefix, err := netip.ParsePrefix(a.String())
-			if err != nil {
-				log.Debug("interface address skipped", "addr", a.String(), "reason", "unparsable", "error", err)
-				continue
-			}
+		for _, prefix := range prefixes {
 			ip := prefix.Addr().Unmap()
 			if !ip.IsGlobalUnicast() {
-				log.Debug("interface address skipped", "addr", a.String(), "reason", "not global unicast")
+				log.Debug("interface address skipped", "addr", prefix.String(), "reason", "not global unicast")
 				continue
 			}
 			if (socket.Family == "ipv4") != ip.Is4() {
-				log.Debug("interface address skipped", "addr", a.String(), "reason", "address family mismatch", "socket_family", socket.Family)
+				log.Debug("interface address skipped", "addr", prefix.String(), "reason", "address family mismatch", "socket_family", socket.Family)
 				continue
 			}
 			// Link-local IPv6 (fe80::/10) is only valid on the local link and the
 			// zone index does not survive signalling, so peers can never dial it.
 			if ip.IsLinkLocalUnicast() {
-				log.Debug("interface address skipped", "addr", a.String(), "reason", "link-local")
+				log.Debug("interface address skipped", "addr", prefix.String(), "reason", "link-local")
 				continue
 			}
 			ap := netip.AddrPortFrom(ip, port)

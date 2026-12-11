@@ -11,11 +11,11 @@ use std::ptr;
 use std::time::{Duration, Instant};
 
 use ffmpeg_sys_next as ffi;
-use openh264::nal_units;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::core::Interface;
 
 use crate::encode::h264::Codec;
+use crate::encode::nal;
 use crate::frame::{ColorRange, ColorSpace, Frame, FrameData};
 
 const AVERROR_EAGAIN: c_int = -11;
@@ -71,6 +71,9 @@ pub struct EncodedUnit {
     pub annex_b: Vec<u8>,
     pub keyframe: bool,
     pub pts_us: u64,
+    /// True when the unit as returned carries its own parameter sets (either
+    /// produced by the encoder or prepended from the cached ones).
+    pub has_config: bool,
 }
 
 pub struct FfmpegHwEncoder {
@@ -439,14 +442,19 @@ impl FfmpegHwEncoder {
             if annex_b.is_empty() {
                 continue;
             }
-            let config = extract_config_nals(self.codec, &annex_b);
-            if !config.is_empty() {
-                self.cached_config = config;
+            // One walk answers both questions: which parameter sets are in the
+            // packet, and whether the unit ends up carrying them. The previous
+            // shape scanned the buffer here and again in `h264.rs`.
+            let scan = nal::scan(self.codec, &annex_b);
+            let mut unit_has_config = scan.has_config;
+            if !scan.is_empty() {
+                self.cached_config = scan.config;
             } else if keyframe && !self.cached_config.is_empty() {
                 let mut combined = Vec::with_capacity(self.cached_config.len() + annex_b.len());
                 combined.extend_from_slice(&self.cached_config);
                 combined.extend_from_slice(&annex_b);
                 annex_b = combined;
+                unit_has_config = true;
             }
             // If an earlier drained packet was an IDR and a later P-frame also
             // arrived, prefer keeping the newest while preserving keyframe flag
@@ -456,6 +464,7 @@ impl FfmpegHwEncoder {
                 annex_b,
                 keyframe,
                 pts_us,
+                has_config: unit_has_config,
             });
         }
         Ok(latest)
@@ -622,9 +631,9 @@ impl FfmpegHwEncoder {
                                 (*ctx).extradata,
                                 (*ctx).extradata_size as usize,
                             );
-                            let cfg = extract_config_nals(self.codec, extra);
+                            let cfg = nal::scan(self.codec, extra);
                             if !cfg.is_empty() {
-                                self.cached_config = cfg;
+                                self.cached_config = cfg.config;
                             }
                         }
                     }
@@ -1008,24 +1017,6 @@ unsafe fn copy_to_nv12_avframe(frame: &Frame, dst: *mut ffi::AVFrame) -> Result<
         },
         _ => Err("FFmpeg HW encoder expects NV12 or I420 frame".to_string()),
     }
-}
-
-fn extract_config_nals(codec: Codec, annex_b: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for nal in nal_units(annex_b) {
-        let header = if nal.starts_with(&[0, 0, 0, 1]) { 4 } else { 3 };
-        let Some(&byte) = nal.get(header) else {
-            continue;
-        };
-        let is_cfg = match codec {
-            Codec::H264 => matches!(byte & 0x1f, 7 | 8),
-            Codec::Hevc => matches!((byte >> 1) & 0x3f, 32 | 33 | 34),
-        };
-        if is_cfg {
-            out.extend_from_slice(nal);
-        }
-    }
-    out
 }
 
 fn ff_err(code: c_int) -> String {

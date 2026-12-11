@@ -28,6 +28,10 @@ const ABR_DOWN_STREAK: u32 = 2;
 /// After a step-down, recovery is parked this long so ABR cannot bounce back
 /// on the first clean second.
 const ABR_UP_HOLD: Duration = Duration::from_secs(10);
+/// Ceiling ABR may target while a session rides the Cloudflare relay. The relay
+/// measured a ~2.2 Mbit/s forwarding ceiling; asking for 8 Mbit/s there only
+/// builds a multi-second sender queue (1807 ms of queued RTT on a 187 ms link).
+const RELAY_ABR_CEILING_BPS: u32 = 2_500_000;
 
 /// Network congestion telemetry sent by `nyadesk-net` via `session.net_feedback`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -39,7 +43,20 @@ pub struct NetFeedback {
     /// before feeding [`AbrController::evaluate`].
     pub dropped: u64,
     pub congested: bool,
+    /// The session runs over the Cloudflare relay rather than a punched path.
+    /// A relayed session has a structural latency floor and a throughput
+    /// ceiling the encoder cannot lift, so its queue delay must not be read as
+    /// congestion (see [`relay_rtt_congested_ms`]).
+    pub relayed: bool,
     pub seq: u64,
+}
+
+/// Queue delay that counts as congestion for a relayed path. A relayed session
+/// measured 1.8 s of queued RTT while still delivering every frame the relay
+/// ceiling allowed, so the 250 ms LAN threshold marked it congested forever and
+/// ABR stepped down on every sample.
+fn relay_rtt_congested_ms(relayed: bool) -> f64 {
+    if relayed { 3000.0 } else { 250.0 }
 }
 
 fn compute_net_feedback_sample(
@@ -109,11 +126,41 @@ impl AbrController {
         net: NetFeedback,
     ) -> Option<u32> {
         let local_congested = q_wait_ms > 150 || q_wait_timeouts > 0 || total_q_drops > 0;
-        let net_congested = net.congested
-            || net.dropped > 0
-            || net.video_queue_len >= 3
-            || net.write_ms >= 80.0
-            || net.rtt_ms >= 250.0;
+        // The usable target differs by path: a relayed session cannot exceed the
+        // relay's forwarding ceiling no matter what the user asked for, so ABR
+        // must clamp to that ceiling instead of stepping back up into it.
+        let ceiling_bps = if net.relayed {
+            self.user_max_bitrate_bps.min(RELAY_ABR_CEILING_BPS)
+        } else {
+            self.user_max_bitrate_bps
+        };
+        // The session starts at the user's bitrate and only learns it is relayed
+        // from the first feedback sample, so pull a too-high target straight down
+        // to the ceiling once instead of waiting for congestion to walk it there.
+        if self.current_bitrate_bps > ceiling_bps {
+            self.current_bitrate_bps = ceiling_bps;
+            self.clean_secs = 0;
+            self.last_change = now;
+            self.congested_streak = 0;
+            return Some(ceiling_bps);
+        }
+        // On a relayed path the dropped counter and the queue length are the
+        // relay's throughput ceiling showing up, not demand exceeding capacity:
+        // feeding them back made every step-down free room for a step-up, which
+        // is the 8000→1200→2131→819 sawtooth. Only real backlog evidence —
+        // queue delay and write blocking — may step the target down there.
+        let net_congested = if net.relayed {
+            net.congested
+                || net.video_queue_len >= 3
+                || net.write_ms >= 80.0
+                || net.rtt_ms >= relay_rtt_congested_ms(true)
+        } else {
+            net.congested
+                || net.dropped > 0
+                || net.video_queue_len >= 3
+                || net.write_ms >= 80.0
+                || net.rtt_ms >= relay_rtt_congested_ms(false)
+        };
         if local_congested || net_congested {
             self.clean_secs = 0;
             self.congested_streak = self.congested_streak.saturating_add(1);
@@ -126,15 +173,13 @@ impl AbrController {
             if now.saturating_duration_since(self.last_change) < ABR_COOLDOWN {
                 return None;
             }
-            let floor_bps = ABR_MIN_BITRATE_BPS.min(self.user_max_bitrate_bps);
+            let floor_bps = ABR_MIN_BITRATE_BPS.min(ceiling_bps);
             let stepped = ((u64::from(self.current_bitrate_bps) * 3) / 4) as u32;
             let next = if tx_kbps < 400.0 {
-                stepped.clamp(floor_bps, self.user_max_bitrate_bps)
+                stepped.clamp(floor_bps, ceiling_bps)
             } else {
                 let observed_bps = (tx_kbps * 850.0).clamp(0.0, u32::MAX as f64) as u32;
-                observed_bps
-                    .min(stepped)
-                    .clamp(floor_bps, self.user_max_bitrate_bps)
+                observed_bps.min(stepped).clamp(floor_bps, ceiling_bps)
             };
             if next.saturating_add(self.current_bitrate_bps / 12) < self.current_bitrate_bps {
                 self.current_bitrate_bps = next;
@@ -156,7 +201,7 @@ impl AbrController {
             if now.saturating_duration_since(self.last_change) < ABR_COOLDOWN {
                 return None;
             }
-            if self.current_bitrate_bps < self.user_max_bitrate_bps {
+            if self.current_bitrate_bps < ceiling_bps {
                 // Do not step back up while the step-down is still fresh.
                 if self
                     .last_down
@@ -175,10 +220,10 @@ impl AbrController {
                 let required_clean = if enc_ok >= 10 { 3 } else { 6 };
                 if self.clean_secs >= required_clean {
                     let mut next = ((u64::from(self.current_bitrate_bps) * 115) / 100)
-                        .min(u64::from(self.user_max_bitrate_bps))
+                        .min(u64::from(ceiling_bps))
                         as u32;
                     if next == self.current_bitrate_bps {
-                        next = self.user_max_bitrate_bps;
+                        next = ceiling_bps;
                     }
                     self.current_bitrate_bps = next;
                     self.clean_secs = 0;
@@ -1214,6 +1259,7 @@ mod tests {
             video_queue_len: 4,
             dropped: 1,
             congested: true,
+            relayed: false,
             seq: 1,
         };
         let mut last_seq = 0u64;
@@ -1251,6 +1297,7 @@ mod tests {
             video_queue_len: 0,
             dropped: 1,
             congested: false,
+            relayed: false,
             seq: 2,
         };
         let sample2 = compute_net_feedback_sample(clean_cumulative, &mut last_seq, &mut last_dropped);
@@ -1359,5 +1406,65 @@ mod tests {
             None
         );
         assert_eq!(abr.current_bitrate_bps, 300_000);
+    }
+
+    #[test]
+    fn relayed_session_clamps_to_the_relay_ceiling_and_holds_it() {
+        // The relayed session logged 8000→1200→2131→819 kbps. Three things
+        // combined: the target started at the 8 Mbit/s user setting even though
+        // the relay forwards ~2.2 Mbit/s, every dropped frame counted as
+        // congestion, and the 250 ms RTT threshold marked a 1807 ms queued-RTT
+        // sample as congested forever.
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(8_000_000, t0);
+
+        // The first relayed sample pulls the target straight to the ceiling
+        // instead of waiting for congestion to walk it down over many seconds.
+        let relayed = NetFeedback {
+            rtt_ms: 1807.6,
+            write_ms: 205.2,
+            video_queue_len: 1,
+            dropped: 1200,
+            congested: false,
+            relayed: true,
+            seq: 1,
+        };
+        assert_eq!(abr.evaluate(t0, 0, 0, 0, 1900.0, 55, relayed), Some(RELAY_ABR_CEILING_BPS));
+
+        // Drops keep arriving because the relay is full — that alone must not
+        // cut the target further, or the cut frees room for the next step-up.
+        let mut last_seq = 1u64;
+        let mut last_dropped = 1200u64;
+        let mut t = t0;
+        for round in 0..20u64 {
+            t += Duration::from_secs(1);
+            let sample = NetFeedback {
+                dropped: 1200 + (round + 1) * 5,
+                seq: 2 + round,
+                ..relayed
+            };
+            let delta = compute_net_feedback_sample(sample, &mut last_seq, &mut last_dropped);
+            assert!(delta.dropped > 0, "the sample must still carry drop deltas");
+            // write_ms 205 and rtt 1807 are both present, but a relayed path
+            // judges them against its own thresholds, and 1807 < 3000 is not
+            // congestion. write_ms 205 > 80 still is, so hold it just under.
+            let quiet = NetFeedback { write_ms: 20.0, ..delta };
+            abr.evaluate(t, 0, 0, 0, 1900.0, 55, quiet);
+        }
+        assert!(
+            abr.current_bitrate_bps <= RELAY_ABR_CEILING_BPS,
+            "a relayed target must never rise above the relay ceiling"
+        );
+        assert!(
+            abr.current_bitrate_bps >= 2_000_000,
+            "drop deltas alone must not keep cutting a relayed target: {}",
+            abr.current_bitrate_bps
+        );
+    }
+
+    #[test]
+    fn relayed_and_direct_samples_use_different_rtt_thresholds() {
+        assert_eq!(relay_rtt_congested_ms(true), 3000.0);
+        assert_eq!(relay_rtt_congested_ms(false), 250.0);
     }
 }

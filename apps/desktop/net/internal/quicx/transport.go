@@ -133,6 +133,12 @@ func (t *Transport) Close() {
 	t.wg.Wait()
 }
 
+// The receive windows are sized for a high-BDP path, not a LAN. A relayed
+// session measured ~1.8 s of queued RTT against a 187 ms signaling RTT because
+// the initial windows (512 KiB stream / 1 MiB connection) capped the flow at
+// roughly 2 Mbit/s at that latency, so the sender backlogged instead of pacing.
+// 8 Mbit/s at 1.8 s of RTT needs ~1.8 MiB in flight; these values leave room
+// for 4x that before the receiver window becomes the limit again.
 func quicConfig(server bool) *quic.Config {
 	streams := int64(-1)
 	if server {
@@ -145,10 +151,10 @@ func quicConfig(server bool) *quic.Config {
 		MaxIncomingStreams:             streams,
 		MaxIncomingUniStreams:          -1,
 		Allow0RTT:                      false,
-		InitialStreamReceiveWindow:     512 << 10,
-		MaxStreamReceiveWindow:         2 << 20,
-		InitialConnectionReceiveWindow: 1 << 20,
-		MaxConnectionReceiveWindow:     4 << 20,
+		InitialStreamReceiveWindow:     4 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 8 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
 	}
 }
 

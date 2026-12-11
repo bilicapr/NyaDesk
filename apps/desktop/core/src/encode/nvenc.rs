@@ -67,6 +67,9 @@ unsafe impl Send for NvencEncoder {}
 pub struct NvencUnit {
     pub annex_b: Vec<u8>,
     pub keyframe: bool,
+    /// True when the packet itself carries SPS/PPS/VPS, decided by the single
+    /// start-code walk in [`NvencEncoder::encode`] rather than a second one.
+    pub has_config: bool,
 }
 
 /// Loads the NVENC runtime from trusted locations only (W-N9).
@@ -702,7 +705,12 @@ impl NvencEncoder {
         let keyframe = locked_bits.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
         self.unlock_bitstream()?;
 
-        Ok(NvencUnit { annex_b, keyframe })
+        let has_config = super::nal::scan(self.codec, &annex_b).has_config;
+        Ok(NvencUnit {
+            annex_b,
+            keyframe,
+            has_config,
+        })
     }
 
     fn unlock_input(&self) -> Result<()> {
