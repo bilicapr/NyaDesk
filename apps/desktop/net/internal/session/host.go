@@ -46,7 +46,7 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 	defer cancelProbe()
 	probeDone := make(chan error, 1)
 	go func() {
-		_, err := m.probe(probeCtx, e, e.initial)
+		_, err := m.probeWithSpray(probeCtx, e, e.initial)
 		probeDone <- err
 	}()
 

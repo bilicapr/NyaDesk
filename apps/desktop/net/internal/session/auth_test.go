@@ -227,6 +227,58 @@ func TestSignalValidPairingCodeAutoAccepts(t *testing.T) {
 	}
 }
 
+// A correct one-time pairing code is the authorisation. Withholding the local
+// approval popup must not depend on auto_accept: the user already read a code
+// off the host screen and typed it into the controller.
+func TestSignalValidPairingCodeSkipsApprovalEvenWhenAutoAcceptIsOff(t *testing.T) {
+	hostID, callerID := newTestIdentities(t)
+	sink := &fakeSink{}
+	sig := newFakeSignaler()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	m := New(ctx, punch.Sockets{}, nil, hostID, sink, newDiscardLogger(), "")
+	defer m.Close()
+
+	m.Signal(sig, callerID.ID, signal.Payload{
+		Kind:            "offer",
+		SessionID:       "1002",
+		CertFingerprint: device.CertFingerprint(callerID.Public),
+		PairingCode:     "aBc123",
+		FromName:        "Pixel",
+		FromPlatform:    "Android",
+		FromPublicIP:    "198.51.100.9",
+	}, "", nil, Policy{
+		AutoAccept:              false,
+		AllowControl:            true,
+		FPS:                     60,
+		BitrateKbps:             8000,
+		Resolution:              "1080p",
+		Codec:                   "h264",
+		ActivePairingCode:       "654321",
+		ActiveCustomPairingCode: "aBc123",
+		UIOnline:                true,
+	})
+
+	if got := sig.list(); len(got) != 0 {
+		t.Fatalf("expected no reject signal, got %+v", got)
+	}
+	hostIncoming := sink.findEvents(ipc.Host, "session.incoming")
+	if len(hostIncoming) != 1 {
+		t.Fatalf("expected 1 host session.incoming, got %d", len(hostIncoming))
+	}
+	data := hostIncoming[0].data.(map[string]any)
+	if data["auto_accept"] != true {
+		t.Fatalf("auto_accept = %v, want true for a valid pairing code", data["auto_accept"])
+	}
+	if data["requires_approval"] != false {
+		t.Fatalf("requires_approval = %v, want false for a valid pairing code", data["requires_approval"])
+	}
+	if uiIncoming := sink.findEvents(ipc.UI, "session.incoming"); len(uiIncoming) != 0 {
+		t.Fatalf("expected no approval popup for a valid pairing code, got %d", len(uiIncoming))
+	}
+}
+
 func TestSignalWrongPairingCodeRejectedImmediately(t *testing.T) {
 	hostID, callerID := newTestIdentities(t)
 	sink := &fakeSink{}

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1054,6 +1055,143 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 			return finish("ipv6 grace expired", nil)
 		}
 	}
+}
+
+// SprayOptions bounds a port-window spray.
+type SprayOptions struct {
+	// Window pre-authorises this many ports on each side of every observed
+	// public port. Zero selects DefaultSprayWindow.
+	Window int
+	// MaxPackets caps the total datagrams one spray may emit. Zero selects
+	// DefaultSprayMaxPackets.
+	MaxPackets int
+}
+
+// SprayResult reports what a spray actually did.
+type SprayResult struct {
+	Windows  int
+	Packets  int
+	Failed   int
+	Requests int
+	Duration time.Duration
+	Skipped  string
+}
+
+const (
+	// DefaultSprayWindow pre-authorises this many ports either side of every
+	// observed public port. Measured carrier NATs allocate inside a ~200 port
+	// band, so a 1024 port window covers them with room to spare.
+	DefaultSprayWindow = 1024
+	// DefaultSprayMaxPackets caps one spray at roughly 0.3 s of datagrams.
+	DefaultSprayMaxPackets = 8192
+	// sprayBatch is how many datagrams are emitted before yielding the CPU.
+	sprayBatch = 256
+)
+
+// Spray pre-authorises a window of peer ports on the local NAT.
+//
+// A port-restricted NAT only admits packets that arrive from an address *and*
+// port this host has already sent to. A symmetric NAT on the far side rewrites
+// its source port for every destination, so the port that carries its probe is
+// never a port we signalled. Sending one datagram to every port in a window
+// around each advertised public port makes the far side admissible: the
+// datagrams die at its NAT, but our own NAT has recorded the permission and the
+// next packet it sends us - from whatever port it picked - gets through.
+func (s Sockets) Spray(ctx context.Context, id uint64, candidates []signal.Candidate, opts SprayOptions) SprayResult {
+	log := s.logger()
+	start := time.Now()
+	window := opts.Window
+	if window <= 0 {
+		window = DefaultSprayWindow
+	}
+	budget := opts.MaxPackets
+	if budget <= 0 {
+		budget = DefaultSprayMaxPackets
+	}
+	probe := ProbePacket(id)
+	result := SprayResult{}
+
+	type window4 struct {
+		ip    netip.Addr
+		low   uint16
+		high  uint16
+		count int
+	}
+	var windows []window4
+	for _, c := range candidates {
+		if c.Family != "ipv4" || c.Type != "srflx" {
+			continue
+		}
+		addr, err := CandidateAddr(c)
+		if err != nil || !addr.Addr().Is4() || addr.Addr().IsUnspecified() || addr.Port() == 0 {
+			continue
+		}
+		if s.For(addr) == nil {
+			continue
+		}
+		base := int(addr.Port())
+		low, high := base-window, base+window
+		if low < 1 {
+			low = 1
+		}
+		if high > 65535 {
+			high = 65535
+		}
+		windows = append(windows, window4{ip: addr.Addr(), low: uint16(low), high: uint16(high),
+			count: high - low + 1})
+	}
+	if len(windows) == 0 {
+		result.Skipped = "no public ipv4 candidates"
+		result.Duration = time.Since(start)
+		return result
+	}
+	result.Requests = len(windows)
+	// Give every window a fair share of the budget so one wide candidate cannot
+	// starve the others.
+	perWindow := budget / len(windows)
+	if perWindow < 1 {
+		perWindow = 1
+	}
+	log.Info("spray starting", "id", id, "windows", len(windows), "window", window,
+		"budget", budget, "per_window", perWindow)
+
+	for _, w := range windows {
+		step := 1
+		if w.count > perWindow {
+			step = (w.count + perWindow - 1) / perWindow
+		}
+		sock := s.For(netip.AddrPortFrom(w.ip, w.low))
+		if sock == nil {
+			result.Failed++
+			continue
+		}
+		emitted := 0
+		for port := int(w.low); port <= int(w.high); port += step {
+			if ctx.Err() != nil {
+				result.Duration = time.Since(start)
+				return result
+			}
+			if result.Packets >= budget {
+				break
+			}
+			to := netip.AddrPortFrom(w.ip, uint16(port))
+			result.Packets++
+			emitted++
+			if _, err := sock.WriteTo(probe[:], net.UDPAddrFromAddrPort(to)); err != nil {
+				result.Failed++
+			}
+			if emitted%sprayBatch == 0 {
+				runtime.Gosched()
+			}
+		}
+		if emitted > 0 {
+			result.Windows++
+		}
+	}
+	result.Duration = time.Since(start)
+	log.Info("spray finished", "id", id, "windows", result.Windows, "packets", result.Packets,
+		"failed", result.Failed, "duration_ms", result.Duration.Milliseconds())
+	return result
 }
 
 // addrList renders at most 8 endpoints for one log attribute.

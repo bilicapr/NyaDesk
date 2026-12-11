@@ -4,9 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
 	"strings"
 	"time"
 
+	"nyadesk/net/internal/punch"
 	"nyadesk/net/internal/signal"
 )
 
@@ -128,4 +130,58 @@ func (m *Manager) probe(ctx context.Context, e *entry, candidates []signal.Candi
 			"duration_ms", duration.Milliseconds(), "candidates", len(candidates))
 	}
 	return endpoints, err
+}
+
+// probeWithSpray is the direct-path stage of the connect ladder:
+// plain ICE probing first, then a port-window spray, then a second probe round.
+// The spray only makes sense against a far side whose NAT rewrites source ports,
+// which is exactly the case a plain probe cannot solve, so it runs only after
+// the first round came back empty.
+func (m *Manager) probeWithSpray(ctx context.Context, e *entry, candidates []signal.Candidate) ([]netip.AddrPort, error) {
+	endpoints, err := m.probe(ctx, e, candidates)
+	if err == nil {
+		return endpoints, nil
+	}
+	if ctx.Err() != nil || !sprayEnabled() {
+		return nil, err
+	}
+	sprayStart := time.Now()
+	result := e.network.sockets.Spray(ctx, e.number, candidates, punch.SprayOptions{})
+	m.log.Info("port spray completed", "session_id", e.id, "role", e.role,
+		"windows", result.Windows, "requests", result.Requests, "packets", result.Packets,
+		"failed", result.Failed, "skipped", result.Skipped,
+		"duration_ms", time.Since(sprayStart).Milliseconds())
+	if result.Packets == 0 {
+		return nil, err
+	}
+	rctx, rcancel := context.WithTimeout(ctx, sprayReprobeBudget)
+	defer rcancel()
+	endpoints, retryErr := m.probe(rctx, e, candidates)
+	if retryErr == nil {
+		m.log.Info("direct path opened by port spray", "session_id", e.id, "role", e.role,
+			"endpoints", addrList(endpoints),
+			"spray_packets", result.Packets,
+			"spray_duration_ms", result.Duration.Milliseconds())
+		return endpoints, nil
+	}
+	return nil, retryErr
+}
+
+// sprayReprobeBudget bounds the second probe round. Once the spray has opened
+// the local filter the far side answers within a round trip, so this round does
+// not need the full first-round budget.
+const sprayReprobeBudget = 2500 * time.Millisecond
+
+// sprayEnabled reports whether the port-window spray stage may run.
+// NYADESK_DISABLE_SPRAY=1 turns it off for diagnostics.
+func sprayEnabled() bool {
+	return !envFlagSet("NYADESK_DISABLE_SPRAY")
+}
+
+func envFlagSet(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "", "0", "false", "no", "off":
+		return false
+	}
+	return true
 }

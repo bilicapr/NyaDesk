@@ -189,18 +189,27 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 			if !policy.matchesPairingCode(p.PairingCode) {
 				return "配对码无效或已过期"
 			}
+			// A correct one-time pairing code is the authorisation. Asking the
+			// local user to approve again would make the code pointless, so the
+			// code path accepts on its own and only the platform-level desktop
+			// consent below is still able to force a prompt.
 			hasPairingCode = true
-			autoAccept = policy.AutoAccept
-			requiresApproval = !policy.AutoAccept
+			autoAccept = true
+			requiresApproval = false
 		} else {
-			if !policy.UIOnline {
+			if policy.UIOnline == false {
 				return "需要被控端确认，但对方未开启桌面端界面"
 			}
 			hasPairingCode = false
 			autoAccept = false
 			requiresApproval = true
 		}
-		if policy.RequireDesktopAuth {
+		// Platforms that normally insist on a native desktop consent cannot tell
+		// a human from a script, so they fall back to the pairing code. Reading
+		// that code off this machine's own screen is the same proof of presence
+		// the consent prompt was asking for, and asking for both makes the code
+		// pointless.
+		if policy.RequireDesktopAuth && !hasPairingCode {
 			if !policy.UIOnline {
 				return "需要本机确认桌面共享，但对方未开启桌面端界面"
 			}

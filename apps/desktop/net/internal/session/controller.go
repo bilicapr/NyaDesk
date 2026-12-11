@@ -88,7 +88,7 @@ func (m *Manager) offer(e *entry) {
 		relayCleanup func()
 		err          error
 	)
-	endpoints, probeErr := m.probe(e.ctx, e, reply.Candidates)
+	endpoints, probeErr := m.probeWithSpray(e.ctx, e, reply.Candidates)
 	if probeErr == nil {
 		dialStart := time.Now()
 		c, err = m.dial(e, endpoints, reply.CertFingerprint)
