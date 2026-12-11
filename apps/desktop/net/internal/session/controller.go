@@ -194,7 +194,9 @@ func (m *Manager) dialViaRelay(e *entry, rd RelayDialer, certPin string) (*quic.
 		return nil, nil, err
 	}
 	m.log.Info("relay request sent to peer", "session_id", e.id, "role", e.role, "peer", e.peer)
-	rctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+	// Budget covers the WebSocket relay dial plus a relayed QUIC handshake, which
+	// is allowed to idle for relayHandshakeTimeout while the peer joins.
+	rctx, cancel := context.WithTimeout(e.ctx, 18*time.Second)
 	defer cancel()
 	pc, remote, err := rd.DialRelay(rctx, e.relayURL, e.id, "client", e.peer)
 	if err != nil {

@@ -22,8 +22,13 @@ const (
 	approvalTimeout = 45 * time.Second
 	gatherTimeout   = 3 * time.Second
 	probeTimeout    = 4 * time.Second
-	maxSessions     = 8
-	inputQueueCap   = 256
+	// hostAcceptTimeout bounds how long the answering side keeps the session
+	// expectation open. It has to outlast the caller's answer wait plus its probe
+	// round, otherwise a caller whose answer was delayed by a congested signaling
+	// channel arrives at a session that has already given up.
+	hostAcceptTimeout = 25 * time.Second
+	maxSessions       = 8
+	inputQueueCap     = 256
 	// audioQueueCap bounds per-session audio buffering (4 x 20 ms frames).
 	// Overflow drops whole frames; audio never applies backpressure to video.
 	audioQueueCap = 4

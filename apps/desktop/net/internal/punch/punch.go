@@ -23,6 +23,16 @@ const (
 	MaxCandidates = 24
 	stunCacheTTL  = 60 * time.Second
 	probeGrace    = 60 * time.Millisecond
+
+	// Signaling can deliver the peer's offer/answer seconds after the other side
+	// already started probing. Those probes arrive at a socket that has no
+	// watcher yet, so they used to be dropped as "unknown transaction" — the two
+	// sides then punched into each other's closed window and both reported a
+	// probe timeout even though the path worked. Keep a bounded, short-lived
+	// memory of such probes so a probe round that starts late still sees them.
+	earlyProbeTTL   = 20 * time.Second
+	earlyProbeIDs   = 8
+	earlyProbePerID = 6
 )
 
 var (
@@ -61,10 +71,18 @@ type Socket struct {
 	mu           sync.Mutex
 	transactions map[[12]byte]watchSTUN
 	probes       map[uint64]chan netip.AddrPort
+	early        map[uint64]*earlyProbes
 	cachedSTUN   netip.AddrPort
 	cachedAt     time.Time
 	cachedFor    []string
 	stunEpoch    uint64
+}
+
+// earlyProbes remembers peer probe sources seen before this side started its own
+// probe round for that session.
+type earlyProbes struct {
+	srcs []netip.AddrPort
+	at   time.Time
 }
 
 // componentLogger namespaces punch diagnostics and falls back to the process
@@ -135,6 +153,7 @@ func listen(family string, port int, preferPhysical bool, logs ...*slog.Logger) 
 		Transport: &quic.Transport{Conn: conn}, Family: family, conn: conn, log: log,
 		cancel: cancel, done: make(chan struct{}),
 		transactions: make(map[[12]byte]watchSTUN), probes: make(map[uint64]chan netip.AddrPort),
+		early: make(map[uint64]*earlyProbes),
 	}
 	// The first call enables demultiplexing synchronously before any sends.
 	ready, stop := context.WithCancel(ctx)
@@ -201,8 +220,74 @@ func (s *Socket) WatchSTUN(id [12]byte, from netip.AddrPort) (<-chan []byte, fun
 func (s *Socket) watchProbe(id uint64, ch chan netip.AddrPort) func() {
 	s.mu.Lock()
 	s.probes[id] = ch
+	early := s.takeEarlyLocked(id)
 	s.mu.Unlock()
+	for _, from := range early {
+		select {
+		case ch <- from:
+		default:
+			s.logger().Debug("early probe replay dropped", "reason", "watcher channel full",
+				"from", from.String(), "id", id)
+		}
+	}
 	return func() { s.mu.Lock(); delete(s.probes, id); s.mu.Unlock() }
+}
+
+// rememberEarlyLocked records a probe source that arrived while no watcher was
+// registered. The caller holds s.mu.
+func (s *Socket) rememberEarlyLocked(id uint64, from netip.AddrPort) {
+	now := time.Now()
+	for key, e := range s.early {
+		if now.Sub(e.at) > earlyProbeTTL {
+			delete(s.early, key)
+		}
+	}
+	e := s.early[id]
+	if e == nil {
+		if len(s.early) >= earlyProbeIDs {
+			s.pruneOldestEarlyLocked()
+		}
+		e = &earlyProbes{}
+		s.early[id] = e
+	}
+	e.at = now
+	for _, prior := range e.srcs {
+		if prior == from {
+			return
+		}
+	}
+	if len(e.srcs) >= earlyProbePerID {
+		return
+	}
+	e.srcs = append(e.srcs, from)
+}
+
+func (s *Socket) pruneOldestEarlyLocked() {
+	var oldestID uint64
+	var oldestAt time.Time
+	first := true
+	for id, e := range s.early {
+		if first || e.at.Before(oldestAt) {
+			oldestID, oldestAt, first = id, e.at, false
+		}
+	}
+	if !first {
+		delete(s.early, oldestID)
+	}
+}
+
+// takeEarlyLocked hands back the remembered sources for one session and forgets
+// them. The caller holds s.mu.
+func (s *Socket) takeEarlyLocked(id uint64) []netip.AddrPort {
+	e := s.early[id]
+	if e == nil {
+		return nil
+	}
+	delete(s.early, id)
+	if time.Since(e.at) > earlyProbeTTL {
+		return nil
+	}
+	return e.srcs
 }
 
 func (s *Socket) read(ctx context.Context) {
@@ -256,7 +341,8 @@ func (s *Socket) read(ctx context.Context) {
 				}
 			} else {
 				unknown++
-				log.Debug("probe packet for unknown transaction", "from", from.String(), "bytes", n, "id", id)
+				s.rememberEarlyLocked(id, from)
+				log.Debug("probe packet buffered for late watcher", "from", from.String(), "bytes", n, "id", id)
 			}
 		} else if id, ok := stun.Transaction(p); ok {
 			packets++

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -27,6 +28,63 @@ func TestProbePacket(t *testing.T) {
 	packet[0] = 0x4e
 	if _, ok := ParseProbe(packet[:]); ok {
 		t.Fatal("accepted a QUIC short packet prefix")
+	}
+}
+
+func TestProbeSeesPeerProbeSentBeforeRoundStarted(t *testing.T) {
+	a, err := Listen("ipv4", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Listen("ipv4", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	peer := func(s *Socket) signal.Candidate {
+		addr := *s.conn.LocalAddr().(*net.UDPAddr)
+		addr.IP = net.IPv4(127, 0, 0, 1)
+		return signal.Candidate{Addr: addr.String(), Family: "ipv4", Type: "host"}
+	}
+	const id = 4242
+	// b is the peer that probes first, exactly like a host that already sent its
+	// answer while the caller's signaling message is still in flight. Its probes
+	// reach a before a has registered any watcher.
+	listen := ProbePacket(id)
+	for range 3 {
+		if _, err := b.WriteTo(listen[:], net.UDPAddrFromAddrPort(netip.MustParseAddrPort(peer(a).Addr))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		buffered := len(a.early[id].srcs)
+		a.mu.Unlock()
+		if buffered > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	a.mu.Lock()
+	buffered := len(a.early[id].srcs)
+	a.mu.Unlock()
+	if buffered == 0 {
+		t.Fatal("peer probes were not remembered before the round started")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	start := time.Now()
+	endpoints, err := (Sockets{IPv4: a}).Probe(ctx, id, []signal.Candidate{peer(b)}, nil)
+	if err != nil {
+		t.Fatalf("probe round did not use the remembered probes: %v", err)
+	}
+	if len(endpoints) == 0 {
+		t.Fatal("probe round returned no endpoint")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("probe round waited %v instead of using the remembered probes", elapsed)
 	}
 }
 

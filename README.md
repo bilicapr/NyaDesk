@@ -273,6 +273,34 @@ flutter build ios --debug --no-codesign --no-pub # 未签名真机构建
 | `dist/NyaDesk-win64-<版本>.zip` | Windows x64 便携包。 |
 | `dist/nyadesk_<版本>_amd64.deb` | Ubuntu 24.04 x64 安装包。 |
 
+### 一条命令打全平台（推荐）
+
+`apps/desktop/scripts/release-all.ps1` 把四个平台的打包串起来，连不上的构建机自动跳过并在结尾说明原因，不会卡住整轮发布：
+
+```powershell
+# 全平台（Windows 本机 + WSL 里的 Ubuntu 包 + Mac 构建机上的 macOS 包 + Android APK）
+$env:MAC_PASS = '<Mac 构建机密码>'
+pwsh apps/desktop/scripts/release-all.ps1
+
+# 只打其中几个 / 只看计划
+pwsh apps/desktop/scripts/release-all.ps1 -Targets windows,android
+pwsh apps/desktop/scripts/release-all.ps1 -DryRun
+
+# 打完直接发 Release（草稿 → 上传 → 校验 → 发布）
+pwsh apps/desktop/scripts/release-all.ps1 -Publish
+```
+
+各平台的构建入口也可以单独调用：
+
+| 平台 | 入口 | 依赖与跳过条件 |
+| --- | --- | --- |
+| Windows | 脚本内联：go + cargo + cmake(MSVC) + windeployqt → `dist.sh` → `make-installer.sh` | 需要 `QTDIR`（或 `-QtDir`）、Git Bash、Inno Setup |
+| Ubuntu 24.04 x64 | `scripts/build-linux-wsl.sh`（在 WSL 里跑） | 需要名为 `Debian-13` 的 WSL 发行版（`-WslDistro` 可改），能应答 `wsl -- true`；缺的 apt 包会自动装 |
+| macOS x86_64 | `scripts/build-macos-remote.py` | 需要 `MAC_PASS`，且 `MAC_HOST`（默认 `192.168.31.234`）的 22 端口可连；连不上按「跳过」处理 |
+| Android | `scripts/build-go-net.ps1` + `package-debug.ps1` | 需要 Flutter（`-FlutterPath`） |
+
+脚本按 `CMakeLists.txt` 里的版本号归档产物，写到 `dist/BUILD-REPORT-<版本>.txt`（含每个包的字节数与 SHA-256）。退出码：`0` 全部成功，`1` 有失败，`2` 全部被跳过。`-Publish` 调用的 `scripts/publish-release.ps1` 先建草稿、逐个上传并复核，全部 `uploaded` 后才发布，只附加本轮真实产出的文件。
+
 ### 为非开发机打包 Release 版
 
 `make dist CONFIG=Release` 不会调整所有步骤：它仍把两个守护进程放在 `target/debug/`，并以 `--debug` 部署 Qt。面向非开发机分发时显式构建 Release 产物（在 `apps/desktop/` 下）：

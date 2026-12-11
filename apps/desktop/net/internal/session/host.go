@@ -50,7 +50,12 @@ func (m *Manager) answer(e *entry, allow quicx.Permission) {
 		probeDone <- err
 	}()
 
-	acceptCtx, cancelAccept := context.WithTimeout(e.ctx, 12*time.Second)
+	// The caller only falls back to the relay after its own probe round failed,
+	// which is measured from the moment it received the answer — and that answer
+	// can spend many seconds in a congested signaling channel (a measured session
+	// took 9.9 s). Keep the expectation alive long enough that a slow caller still
+	// finds a host to dial, either directly or through the relay request below.
+	acceptCtx, cancelAccept := context.WithTimeout(e.ctx, hostAcceptTimeout)
 	defer cancelAccept()
 
 	h, relayClean, err := m.acceptDirectOrRelay(acceptCtx, e, pending, probeDone, cancelProbe, peerID)
@@ -106,16 +111,17 @@ func (m *Manager) acceptDirectOrRelay(
 	cancelProbe context.CancelFunc,
 	peerID quicx.PeerIdentity,
 ) (quicx.Handshake, func(), error) {
-	type directRes struct {
-		h   quicx.Handshake
-		err error
+	type result struct {
+		h     quicx.Handshake
+		clean func()
+		err   error
 	}
 	directCtx, cancelDirect := context.WithCancel(ctx)
 	defer cancelDirect()
-	directCh := make(chan directRes, 1)
+	directCh := make(chan result, 1)
 	go func() {
 		h, err := pending.Accept(directCtx)
-		directCh <- directRes{h, err}
+		directCh <- result{h: h, err: err}
 	}()
 
 	startRelay := func() (quicx.Handshake, func(), error) {
@@ -133,7 +139,7 @@ func (m *Manager) acceptDirectOrRelay(
 		start := time.Now()
 		m.log.Info("host accepting session over QUIC relay", "session_id", e.id,
 			"relay_url", e.relayURL, "peer", e.peer)
-		rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+		rctx, rcancel := context.WithTimeout(ctx, 18*time.Second)
 		defer rcancel()
 		pc, _, err := rd.DialRelay(rctx, e.relayURL, e.id, "host", e.peer)
 		if err != nil {
@@ -151,20 +157,38 @@ func (m *Manager) acceptDirectOrRelay(
 		}
 		m.log.Info("host relay quic accepted", "session_id", e.id,
 			"elapsed_ms", time.Since(start).Milliseconds())
-		cancelDirect()
 		m.mu.Lock()
 		e.transport = "relay"
 		m.mu.Unlock()
 		return h, clean, nil
 	}
 
+	// The relay runs in the background: a direct handshake that arrives while it
+	// dials still wins, and a relay that fails does not end the session — the
+	// expectation has to stay open for the caller that is still probing.
+	var relayCh chan result
+	relayFailed := false
+	tryRelay := func() {
+		if relayCh != nil || !e.relayEnabled {
+			return
+		}
+		relayCh = make(chan result, 1)
+		ch := relayCh
+		go func() {
+			h, clean, err := startRelay()
+			ch <- result{h: h, clean: clean, err: err}
+		}()
+	}
+
 	probeFailed := false
 	var probeErr error
+	relayReq := e.relayReq
 	for {
 		select {
 		case res := <-directCh:
-			cancelProbe()
+			directCh = nil
 			if res.err == nil {
+				cancelProbe()
 				m.log.Info("host accepted direct quic handshake", "session_id", e.id,
 					"remote", res.h.RemoteAddr().String())
 				return res.h, nil, nil
@@ -176,14 +200,26 @@ func (m *Manager) acceptDirectOrRelay(
 					"reason", "peer identity mismatch")
 				return quicx.Handshake{}, nil, res.err
 			}
-			if probeFailed && e.relayEnabled {
-				return startRelay()
+			if probeFailed {
+				// The caller may still be probing; hold the expectation open.
+				tryRelay()
+				continue
 			}
 			return quicx.Handshake{}, nil, res.err
-		case <-e.relayReq:
+		case <-relayReq:
 			// Caller explicitly requested relay fallback after direct UDP failed.
 			m.log.Info("host received relay request; switching to relay", "session_id", e.id)
-			return startRelay()
+			relayReq = nil
+			tryRelay()
+		case res := <-relayCh:
+			relayCh = nil
+			if res.err == nil {
+				cancelDirect()
+				return res.h, res.clean, nil
+			}
+			relayFailed = true
+			m.log.Warn("host relay fallback failed; still waiting for a direct handshake",
+				"session_id", e.id, "error", res.err)
 		case err := <-probeDone:
 			probeDone = nil
 			if err != nil {
@@ -191,37 +227,15 @@ func (m *Manager) acceptDirectOrRelay(
 					"relay_enabled", e.relayEnabled)
 				probeFailed = true
 				probeErr = err
-				// Wait briefly for either a direct QUIC handshake (asymmetric probe)
-				// or caller's explicit "relay" signal before giving up.
-				if !e.relayEnabled {
-					// Give asymmetric direct QUIC 1.5s to arrive even if reverse probe missed.
-					waitTimer := time.NewTimer(1500 * time.Millisecond)
-					select {
-					case res := <-directCh:
-						waitTimer.Stop()
-						m.log.Info("host asymmetric direct accept finished", "session_id", e.id,
-							"error", res.err)
-						return res.h, nil, res.err
-					case <-waitTimer.C:
-						m.log.Warn("host asymmetric direct accept timed out", "session_id", e.id,
-							"wait_ms", 1500)
-						cancelDirect()
-						return quicx.Handshake{}, nil, probeErr
-					case <-ctx.Done():
-						waitTimer.Stop()
-						m.log.Debug("host accept canceled during asymmetric wait", "session_id", e.id)
-						cancelDirect()
-						return quicx.Handshake{}, nil, probeErr
-					}
-				}
-			} else {
-				m.log.Info("host probe completed", "session_id", e.id)
+				tryRelay()
+				continue
 			}
+			m.log.Info("host probe completed", "session_id", e.id)
 		case <-ctx.Done():
 			cancelDirect()
 			cancelProbe()
 			m.log.Info("host accept deadline", "session_id", e.id, "probe_error", probeErr,
-				"context_error", ctx.Err())
+				"relay_failed", relayFailed, "context_error", ctx.Err())
 			if probeErr != nil {
 				return quicx.Handshake{}, nil, probeErr
 			}

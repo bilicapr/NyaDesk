@@ -158,6 +158,18 @@ func quicConfig(server bool) *quic.Config {
 	}
 }
 
+// relayHandshakeTimeout is longer than the direct one on purpose: a relayed
+// handshake crosses a WebSocket pump (two extra hops plus the relay worker), so
+// the peer may only start answering seconds after the first Initial. A 3 s idle
+// timeout aborted a healthy relayed handshake in the field.
+const relayHandshakeTimeout = 10 * time.Second
+
+func relayQuicConfig(server bool) *quic.Config {
+	cfg := quicConfig(server)
+	cfg.HandshakeIdleTimeout = relayHandshakeTimeout
+	return cfg
+}
+
 func (t *Transport) tlsConfig(server bool) *tls.Config {
 	cfg := &tls.Config{
 		MinVersion: tls.VersionTLS13, NextProtos: []string{alpn}, Certificates: []tls.Certificate{t.cert},
@@ -297,7 +309,7 @@ func (t *Transport) DialPacketConn(ctx context.Context, pc net.PacketConn, remot
 		return err
 	}
 	tr := &quic.Transport{Conn: pc}
-	conn, err := tr.Dial(ctx, remote, cfg, quicConfig(false))
+	conn, err := tr.Dial(ctx, remote, cfg, relayQuicConfig(false))
 	if err != nil {
 		log.Warn("relay quic dial failed", "session_id", id, "remote", remote.String(),
 			"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
@@ -332,7 +344,7 @@ func (t *Transport) AcceptPacketConn(ctx context.Context, pc net.PacketConn, id 
 		return err
 	}
 	tr := &quic.Transport{Conn: pc}
-	l, err := tr.Listen(cfg, quicConfig(true))
+	l, err := tr.Listen(cfg, relayQuicConfig(true))
 	if err != nil {
 		log.Warn("relay quic listener failed", "session_id", id, "error", err)
 		_ = tr.Close()
