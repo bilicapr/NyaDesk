@@ -16,6 +16,10 @@ void loadBundledFonts() {
     const QString appDir = QCoreApplication::applicationDirPath();
     const QStringList searchDirs{
         QDir(appDir).filePath(QStringLiteral("fonts")),
+        // A macOS bundle cannot keep fonts beside the executable: every file in
+        // Contents/MacOS is a nested code object to codesign, which refuses to
+        // seal a .ttf there. The packager therefore installs them as resources.
+        QDir(appDir).filePath(QStringLiteral("../Resources/fonts")),
         QDir(appDir).filePath(QStringLiteral("../../../ui/assets/fonts")),
     };
     QString primaryFamily;

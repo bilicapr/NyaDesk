@@ -59,7 +59,9 @@ install -m 0755 "$build_dir/ui/nyadesk"        "$bundle/Contents/MacOS/nyadesk"
 install -m 0755 "$build_dir/nyadesk-net"       "$bundle/Contents/MacOS/nyadesk-net"
 install -m 0755 "$build_dir/cargo/release/nyadesk-host" "$bundle/Contents/MacOS/nyadesk-host"
 install -m 0755 "$build_dir/cargo/release/libnyadesk_core.dylib" "$bundle/Contents/MacOS/libnyadesk_core.dylib"
-cp -R "$build_dir/ui/fonts" "$bundle/Contents/MacOS/fonts"
+# Resource data, not code: codesign treats every file under Contents/MacOS as a
+# nested code object and fails to seal the bundle when a .ttf sits there.
+cp -R "$build_dir/ui/fonts" "$bundle/Contents/Resources/fonts"
 
 cat >"$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -85,6 +87,12 @@ PLIST
 # it next to the executable, so add that rpath before deploying Qt.
 install_name_tool -add_rpath @executable_path "$bundle/Contents/MacOS/nyadesk" 2>/dev/null || true
 install_name_tool -add_rpath @executable_path "$bundle/Contents/MacOS/nyadesk-host" 2>/dev/null || true
+# The host links ScreenCaptureKit, which drags in the Swift runtime. Those
+# dylibs live in the dyld shared cache under /usr/lib/swift and are referenced
+# as @rpath/, but nothing adds that directory to the search path for a
+# non-Swift-built binary, so the host dies at startup with
+# "Library not loaded: @rpath/libswiftCore.dylib" unless it is added here.
+install_name_tool -add_rpath /usr/lib/swift "$bundle/Contents/MacOS/nyadesk-host" 2>/dev/null || true
 
 deployqt=$(command -v macdeployqt || true)
 if [[ -z $deployqt && -n $qt_prefix ]]; then
@@ -102,19 +110,33 @@ fi
 
 # ---- sign -------------------------------------------------------------------
 # Ad-hoc is the only option without a Developer ID, and Apple silicon refuses to
-# run an unsigned arm64 binary at all, so sign every nested Mach-O first and the
-# bundle last.
+# run an unsigned arm64 binary at all. codesign seals a bundle only after every
+# nested code object is signed, and it treats anything under Contents/MacOS or
+# Contents/Frameworks as nested code, so sign innermost first and let a failure
+# abort the package: an unsigned dmg that cannot launch is worse than no dmg.
 if command -v codesign >/dev/null; then
-  find "$bundle/Contents" \( -name '*.dylib' -o -name '*.so' \) -print0 2>/dev/null |
-    xargs -0 -I{} codesign --force --sign - --timestamp=none {} 2>/dev/null || true
+  sign() {
+    codesign --force --sign - --timestamp=none "$1" || {
+      echo "[dist-macos] codesign failed for $1" >&2
+      exit 1
+    }
+  }
   if [[ -d $bundle/Contents/Frameworks ]]; then
-    find "$bundle/Contents/Frameworks" -maxdepth 2 -name '*.framework' -print0 2>/dev/null |
-      xargs -0 -I{} codesign --force --sign - --timestamp=none {} 2>/dev/null || true
+    while IFS= read -r -d '' fw; do sign "$fw"; done \
+      < <(find "$bundle/Contents/Frameworks" -maxdepth 2 -name '*.framework' -print0)
+    while IFS= read -r -d '' lib; do sign "$lib"; done \
+      < <(find "$bundle/Contents/Frameworks" \( -name '*.dylib' -o -name '*.so' \) -print0)
   fi
+  while IFS= read -r -d '' lib; do sign "$lib"; done \
+    < <(find "$bundle/Contents/MacOS" \( -name '*.dylib' -o -name '*.so' \) -print0)
   for helper in nyadesk-net nyadesk-host; do
-    codesign --force --sign - --timestamp=none "$bundle/Contents/MacOS/$helper" 2>/dev/null || true
+    [[ -f $bundle/Contents/MacOS/$helper ]] && sign "$bundle/Contents/MacOS/$helper"
   done
-  codesign --force --sign - --timestamp=none "$bundle" 2>/dev/null || true
+  sign "$bundle"
+  codesign --verify --deep --strict "$bundle" || {
+    echo "[dist-macos] the signed bundle does not verify" >&2
+    exit 1
+  }
 fi
 
 # ---- package ----------------------------------------------------------------
