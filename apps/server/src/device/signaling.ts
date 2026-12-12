@@ -7,6 +7,8 @@ type ParsedFrame = { ok: true; message: SignalMessage }
   | { ok: false; error: string; closeCode: number };
 
 export function isOversized(text: string): boolean {
+  // UTF-8 needs at most three bytes per UTF-16 code unit, including lone surrogates.
+  if (text.length * 3 <= MAX_MESSAGE_BYTES) return false;
   return text.length > MAX_MESSAGE_BYTES || encoder.encode(text).byteLength > MAX_MESSAGE_BYTES;
 }
 

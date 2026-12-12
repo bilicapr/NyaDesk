@@ -76,6 +76,10 @@ class _AppShellState extends State<AppShell> {
               TitleBar(window: widget.window),
               Expanded(
                 child: Row(
+                  // Stretch, not the Row default of centre: pages that are
+                  // shorter than the window must still start at the top edge,
+                  // or the settings header drifts down on the 画质/网络 tabs.
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
                     _Sidebar(
                       tab: _tab,
@@ -96,16 +100,20 @@ class _AppShellState extends State<AppShell> {
   Widget _page(AppController controller) {
     return switch (_tab) {
       ShellTab.assist => AssistPage(
-          controller: controller,
-          onOpenSettings: () => _select(ShellTab.settings),
-        ),
+        controller: controller,
+        onOpenSettings: () => _select(ShellTab.settings),
+      ),
       ShellTab.favorites => FavoritesPage(controller: controller),
-      ShellTab.session => SessionPage(controller: controller),
+      ShellTab.session when controller.hasSession => SessionPage(
+        key: ValueKey(controller.sessionId),
+        controller: controller,
+      ),
+      ShellTab.session => const SizedBox.shrink(),
       ShellTab.settings => SettingsPage(controller: controller),
       ShellTab.debugLog => DebugLogPage(
-          controller: controller,
-          onBack: () => _select(ShellTab.assist),
-        ),
+        controller: controller,
+        onBack: () => _select(ShellTab.assist),
+      ),
     };
   }
 }
@@ -278,7 +286,7 @@ class _SignalStatus extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final connected = controller.online;
+    final connected = controller.serverConnected;
     final color = connected ? NyaColors.accent : NyaColors.textMuted;
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 0, 16, 10),

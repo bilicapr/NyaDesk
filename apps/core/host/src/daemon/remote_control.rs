@@ -162,6 +162,8 @@ impl Host<'_> {
                                 nyadesk_core::encode::h264::MAX_WIDTH,
                                 nyadesk_core::encode::h264::MAX_HEIGHT,
                             ),
+                            "2160p" => (3840, 2160),
+                            "1440p" => (2560, 1440),
                             "1080p" => (1920, 1080),
                             "720p" => (1280, 720),
                             "540p" => (960, 540),

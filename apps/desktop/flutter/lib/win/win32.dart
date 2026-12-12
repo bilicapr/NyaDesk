@@ -25,6 +25,8 @@ final class Win32Window implements ShellWindow {
         _user32.lookupFunction<_VoidFn, _VoidFnDart>('ReleaseCapture');
     _dwmSet = _dwm.lookupFunction<_DwmSetNative, _DwmSetDart>(
         'DwmSetWindowAttribute');
+    _callWindowProc = _user32.lookupFunction<_CallProcNative, _CallProcDart>(
+        'CallWindowProcW');
   }
 
   factory Win32Window.attach({String title = 'NyaDesk'}) {
@@ -60,6 +62,7 @@ final class Win32Window implements ShellWindow {
   static const int _dwmaSystemBackdropType = 38;
   static const int _dwmaBorderColor = 34;
   static const int _wmClose = 0x0010;
+  static const int _gwlWndProc = -4;
 
   final int _hwnd;
   final DynamicLibrary _user32;
@@ -70,6 +73,7 @@ final class Win32Window implements ShellWindow {
   late final _SendMessageDart _sendMessage;
   late final _VoidFnDart _releaseCapture;
   late final _DwmSetDart _dwmSet;
+  late final _CallProcDart _callWindowProc;
 
   @override
   bool get isValid => _hwnd != 0;
@@ -83,6 +87,23 @@ final class Win32Window implements ShellWindow {
     _setTitleBar(_hwnd, _gwlStyle, stripped);
     _setPos(_hwnd, 0, 0, 0, 0, 0,
         _swpNoMove | _swpNoSize | _swpNoZOrder | _swpFrameChanged);
+  }
+
+  /// Hooks WM_CLOSE so the shell can release the daemon pipe while the window is
+  /// still alive. The engine joins the pipe reader isolate on exit, and that
+  /// isolate waits inside a blocking ReadFile, so a closed pipe is the only way
+  /// the process leaves promptly.
+  @override
+  void onClosing(void Function() callback) {
+    if (!isValid) return;
+    _closeRequested = callback;
+    _chainedProc = _callWindowProc;
+    _shellProc ??= NativeCallable<_WndProcNative>.isolateLocal(
+      _shellWindowProc,
+      exceptionalReturn: 0,
+    );
+    _previousProc =
+        _setTitleBar(_hwnd, _gwlWndProc, _shellProc!.nativeFunction.address);
   }
 
   /// Windows 11 rounded corners (DWMWCP_ROUND).
@@ -192,17 +213,27 @@ final class Win32Window implements ShellWindow {
     final rect = calloc<_Rect>();
     final info = calloc<_MonitorInfo>();
     try {
+      // The window's own DPI wins over the engine's ratio: on a 150% display the
+      // first post-frame callback still reports 1.0, and sizing from that
+      // shrinks the window to 980 physical pixels, which clips the layout and
+      // hides the bottom of the sidebar until the user drags it bigger.
       var dpi = 96;
-      final reportedRatio = devicePixelRatio;
-      if (reportedRatio != null && reportedRatio >= 0.5 && reportedRatio <= 5) {
-        dpi = (reportedRatio * 96).round();
-      } else {
-        try {
-          final reported = getDpi(_hwnd);
-          if (reported >= 48 && reported <= 480) dpi = reported;
-        } on Object {
-          dpi = 96;
+      var answered = false;
+      try {
+        final reported = getDpi(_hwnd);
+        if (reported >= 48 && reported <= 480) {
+          dpi = reported;
+          answered = true;
         }
+      } on Object {
+        answered = false;
+      }
+      final reportedRatio = devicePixelRatio;
+      if (!answered &&
+          reportedRatio != null &&
+          reportedRatio >= 0.5 &&
+          reportedRatio <= 5) {
+        dpi = (reportedRatio * 96).round();
       }
       final wantW = width * dpi ~/ 96;
       final wantH = height * dpi ~/ 96;
@@ -281,6 +312,23 @@ final class Win32Window implements ShellWindow {
     post(_hwnd, message, 0, 0);
   }
 }
+
+/// Process-wide window-procedure state: the shell owns a single window, and the
+/// native callback must stay reachable (and therefore alive) for its lifetime.
+NativeCallable<_WndProcNative>? _shellProc;
+int _previousProc = 0;
+void Function()? _closeRequested;
+late final _CallProcDart _chainedProc;
+
+int _shellWindowProc(int hwnd, int message, int wParam, int lParam) {
+  if (message == Win32Window._wmClose) _closeRequested?.call();
+  return _chainedProc(_previousProc, hwnd, message, wParam, lParam);
+}
+
+typedef _WndProcNative = IntPtr Function(IntPtr, Uint32, UintPtr, IntPtr);
+typedef _CallProcNative = IntPtr Function(
+    IntPtr, IntPtr, Uint32, UintPtr, IntPtr);
+typedef _CallProcDart = int Function(int, int, int, int, int);
 
 typedef _SetLongNative = IntPtr Function(IntPtr, Int32, IntPtr);
 typedef _SetLongDart = int Function(int, int, int);

@@ -2,11 +2,12 @@ export function isWebSocketUpgrade(request: Request): boolean {
   return request.method === "GET" && request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 }
 
-export function upgradeSocket(ctx: DurableObjectState, attachment: object): Response {
+export function upgradeSocket(ctx: DurableObjectState, attachment: object, protocol?: string): Response {
   const [client, server] = Object.values(new WebSocketPair());
   ctx.acceptWebSocket(server);
   server.serializeAttachment(attachment);
-  return new Response(null, { status: 101, webSocket: client });
+  const headers = protocol ? { "Sec-WebSocket-Protocol": protocol } : undefined;
+  return new Response(null, { status: 101, webSocket: client, headers });
 }
 
 export function closeSocket(ws: WebSocket, code: number, reason: string): void {

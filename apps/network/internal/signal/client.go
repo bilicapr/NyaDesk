@@ -509,8 +509,11 @@ func reconnectDelay(attempt int) time.Duration {
 func (c *Client) Run(ctx context.Context, name, platform string, received func(Message), status func(bool, error)) {
 	log := c.logger()
 	attempt := 0
+	first := true
 	for ctx.Err() == nil {
 		token := c.identity.Token(c.base)
+		cold := first && token != ""
+		first = false
 		var err error
 		if token == "" {
 			log.Info("signaling registration starting", "host", signalHost(c.base),
@@ -525,7 +528,7 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 		}
 		if err == nil {
 			var connectedFor time.Duration
-			connectedFor, err = c.connection(ctx, token, received, status)
+			connectedFor, err = c.connection(ctx, token, cold, received, status)
 			if connectedFor >= reconnectStableAfter {
 				attempt = 0
 			}
@@ -560,15 +563,26 @@ func (c *Client) Run(ctx context.Context, name, platform string, received func(M
 // connection runs one WebSocket session and returns how long it stayed usable.
 // A zero duration means the handshake never completed, so the caller keeps its
 // current reconnect backoff.
-func (c *Client) connection(ctx context.Context, token string, received func(Message), status func(bool, error)) (time.Duration, error) {
+func (c *Client) connection(ctx context.Context, token string, cold bool, received func(Message), status func(bool, error)) (time.Duration, error) {
 	log := c.logger()
 	start := time.Now()
 	helloCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	log.Info("signaling websocket dialing", "host", signalHost(c.base),
 		"token_prefix", tokenPrefix(token), "token_len", len(token))
+	// Only shorten a stalled cold TLS handshake. Registration and retries
+	// keep the shared pool and its full timeout.
+	hc := c.http
+	if tr, ok := hc.Transport.(*http.Transport); cold && ok && tr.TLSHandshakeTimeout > 2500*time.Millisecond && strings.HasPrefix(c.base, "https://") {
+		transport := tr.Clone()
+		transport.TLSHandshakeTimeout = 2500 * time.Millisecond
+		defer transport.CloseIdleConnections()
+		copyClient := *hc
+		copyClient.Transport = transport
+		hc = &copyClient
+	}
 	conn, resp, err := websocket.Dial(helloCtx, c.base+"/v1/ws", &websocket.DialOptions{
-		HTTPClient: c.http, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+		HTTPClient: hc, HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
 	})
 	if err != nil {
 		status := 0

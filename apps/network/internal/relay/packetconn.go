@@ -84,6 +84,8 @@ type PacketConn struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	incoming   chan []byte
+	outgoing   chan []byte // nil unless the server selected batchProtocol
+	writeWake  chan struct{}
 	closed     chan struct{}
 	closeOnce  sync.Once
 	writeMu    sync.Mutex
@@ -167,8 +169,9 @@ func DialAuth(ctx context.Context, httpClient *http.Client, baseURL string, auth
 	dialCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(dialCtx, u, &websocket.DialOptions{
-		HTTPClient: httpClient,
-		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + auth.Token}},
+		HTTPClient:   httpClient,
+		Subprotocols: []string{batchProtocol},
+		HTTPHeader:   http.Header{"Authorization": []string{"Bearer " + auth.Token}},
 	})
 	if err != nil {
 		log.Warn("relay websocket dial failed", "endpoint", relayHost(baseURL),
@@ -176,7 +179,11 @@ func DialAuth(ctx context.Context, httpClient *http.Client, baseURL string, auth
 			"error", err)
 		return nil, nil, err
 	}
-	conn.SetReadLimit(maxRelayPacket)
+	if conn.Subprotocol() == batchProtocol {
+		conn.SetReadLimit(maxBatchBytes)
+	} else {
+		conn.SetReadLimit(maxRelayPacket)
+	}
 	pctx, pcancel := context.WithCancel(context.Background())
 	peerRole := "host"
 	if role == "host" {
@@ -199,6 +206,11 @@ func DialAuth(ctx context.Context, httpClient *http.Client, baseURL string, auth
 	log.Info("relay websocket connected", "endpoint", relayHost(baseURL),
 		"local", pc.local.String(), "remote", pc.remote.String(),
 		"elapsed_ms", time.Since(start).Milliseconds())
+	if conn.Subprotocol() == batchProtocol {
+		pc.outgoing = make(chan []byte, 4*maxBatchCount)
+		pc.writeWake = make(chan struct{})
+		go pc.writeLoop()
+	}
 	go pc.readLoop()
 	return pc, pc.remote, nil
 }
@@ -235,16 +247,27 @@ func (p *PacketConn) readLoop() {
 			stat()
 			continue
 		}
-		packets++
-		bytes += uint64(len(data))
-		select {
-		case p.incoming <- data:
-		case <-p.closed:
-			return
-		default:
-			// UDP-like semantics: drop oldest or incoming packet when receive queue overflows
-			// rather than deadlocking the WebSocket reader.
-			drops++
+		var records [maxBatchCount][]byte
+		records[0] = data
+		count := 1
+		if p.outgoing != nil {
+			count = splitBatch(data, &records)
+			if count == 0 {
+				log.Warn("invalid relay batch")
+				return
+			}
+		}
+		for _, packet := range records[:count] {
+			packets++
+			bytes += uint64(len(packet))
+			select {
+			case p.incoming <- packet:
+			case <-p.closed:
+				return
+			default:
+				// Preserve UDP-like overflow semantics per datagram.
+				drops++
+			}
 		}
 		stat()
 	}
@@ -316,9 +339,14 @@ func (p *PacketConn) WriteTo(buf []byte, _ net.Addr) (int, error) {
 	// interrupt source; quic-go's own PTO and the session write timeout
 	// (session.go) are responsible for convergence.
 	t0 := time.Now()
-	p.writeMu.Lock()
-	err := p.conn.Write(p.ctx, websocket.MessageBinary, buf)
-	p.writeMu.Unlock()
+	var err error
+	if p.outgoing != nil {
+		err = p.enqueue(buf)
+	} else {
+		p.writeMu.Lock()
+		err = p.conn.Write(p.ctx, websocket.MessageBinary, buf)
+		p.writeMu.Unlock()
+	}
 	us := uint64(time.Since(t0).Microseconds())
 	attempts := p.wrAttempts.Add(1)
 	if err == nil {
@@ -400,6 +428,10 @@ func (p *PacketConn) SetReadDeadline(t time.Time) error {
 func (p *PacketConn) SetWriteDeadline(t time.Time) error {
 	p.deadlineMu.Lock()
 	p.writeDL = t
+	if p.writeWake != nil {
+		close(p.writeWake)
+		p.writeWake = make(chan struct{})
+	}
 	p.deadlineMu.Unlock()
 	return nil
 }

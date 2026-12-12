@@ -21,6 +21,10 @@ type PendingChallenge = {
 };
 
 export class DeviceCredentials {
+  // Only this DO mutates its token. Update the cache synchronously before
+  // closing sessions; a new instance reads storage again after hibernation.
+  private currentHash?: string;
+
   constructor(
     private readonly storage: DurableObjectStorage,
     private readonly onTokenChanged: (deviceId: string) => Promise<void>,
@@ -52,11 +56,16 @@ export class DeviceCredentials {
   }
 
   private tokenHash(): string | undefined {
+    if (this.currentHash !== undefined) return this.currentHash;
     const stored = this.storage.kv.get<string>(TOKEN_HASH_KEY);
-    if (stored !== undefined) return stored;
+    if (stored !== undefined) {
+      this.currentHash = stored;
+      return stored;
+    }
     const legacy = this.record()?.tokenHash;
     // One-time migration: after this write, frame checks stop loading the record.
     if (legacy !== undefined) this.storage.kv.put(TOKEN_HASH_KEY, legacy);
+    this.currentHash = legacy;
     return legacy;
   }
 
@@ -128,9 +137,10 @@ export class DeviceCredentials {
       device_id: deviceId, pubkey_b64: challenge.pubkey_b64, fingerprint: challenge.fingerprint,
       name, platform, tokenHash,
     });
-    // Duplicate the hash under the compact key read on every frame; the copy in
+    // Keep a compact key for the first check after hibernation; the copy in
     // the record stays for compatibility with the record-based checks.
     this.storage.kv.put(TOKEN_HASH_KEY, tokenHash);
+    this.currentHash = tokenHash;
     await this.onTokenChanged(deviceId);
     return ok({ device_token, device_id: deviceId });
   }
@@ -143,6 +153,7 @@ export class DeviceCredentials {
     delete device.tokenHash;
     this.storage.kv.put(DEVICE_KEY, device);
     this.storage.kv.delete(TOKEN_HASH_KEY);
+    this.currentHash = undefined;
     await this.onTokenChanged(device.device_id);
     return ok({ ok: true });
   }

@@ -5,6 +5,7 @@ const PEERS_KEY = "peers";
 // The table lives in one device's DO, so this is the per-device subscription
 // cap. Entries are always refreshed (never accumulated) per peer ID.
 const MAX_ACTIVE_PEERS = 32;
+const REFRESH_WINDOW_MS = 1000;
 
 /**
  * Tracks which devices must hear about this device's online state.
@@ -16,6 +17,9 @@ const MAX_ACTIVE_PEERS = 32;
  * leave the peer with a stuck "online" state.
  */
 export class DevicePresence {
+  private peers?: Record<string, number>;
+  private flushTimer?: ReturnType<typeof setTimeout>;
+
   constructor(
     private readonly kv: DurableObjectStorage["kv"],
     private readonly devices: Env["DEVICE_DO"],
@@ -24,11 +28,28 @@ export class DevicePresence {
 
   track(peerId: string): void {
     const now = Date.now();
-    const peers = this.activePeers(now).filter(([peer]) => peer !== peerId);
-    peers.sort((a, b) => b[1] - a[1]);
-    peers.unshift([peerId, now + FIVE_MINUTES_MS]);
-    this.write(peers.slice(0, MAX_ACTIVE_PEERS));
-    void this.alarms.schedule(now + FIVE_MINUTES_MS).catch(() => {});
+    const peers = this.readPeers();
+    const expiry = now + FIVE_MINUTES_MS;
+    if (peers[peerId] > now) {
+      // Update the exact TTL immediately, but share one trailing write across
+      // a burst. A crash before it runs loses only the latest refresh window.
+      const elapsed = expiry - peers[peerId];
+      if (elapsed !== 0) {
+        peers[peerId] = expiry;
+        if (elapsed >= REFRESH_WINDOW_MS) this.writeEntries(peers);
+        else this.flushTimer ??= setTimeout(() => this.writeEntries(this.readPeers()), REFRESH_WINDOW_MS);
+      }
+    } else {
+      // Persist new subscriptions and evictions immediately. Only sort when full.
+      const active = this.activePeers(now);
+      if (active.length >= MAX_ACTIVE_PEERS) {
+        active.sort((a, b) => b[1] - a[1]);
+        active.length = MAX_ACTIVE_PEERS - 1;
+      }
+      active.unshift([peerId, expiry]);
+      this.writeEntries(Object.fromEntries(active));
+    }
+    void this.alarms.schedule(expiry).catch(() => {});
   }
 
   async broadcast(deviceId: string, online: boolean, peers = this.activePeers(Date.now()).map(([peer]) => peer)): Promise<void> {
@@ -61,15 +82,16 @@ export class DevicePresence {
   }
 
   private readPeers(): Record<string, number> {
-    return this.kv.get<Record<string, number>>(PEERS_KEY) ?? {};
-  }
-
-  private write(peers: [string, number][]): void {
-    this.writeEntries(Object.fromEntries(peers));
+    return this.peers ??= this.kv.get<Record<string, number>>(PEERS_KEY) ?? {};
   }
 
   private writeEntries(peers: Record<string, number>): void {
     this.kv.put(PEERS_KEY, peers);
+    this.peers = peers;
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
   }
 
   /** Arms the next sweep for the earliest remaining subscription. */

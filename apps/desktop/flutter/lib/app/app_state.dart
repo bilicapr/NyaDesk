@@ -23,23 +23,54 @@ void debugLog(String message) {
   _logFile?.write('${DateTime.now().toIso8601String()} $message\n');
 }
 
+/// One IPC connection, including the streams and RPCs that belong to it.
+final class DaemonLink {
+  DaemonLink({
+    required this.helloResult,
+    required this.events,
+    required this.closed,
+    required this.videoFrames,
+    required this.call,
+    required this.sendInput,
+    required this.close,
+  });
+
+  final Map<String, dynamic> helloResult;
+  final Stream<DaemonEvent> events;
+  final Stream<Object> closed;
+  final Stream<Uint8List> videoFrames;
+  final Future<Map<String, dynamic>> Function(String, Map<String, dynamic>)
+  call;
+  final Future<void> Function(Map<String, dynamic>) sendInput;
+  final Future<void> Function() close;
+}
+
 /// Owns the daemon connection and every piece of state the shell renders.
 ///
 /// The Qt client keeps the same responsibilities split across `NetClient`,
 /// `DeviceStore` and `SessionController`; here one controller keeps the Flutter
 /// tree rebuildable with a single listener.
 final class AppController extends ChangeNotifier {
-  AppController({this.profile = 'default'});
+  AppController({this.profile = 'default'}) : _connect = null;
+
+  @visibleForTesting
+  AppController.forTesting(this._connect) : profile = 'test';
+
+  final Future<DaemonLink> Function()? _connect;
 
   final String profile;
 
   late final DaemonLauncher _launcher = DaemonLauncher(log: debugLog);
 
-  NetClient? _client;
+  DaemonLink? _client;
+  Timer? _signalTimer;
+  int _refreshId = 0;
+  final Map<String, bool> _localFlags = {};
   StreamSubscription<DaemonEvent>? _events;
   StreamSubscription<Object>? _closed;
   Timer? _retry;
   bool _disposed = false;
+  bool _released = false;
 
   DaemonState _state = DaemonState.idle;
   String? _lastError;
@@ -55,8 +86,7 @@ final class AppController extends ChangeNotifier {
   String get deviceId => '${_identity['device_id'] ?? '—'}';
   String get deviceName => '${_identity['name'] ?? 'NyaDesk'}';
   String get version => '${_identity['version'] ?? '0.0.0'}';
-  bool get serverConnected =>
-      _identity['server_connected'] == true || _deviceInfo['server_connected'] == true;
+  bool get serverConnected => online && _deviceInfo['server_connected'] == true;
   Map<String, dynamic> get deviceInfo => _deviceInfo;
   Map<String, dynamic>? get incoming => _incoming;
   Map<String, dynamic> get sessionState => _sessionState;
@@ -73,13 +103,14 @@ final class AppController extends ChangeNotifier {
   /// True once a session exists and has not ended, so the shell can show the
   /// remote screen tab.
   bool get hasSession {
-    if (sessionId == null) return false;
+    if (!online || sessionId == null) return false;
     final state = '${_sessionState['state'] ?? ''}';
     return state != 'closed' && state != 'failed' && state != 'ended';
   }
 
   /// True while the media path is up and input may be sent.
-  bool get sessionConnected => '${_sessionState['state'] ?? ''}' == 'connected';
+  bool get sessionConnected =>
+      hasSession && _sessionState['state'] == 'connected';
 
   /// Platform reported by the daemon for the controlled side.
   String? get peerPlatform => _sessionState['peer_platform']?.toString();
@@ -91,7 +122,7 @@ final class AppController extends ChangeNotifier {
   Future<void> sendInput(Map<String, dynamic> event) async {
     final client = _client;
     final id = sessionId;
-    if (client == null || id == null) return;
+    if (!sessionConnected || client == null || id == null) return;
     try {
       await client.sendInput({'session_id': id, 'event': event});
     } on Object catch (error) {
@@ -99,35 +130,54 @@ final class AppController extends ChangeNotifier {
     }
   }
 
+  /// Releases the daemon pipe when the window is closing. The reader isolate
+  /// waits inside a blocking ReadFile; the engine joins that isolate on exit, so
+  /// without this the process lingers for seconds after the window disappears.
+  void releaseTransport() {
+    if (_released) return;
+    _released = true;
+    _retry?.cancel();
+    _detach();
+  }
+
   Future<void> start() async {
-    if (_state == DaemonState.connecting) return;
+    if (_disposed || online || _state == DaemonState.connecting) return;
+    _retry?.cancel();
     _set(DaemonState.connecting, null);
-    debugLog('start: profile=$profile');
+    if (_connect == null) debugLog('start: profile=$profile');
     try {
-      final client = await _connectOrLaunch();
+      final client = await (_connect ?? _connectOrLaunch)();
       if (_disposed) {
         await client.close();
         return;
       }
       _client = client;
       _identity = client.helloResult;
-      debugLog('hello: $_identity');
-      _events = client.events.listen(_onEvent);
+      _deviceInfo = {
+        ..._localFlags,
+        'server_connected': _identity['server_connected'] == true,
+      };
+      _events = client.events.listen((event) {
+        if (identical(client, _client)) _onEvent(event);
+      });
       _closed = client.closed.listen((error) {
+        if (!identical(client, _client)) return;
         _note('daemon link closed: $error');
         _handleDisconnect();
       });
       _set(DaemonState.online, null);
       await refresh();
     } on Object catch (error) {
-      debugLog('start failed: $error');
+      if (_disposed) return;
+      _detach();
+      if (_connect == null) debugLog('start failed: $error');
       _set(DaemonState.offline, '$error');
       _scheduleRetry();
     }
   }
 
   /// Connects to the daemon, starting one when nothing is listening yet.
-  Future<NetClient> _connectOrLaunch() async {
+  Future<DaemonLink> _connectOrLaunch() async {
     if (!await daemonChannelListening(profile)) {
       debugLog('no daemon listening; launching one');
       if (!await _launcher.ensure(profile)) {
@@ -141,18 +191,53 @@ final class AppController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     }
-    return NetClient.connect(profile: profile);
+    final client = await NetClient.connect(profile: profile);
+    return DaemonLink(
+      helloResult: client.helloResult,
+      events: client.events,
+      closed: client.closed,
+      videoFrames: client.videoFrames,
+      call: client.call,
+      sendInput: client.sendInput,
+      close: client.close,
+    );
   }
 
-  Future<void> refresh() async {
+  Future<void> refresh() => _refresh(signalOnly: false);
+
+  // There is no signaling-state event. Poll only after the previous request
+  // finishes; a manual refresh supersedes any older response.
+  Future<void> _refresh({required bool signalOnly}) async {
     final client = _client;
     if (client == null) return;
+    _signalTimer?.cancel();
+    final request = ++_refreshId;
+    bool current() => identical(client, _client) && request == _refreshId;
     try {
-      _deviceInfo = await client.call('device.info');
-      _identity = {..._identity, ..._deviceInfo};
-      if (!_disposed) notifyListeners();
+      final info = await client.call('device.info', const {});
+      if (!current()) return;
+      if (signalOnly) {
+        final connected = info['server_connected'] == true;
+        if (connected == serverConnected) return;
+        _deviceInfo = {..._deviceInfo, 'server_connected': connected};
+      } else {
+        _deviceInfo = {...info, ..._localFlags};
+        _identity = {..._identity, ...info};
+      }
+      notifyListeners();
     } on Object catch (error) {
+      if (!current()) return;
       _note('device.info failed: $error');
+      if (serverConnected) {
+        _deviceInfo = {..._deviceInfo, 'server_connected': false};
+        notifyListeners();
+      }
+    } finally {
+      if (current()) {
+        _signalTimer = Timer(const Duration(seconds: 5), () {
+          if (current()) unawaited(_refresh(signalOnly: true));
+        });
+      }
     }
   }
 
@@ -182,25 +267,41 @@ final class AppController extends ChangeNotifier {
     _note('session.connect -> $result');
   }
 
-  /// Mirrors one boolean setting locally and forwards it to the daemon.
+  /// Writes a settings patch to the daemon and reloads the cached values.
   ///
-  /// The switch must feel instant even when the daemon does not implement the
-  /// key yet, so the local copy wins and the round-trip only logs failures.
-  Future<void> setFlag(String key, bool value) async {
+  /// All settings controls write through here, so what the page shows is what
+  /// the daemon stored in settings.json rather than a local guess. A failure
+  /// surfaces to the caller instead of being swallowed.
+  Future<void> updateSettings(Map<String, dynamic> patch) async {
+    if (patch.isEmpty) return;
+    await call('settings.update', patch);
+    await refresh();
+  }
+
+  /// Asks the signaling server for a fresh temporary pairing code.
+  Future<void> refreshPairing() async {
+    await call('pairing.create', const {});
+    await refresh();
+  }
+
+  /// Mirrors a client-only preference so widgets rebuild immediately.
+  ///
+  /// These keys have no daemon field; callers persist them in the UI settings
+  /// store. The daemon must not be asked to store a setting it does not have,
+  /// which is what previously produced a silent NOT_SUPPORTED failure.
+  void setLocalFlag(String key, bool value) {
+    _localFlags[key] = value;
     _deviceInfo = {..._deviceInfo, key: value};
     notifyListeners();
-    try {
-      await call('settings.set', {'key': key, 'value': value});
-    } on Object catch (error) {
-      _note('settings.set $key failed: $error');
-    }
   }
 
   Future<void> accept() async {
+    final client = _client;
     final session = _incoming;
     final id = session?['session_id'] ?? _sessionState['session_id'];
     if (id == null) return;
     await call('session.accept', {'session_id': '$id', 'control': true});
+    if (!identical(client, _client) || !identical(session, _incoming)) return;
     _incoming = null;
     notifyListeners();
   }
@@ -215,28 +316,38 @@ final class AppController extends ChangeNotifier {
   }
 
   Future<void> hangUp() async {
-    final id = _sessionState['session_id'];
-    if (id != null) {
-      await call('session.close', {'session_id': '$id'});
-    }
+    final client = _client;
+    final id = sessionId;
+    if (client == null || id == null) return;
+    await call('session.close', {'session_id': id});
+    if (!identical(client, _client) || id != sessionId) return;
     _sessionState = const {};
+    _lastStats = const {};
     notifyListeners();
   }
 
   void _onEvent(DaemonEvent event) {
+    final data = event.asMap;
+    final id = data['session_id'];
     switch (event.name) {
       case 'session.incoming':
-        _incoming = event.asMap;
-        _note('incoming session from ${event.asMap['name'] ?? event.asMap['device_id']}');
+        _incoming = data;
+        _note('incoming session from ${data['name'] ?? data['device_id']}');
       case 'session.state':
-        _sessionState = event.asMap;
-        final state = _sessionState['state'];
-        _note('session state: $state');
-        if (state == 'closed' || state == 'failed' || state == 'ended') {
-          _sessionState = {..._sessionState, 'state': state};
+        final state = data['state'];
+        if (id is! String || id.isEmpty || state is! String || state.isEmpty) {
+          return;
         }
+        final ended =
+            state == 'closed' || state == 'failed' || state == 'ended';
+        if (ended && _incoming?['session_id'] == id) _incoming = null;
+        if (ended && id != sessionId) break;
+        if (id != sessionId || ended) _lastStats = const {};
+        _sessionState = data;
+        _note('session state: $state');
       case 'session.stats':
-        _lastStats = event.asMap;
+        if (!sessionConnected || id != sessionId) return;
+        _lastStats = data;
       case 'session.permission':
         _note('permission: ${event.asMap}');
       case 'pairing.updated':
@@ -248,19 +359,29 @@ final class AppController extends ChangeNotifier {
   }
 
   void _note(String message) {
-    _log.insert(0, {
-      'at': DateTime.now(),
-      'message': message,
-    });
+    _log.insert(0, {'at': DateTime.now(), 'message': message});
     if (_log.length > 200) _log.removeLast();
   }
 
-  void _handleDisconnect() {
+  void _detach() {
+    final client = _client;
+    _client = null;
+    _signalTimer?.cancel();
+    _signalTimer = null;
+    _incoming = null;
+    _sessionState = const {};
+    _lastStats = const {};
+    _identity = const {};
+    _deviceInfo = {..._localFlags, 'server_connected': false};
     _events?.cancel();
     _closed?.cancel();
     _events = null;
     _closed = null;
-    _client = null;
+    unawaited(client?.close());
+  }
+
+  void _handleDisconnect() {
+    _detach();
     _set(DaemonState.offline, 'daemon connection lost');
     _scheduleRetry();
   }
@@ -284,10 +405,9 @@ final class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _retry?.cancel();
-    _events?.cancel();
-    _closed?.cancel();
-    _client?.close();
-    unawaited(_launcher.stop());
+    _detach();
+    _state = DaemonState.offline;
+    if (_connect == null) unawaited(_launcher.stop());
     super.dispose();
   }
 }

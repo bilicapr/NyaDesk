@@ -41,7 +41,8 @@ type Settings struct {
 	// daemon for incoming sessions (the host's CLI flags still win).
 	FPS         int `json:"fps"`
 	BitrateKbps int `json:"bitrate_kbps"`
-	// Resolution caps the encoded frame: auto, 1080p, 720p or 540p.
+	// Resolution caps the encoded frame: auto, native, 2160p, 1440p, 1080p,
+	// 720p or 540p.
 	Resolution string `json:"resolution"`
 	// Codec is h264 or hevc for the capture stream.
 	Codec string `json:"codec"`
@@ -221,9 +222,9 @@ func (s Settings) Validate() error {
 		return errors.New("bitrate_kbps must be between 1 and 500000 (500 Mbps)")
 	}
 	switch s.Resolution {
-	case "auto", "native", "1080p", "720p", "540p":
+	case "auto", "native", "2160p", "1440p", "1080p", "720p", "540p":
 	default:
-		return errors.New("resolution must be auto, native, 1080p, 720p or 540p")
+		return errors.New("resolution must be auto, native, 2160p, 1440p, 1080p, 720p or 540p")
 	}
 	switch s.Codec {
 	case "h264", "hevc":

@@ -15,6 +15,12 @@ abstract interface class ShellWindow {
 
   /// Sizes the window once the engine knows the real device pixel ratio.
   void centreAndResize(int width, int height, {double devicePixelRatio = 1.0});
+
+  /// Runs [callback] when the window is about to be destroyed.
+  ///
+  /// The shell uses it to release the daemon pipe before the engine joins the
+  /// isolate that is blocked reading from it.
+  void onClosing(void Function() callback);
 }
 
 /// Stand-in used on platforms without the Win32 layer.
@@ -32,4 +38,7 @@ final class NoopShellWindow implements ShellWindow {
 
   @override
   void centreAndResize(int width, int height, {double devicePixelRatio = 1.0}) {}
+
+  @override
+  void onClosing(void Function() callback) {}
 }

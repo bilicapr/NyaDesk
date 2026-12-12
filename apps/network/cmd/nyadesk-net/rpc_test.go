@@ -287,3 +287,27 @@ func TestSettingsRPCAutoAcceptPatchPreservesDisabledControl(t *testing.T) {
 		t.Fatalf("auto-accept patch changed disabled control permission: auto_accept=%t allow_control=%t", saved.AutoAccept, saved.AllowControl)
 	}
 }
+
+func TestSettingsRPCAccepts4KAndHighFrameRates(t *testing.T) {
+	a := newRPCTestDaemon(t)
+	for _, params := range []string{
+		`{"resolution":"2160p"}`,
+		`{"resolution":"1440p","fps":165}`,
+		`{"fps":240,"pairing_mode":"both"}`,
+	} {
+		if result, fault := callTestRPC(t, a, ipc.UI, "settings.update", params); result != (struct{}{}) || fault != nil {
+			t.Fatalf("settings.update(%s) = %#v, %v; want success", params, result, fault)
+		}
+	}
+	saved, err := config.Load(a.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Resolution != "1440p" || saved.FPS != 240 || saved.PairingMode != "both" {
+		t.Fatalf("saved = resolution %q fps %d mode %q; want 1440p/240/both", saved.Resolution, saved.FPS, saved.PairingMode)
+	}
+
+	if _, fault := callTestRPC(t, a, ipc.UI, "settings.update", `{"resolution":"4320p"}`); fault == nil {
+		t.Fatal("8K resolution was accepted; the encoder caps out at 3840x2160")
+	}
+}

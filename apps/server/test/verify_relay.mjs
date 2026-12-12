@@ -42,8 +42,8 @@ export async function verifyRelay({ deviceA, deviceB, aToken, bToken, identity, 
   const clientPath = relayPath(sessionId, "client", deviceB.device_id);
   const hostPath = relayPath(sessionId, "host", deviceA.device_id);
   const sockets = [];
-  async function connect(path, token) {
-    const ws = new WebSocket(webSocketUrl(path), { headers: { Authorization: `Bearer ${token}` } });
+  async function connect(path, token, protocols = []) {
+    const ws = new WebSocket(webSocketUrl(path), { protocols, headers: { Authorization: `Bearer ${token}` } });
     ws.binaryType = "arraybuffer";
     sockets.push(ws);
     await next(ws, "open");
@@ -83,6 +83,38 @@ export async function verifyRelay({ deviceA, deviceB, aToken, bToken, identity, 
     for (const ws of sockets.splice(0)) ws.close();
   }
   console.log("PASS relay auth, query validation, role ownership, reconnect, binary forwarding and frame limit");
+
+  const protocol = "nyadesk.relay.batch.v1";
+  const record = Buffer.from([0, 1, 42]);
+  const malformed = [Buffer.from([0]), Buffer.from([0, 0]), Buffer.from([0, 2, 1]),
+    Buffer.concat([Buffer.from([16, 1]), Buffer.alloc(4097)]), Buffer.concat(Array(17).fill(record))];
+  for (const [i, invalid] of malformed.entries()) {
+    const id = String(501 + i);
+    const sender = await connect(relayPath(id, "client", deviceB.device_id), aToken, [protocol]);
+    const legacy = await connect(relayPath(id, "host", deviceA.device_id), bToken);
+    assert.equal(sender.protocol, protocol);
+    assert.equal(legacy.protocol, "");
+    // Verify both conversions on an established tunnel before testing rejection.
+    const wrapped = next(sender, "message");
+    legacy.send(record.subarray(2));
+    assert.deepEqual(Buffer.from((await wrapped).data), record);
+    const unwrapped = next(legacy, "message");
+    sender.send(record);
+    assert.deepEqual(Buffer.from((await unwrapped).data), record.subarray(2));
+    const received = [];
+    legacy.addEventListener("message", ({ data }) => received.push(data));
+    const closed = Promise.all([closeCode(sender), closeCode(legacy)]);
+    sender.send(Buffer.concat([record, invalid]));
+    assert.deepEqual(await closed, [1009, 1000]);
+    assert.equal(received.length, 0, "invalid tail must reject the whole batch");
+  }
+  const batched = await connect(relayPath("510", "client", deviceB.device_id), aToken, [protocol]);
+  const peer = await connect(relayPath("510", "host", deviceA.device_id), bToken, [protocol]);
+  const maxRecord = Buffer.concat([Buffer.from([16, 0]), Buffer.alloc(4096, 42)]);
+  await forward(batched, peer, Buffer.concat(Array(16).fill(maxRecord)));
+  await forward(peer, batched, record);
+  for (const ws of sockets.splice(0)) ws.close();
+  console.log("PASS batch negotiation, maximum frame and atomic rejection of invalid records");
 
   // A third device that knows the session ID still cannot address the pair's
   // room: the room is the session ID plus the sorted device pair, so it can

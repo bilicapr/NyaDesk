@@ -19,6 +19,13 @@ Future<void> main() async {
   final window = await _attachWindow();
   debugLog('window ${window.runtimeType} valid=${window.isValid}');
   final controller = AppController(profile: _profileFromEnvironment());
+  // Closing the window has to release the control pipe: the engine joins the
+  // isolate that is blocked reading from it, so an open pipe keeps the process
+  // alive for seconds after the window is gone.
+  window.onClosing(() {
+    debugLog('window closing: releasing daemon pipe');
+    controller.releaseTransport();
+  });
   unawaited(controller.start());
   runApp(NyaDeskApp(controller: controller, window: window));
   // The window exists before the engine reports its monitor DPI, so the size is

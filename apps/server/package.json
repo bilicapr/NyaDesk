@@ -8,10 +8,13 @@
   "scripts": {
     "dev": "wrangler dev --port 8787",
     "test": "tsc --noEmit",
-    "verify": "node test/verify.mjs"
+    "verify": "node test/verify.mjs",
+    "benchmark": "node test/benchmark.mjs",
+    "operations": "node test/operations.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261203.1",
+    "esbuild": "0.28.2",
     "typescript": "~6.0.0",
     "wrangler": "^4.171.0"
   }

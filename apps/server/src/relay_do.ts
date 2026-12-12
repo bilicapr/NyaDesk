@@ -1,11 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { hashToken, invalidDeviceToken, isDeviceId, readBearer } from "./auth";
 import { respond, upgradeRequired } from "./http/protocol";
+import { BATCH_PROTOCOL, sendRelayFrame, validRelayFrame } from "./relay/batch";
 import { isRelayRole, readRelayTarget, type RelayTarget } from "./relay/protocol";
 import { fail, isObject, type Env } from "./types";
 import { closeSocket, isWebSocketUpgrade, upgradeSocket } from "./websocket";
 
-const MAX_RELAY_PACKET_BYTES = 4096;
 // A live tunnel keeps forwarding QUIC traffic (the shipping clients keepalive
 // every 8s), so traffic renews the lease long before it lapses. A lease that
 // does lapse means the peer is gone and the room must not linger.
@@ -28,6 +28,7 @@ interface RelayAttachment {
   tokenHash: string;
   /** Epoch ms after which the tunnel no longer relays. */
   leaseUntil: number;
+  batched?: boolean;
   retired?: true;
 }
 
@@ -60,6 +61,10 @@ export class RelayDO extends DurableObject<RelayEnv> {
   /** Last time each device's token generation was confirmed; timers never hit device storage per packet. */
   private readonly checkedAt = new Map<string, number>();
 
+  // Rebuilt from hibernation attachments on first use. Membership changes
+  // only on admission and retirement; lease updates below are write-through.
+  private participants?: Participant[];
+
   async fetch(request: Request): Promise<Response> {
     // The Worker authenticates the token before forwarding to this room.
     const bearer = readBearer(request);
@@ -75,13 +80,18 @@ export class RelayDO extends DurableObject<RelayEnv> {
     }
 
     const now = Date.now();
+    const batched = request.headers.get("Sec-WebSocket-Protocol")?.split(",")
+      .some((name) => name.trim() === BATCH_PROTOCOL) ?? false;
     const member: RelayAttachment = {
+      batched,
       deviceId: bearer.deviceId,
       peerId: target.peerId,
       role: target.role,
       tokenHash: await hashToken(bearer.token),
       leaseUntil: now + this.leaseMs,
     };
+    // A connection may be closing before its close event has run.
+    this.participants = undefined;
     const active = this.activeParticipants();
     // The first member declares role and peer; every later member must be the
     // complementary side of that same declaration.
@@ -93,7 +103,8 @@ export class RelayDO extends DurableObject<RelayEnv> {
     }
 
     // Confirm ownership of the room before changing any existing socket.
-    const response = upgradeSocket(this.ctx, member);
+    const response = upgradeSocket(this.ctx, member, batched ? BATCH_PROTOCOL : undefined);
+    this.participants = undefined;
     this.checkedAt.set(member.deviceId, now);
     for (const participant of active) {
       if (sameEndpoint(participant.member, member)) {
@@ -106,46 +117,51 @@ export class RelayDO extends DurableObject<RelayEnv> {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message === "string" || ws.readyState !== WebSocket.OPEN) return;
-    const sender = this.attachment(ws);
+    const sender = this.activeParticipants().find((p) => p.socket === ws)?.member;
     if (!sender) {
       closeSocket(ws, 1008, "Missing relay attachment");
       return;
     }
     if (sender.retired) return;
-    if (message.byteLength === 0 || message.byteLength > MAX_RELAY_PACKET_BYTES) {
-      this.disconnect(ws, 1009, "Relay packet must be 1 to 4096 bytes");
+    if (!validRelayFrame(message, !!sender.batched)) {
+      this.disconnect(ws, 1009, sender.batched ? "Invalid relay batch" : "Relay packet must be 1 to 4096 bytes");
       return;
     }
 
-    const now = Date.now();
+    let now = Date.now();
     if (now >= sender.leaseUntil) {
       this.disconnect(ws, 1008, "Relay lease expired");
       return;
     }
     if (this.tokenCheckDue(sender, now)) {
       // Fail closed: an unverifiable generation must not keep relaying.
-      if (!(await this.tokenGenerationValid(sender))) {
-        this.disconnect(ws, 1008, "Device token changed");
+      const valid = await this.tokenGenerationValid(sender);
+      // A replacement or close may have arrived during the RPC.
+      if (ws.readyState !== WebSocket.OPEN || sender.retired) return;
+      now = Date.now();
+      if (!valid || now >= sender.leaseUntil) {
+        this.disconnect(ws, 1008, valid ? "Relay lease expired" : "Device token changed");
         return;
       }
-      this.checkedAt.set(sender.deviceId, Date.now());
+      this.checkedAt.set(sender.deviceId, now);
     }
-    // The socket may have closed while the generation was being confirmed.
-    if (ws.readyState !== WebSocket.OPEN) return;
 
     // The lease tracks the tunnel, not one direction: either side's traffic
     // proves the session is alive, so every member is renewed on any packet.
-    const renewedUntil = now + this.leaseMs;
-    const renewBelow = this.leaseMs / 2;
+    const leaseMs = this.leaseMs;
+    const renewedUntil = now + leaseMs;
+    const renewBelow = leaseMs / 2;
     let extended = false;
     for (const { socket, member } of this.activeParticipants()) {
+      if (socket.readyState !== WebSocket.OPEN || member.retired) continue;
       if (member.leaseUntil - now < renewBelow) {
-        socket.serializeAttachment({ ...member, leaseUntil: renewedUntil });
+        member.leaseUntil = renewedUntil;
+        socket.serializeAttachment(member);
         extended = true;
       }
       if (!arePeers(sender, member)) continue;
       try {
-        socket.send(message);
+        sendRelayFrame(socket, message, !!sender.batched, !!member.batched);
       } catch {
         this.disconnect(socket, 1011, "Relay send failed");
       }
@@ -164,13 +180,16 @@ export class RelayDO extends DurableObject<RelayEnv> {
   /** Enforces lease expiry and token generations for idle tunnels; traffic alone cannot be trusted. */
   async alarm(): Promise<void> {
     const now = Date.now();
+    this.participants = undefined;
     for (const { socket, member } of this.activeParticipants()) {
       if (now >= member.leaseUntil) {
         this.disconnect(socket, 1008, "Relay lease expired");
         continue;
       }
       if (!this.tokenCheckDue(member, now)) continue;
-      if (!(await this.tokenGenerationValid(member))) {
+      const valid = await this.tokenGenerationValid(member);
+      if (member.retired || socket.readyState !== WebSocket.OPEN) continue;
+      if (!valid) {
         this.disconnect(socket, 1008, "Device token changed");
         continue;
       }
@@ -215,9 +234,10 @@ export class RelayDO extends DurableObject<RelayEnv> {
   }
 
   private disconnect(ws: WebSocket, code: number, reason: string): void {
-    const member = this.attachment(ws);
+    const member = this.participants?.find((p) => p.socket === ws)?.member ?? this.attachment(ws);
+    const alreadyRetired = member?.retired;
     this.retire(ws, member, code, reason);
-    if (!member || member.retired) return;
+    if (!member || alreadyRetired) return;
 
     const active = this.activeParticipants();
     // A closing socket may already have been replaced before the close event was delivered.
@@ -231,17 +251,23 @@ export class RelayDO extends DurableObject<RelayEnv> {
 
   private retire(ws: WebSocket, member: RelayAttachment | null, code: number, reason: string): void {
     // The replacement flag must survive hibernation and be visible to later close/error events.
-    if (member && !member.retired) ws.serializeAttachment({ ...member, retired: true });
+    this.participants = undefined;
+    if (member && !member.retired) {
+      member.retired = true;
+      ws.serializeAttachment(member);
+    }
     closeSocket(ws, code, reason);
   }
 
   private activeParticipants(): Participant[] {
+    if (this.participants) return this.participants;
     const participants: Participant[] = [];
     for (const socket of this.ctx.getWebSockets()) {
       if (socket.readyState !== WebSocket.OPEN) continue;
       const member = this.attachment(socket);
       if (member && !member.retired) participants.push({ socket, member });
     }
+    this.participants = participants;
     return participants;
   }
 
@@ -254,6 +280,7 @@ export class RelayDO extends DurableObject<RelayEnv> {
     return {
       deviceId: value.deviceId, peerId: value.peerId, role: value.role,
       tokenHash: value.tokenHash, leaseUntil: value.leaseUntil,
+      batched: value.batched === true,
       retired: value.retired === true ? true : undefined,
     };
   }

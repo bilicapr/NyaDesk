@@ -8,8 +8,8 @@ import 'package:flutter/services.dart';
 
 import '../app/app_state.dart';
 import '../app/theme.dart';
-import '../ipc/wire.dart';
-import '../media/core.dart';
+import '../media/session_input.dart';
+import '../media/video_pipeline.dart';
 import '../media/hid.dart';
 
 /// Remote desktop surface: decodes daemon video packets through the Rust core,
@@ -23,11 +23,18 @@ class SessionPage extends StatefulWidget {
   State<SessionPage> createState() => _SessionPageState();
 }
 
-class _SessionPageState extends State<SessionPage> {
+class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   final FocusNode _focus = FocusNode(debugLabel: 'remote-surface');
 
   StreamSubscription<Uint8List>? _video;
-  VideoDecoder? _decoder;
+  VideoPipeline? _pipeline;
+  late final SessionInput _input;
+  String? _session;
+  int? _fps, _kbps;
+  bool get _active =>
+      _session != null &&
+      widget.controller.sessionConnected &&
+      widget.controller.sessionId == _session;
   ui.Image? _image;
   String? _error;
   int _decoded = 0;
@@ -40,68 +47,106 @@ class _SessionPageState extends State<SessionPage> {
   /// Source size of the current frame, used for cursor normalisation.
   Size _source = Size.zero;
 
-  /// Cursor position the host last reported, in normalised coordinates.
-  Offset _cursor = const Offset(0.5, 0.5);
+  Offset? _cursor;
 
   @override
   void initState() {
     super.initState();
+    _input = SessionInput((event) => widget.controller.sendInput(event));
+    WidgetsBinding.instance.addObserver(this);
+    _focus.addListener(_focusChanged);
     _syncStream();
   }
 
-  /// Re-subscribes only when the controller hands over a different stream
-  /// (daemon reconnect), so rebuilds never duplicate the video listener.
-  void _syncStream() {
-    final stream = widget.controller.videoFrames;
-    if (identical(stream, _attachedTo)) return;
-    _attachedTo = stream;
-    _video?.cancel();
-    _video = null;
-    if (stream == null) return;
-    _decoder ??= NyadeskCore.instance.createDecoder();
-    _hardware = _decoder!.isHardware;
-    _video = stream.listen(_onPacket, onError: (Object error) {
-      if (mounted) setState(() => _error = '$error');
-    });
+  void _focusChanged() {
+    if (!_focus.hasFocus) _releaseInput();
   }
 
-  /// Strips the 30-byte protocol header before handing the access unit to the
-  /// decoder: the Annex-B parser would otherwise treat the header as payload.
-  void _onPacket(Uint8List payload) {
-    final decoder = _decoder;
-    if (decoder == null) return;
-    final frame = VideoFrame.parse(payload);
-    if (frame == null) return;
-    if (frame.isKeyframe) decoder.flush();
-    final decoded = decoder.decode(frame.nal);
-    if (decoded == null) return;
-    _decoded = decoder.frames;
-    _source = Size(decoded.width.toDouble(), decoded.height.toDouble());
-    ui.decodeImageFromPixels(
-      decoded.rgba,
-      decoded.width,
-      decoded.height,
-      ui.PixelFormat.rgba8888,
-      (image) {
-        if (!mounted) {
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) _releaseInput();
+  }
+
+  void _releaseInput() {
+    if (_active) {
+      _input.releaseAll();
+    } else {
+      _input.reset();
+    }
+  }
+
+  void _detach() {
+    final previous = _pipeline;
+    _pipeline = null;
+    unawaited(_video?.cancel());
+    _video = null;
+    if (previous != null) unawaited(previous.dispose());
+    _image?.dispose();
+    _image = null;
+    _source = Size.zero;
+    _cursor = null;
+    _error = null;
+    _fps = _kbps = null;
+    _hardware = false;
+    _decoded = 0;
+  }
+
+  void _syncStream() {
+    final controller = widget.controller;
+    final id = controller.sessionConnected ? controller.sessionId : null;
+    final stream = id == null ? null : controller.videoFrames;
+    if (_session == id && identical(_attachedTo, stream)) return;
+    _releaseInput();
+    _detach();
+    _session = id;
+    _attachedTo = stream;
+    if (stream == null) return;
+    late final VideoPipeline pipeline;
+    bool current() => mounted && identical(_pipeline, pipeline) && _active;
+    void fail(Object error) {
+      if (current()) setState(() => _error = error.toString());
+    }
+
+    pipeline = VideoPipeline(
+      onFrame: (image, decoded, hardware) {
+        if (!current()) {
           image.dispose();
           return;
         }
         final old = _image;
         setState(() {
           _image = image;
+          _source = Size(image.width.toDouble(), image.height.toDouble());
           _error = null;
+          _decoded = decoded;
+          _hardware = hardware;
         });
         old?.dispose();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (current() && identical(_image, image)) pipeline.markPresented();
+        });
       },
+      onMetrics: (fps, kbps) {
+        if (current()) {
+          setState(() {
+            _fps = fps;
+            _kbps = kbps;
+          });
+        }
+      },
+      onError: fail,
     );
+    _pipeline = pipeline;
+    _video = stream.listen(pipeline.add, onError: fail);
   }
 
   /// Rectangle the picture actually occupies inside the viewport.
   Rect get _imageRect {
     if (_viewport.isEmpty || _source.isEmpty) return Rect.zero;
-    final scale =
-        math.min(_viewport.width / _source.width, _viewport.height / _source.height);
+    final scale = math.min(
+      _viewport.width / _source.width,
+      _viewport.height / _source.height,
+    );
     final width = _source.width * scale;
     final height = _source.height * scale;
     return Rect.fromLTWH(
@@ -123,82 +168,46 @@ class _SessionPageState extends State<SessionPage> {
   }
 
   void _sendMouseMove(Offset local) {
-    if (!widget.controller.sessionConnected) return;
+    if (!_active) return;
     final point = _normalise(local);
     if (point == null || point == _cursor) return;
     _cursor = point;
-    unawaited(widget.controller.sendInput({
-      'kind': 'mouse_move',
-      'x': double.parse(point.dx.toStringAsFixed(5)),
-      'y': double.parse(point.dy.toStringAsFixed(5)),
-      'screen': 0,
-    }));
+    unawaited(
+      widget.controller.sendInput({
+        'kind': 'mouse_move',
+        'x': double.parse(point.dx.toStringAsFixed(5)),
+        'y': double.parse(point.dy.toStringAsFixed(5)),
+        'screen': 0,
+      }),
+    );
   }
 
-  void _sendButton(PointerEvent event, bool down) {
-    if (!widget.controller.sessionConnected) return;
-    final button = switch (event.buttons) {
-      kSecondaryMouseButton => 2,
-      kMiddleMouseButton => 3,
-      _ => 1,
-    };
-    unawaited(widget.controller.sendInput({
-      'kind': 'mouse_button',
-      'button': button,
-      'down': down,
-    }));
-  }
-
-  void _sendWheel(PointerScrollEvent event) {
-    if (!widget.controller.sessionConnected) return;
-    final dy = -event.scrollDelta.dy / 120;
-    final dx = -event.scrollDelta.dx / 120;
-    if (dy.round() == 0 && dx.round() == 0) return;
-    unawaited(widget.controller.sendInput({
-      'kind': 'wheel',
-      'dx': dx.round(),
-      'dy': dy.round(),
-    }));
+  void _down(PointerDownEvent event) {
+    if (!_active || _normalise(event.localPosition) == null) return;
+    _focus.requestFocus();
+    _sendMouseMove(event.localPosition);
+    _input.pointerDown(event.pointer, event.buttons);
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (!widget.controller.sessionConnected) return KeyEventResult.ignored;
-    if (event is! KeyDownEvent && event is! KeyUpEvent && event is! KeyRepeatEvent) {
+    if (!_active) return KeyEventResult.ignored;
+    if (event is! KeyDownEvent &&
+        event is! KeyUpEvent &&
+        event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
     final code = Hid.forKey(event.logicalKey);
     if (code == 0) return KeyEventResult.ignored;
-    final down = event is! KeyUpEvent;
-    // Auto-repeat is delivered as KeyRepeatEvent; the host repeats on its own.
-    if (event is KeyRepeatEvent) return KeyEventResult.handled;
-    unawaited(widget.controller.sendInput({
-      'kind': 'key',
-      'code': code,
-      'down': down,
-    }));
+    if (event is! KeyRepeatEvent) _input.key(code, event is KeyDownEvent);
     return KeyEventResult.handled;
-  }
-
-  /// Returns the keyboard to the host after focus moves away so no key sticks.
-  void _releaseKeys() {
-    if (!widget.controller.sessionConnected) return;
-    final keys = HardwareKeyboard.instance.logicalKeysPressed;
-    for (final key in keys) {
-      final code = Hid.forKey(key);
-      if (code == 0) continue;
-      unawaited(widget.controller.sendInput({
-        'kind': 'key',
-        'code': code,
-        'down': false,
-      }));
-    }
   }
 
   @override
   void dispose() {
-    _video?.cancel();
-    _decoder?.dispose();
-    _image?.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    _focus.removeListener(_focusChanged);
+    _releaseInput();
+    _detach();
     _focus.dispose();
     super.dispose();
   }
@@ -215,7 +224,12 @@ class _SessionPageState extends State<SessionPage> {
             controller: controller,
             decoded: _decoded,
             hardware: _hardware,
-            onHangUp: controller.hangUp,
+            fps: _fps,
+            bitrate: _kbps,
+            onHangUp: () {
+              _releaseInput();
+              return controller.hangUp();
+            },
           ),
           const SizedBox(height: 14),
           Expanded(
@@ -236,11 +250,23 @@ class _SessionPageState extends State<SessionPage> {
                           focus: _focus,
                           onKey: _onKey,
                           onMove: _sendMouseMove,
-                          onEnter: () => _focus.requestFocus(),
-                          onExit: _releaseKeys,
-                          onDown: (event) => _sendButton(event, true),
-                          onUp: (event) => _sendButton(event, false),
-                          onScroll: _sendWheel,
+                          onExit: _releaseInput,
+                          onDown: _down,
+                          onDrag: (e) {
+                            if (!_active) return;
+                            _input.pointerMove(e.pointer, e.buttons);
+                            _sendMouseMove(e.localPosition);
+                          },
+                          onUp: (e) {
+                            if (_active) _input.pointerUp(e.pointer);
+                          },
+                          onScroll: (e) {
+                            if (!_active || _normalise(e.localPosition) == null) {
+                              return;
+                            }
+                            _sendMouseMove(e.localPosition);
+                            _input.wheel(e.scrollDelta.dx, e.scrollDelta.dy);
+                          },
                         );
                       },
                     ),
@@ -259,7 +285,7 @@ class _Surface extends StatelessWidget {
     required this.focus,
     required this.onKey,
     required this.onMove,
-    required this.onEnter,
+    required this.onDrag,
     required this.onExit,
     required this.onDown,
     required this.onUp,
@@ -270,10 +296,10 @@ class _Surface extends StatelessWidget {
   final FocusNode focus;
   final KeyEventResult Function(FocusNode, KeyEvent) onKey;
   final void Function(Offset) onMove;
-  final VoidCallback onEnter;
+  final void Function(PointerMoveEvent) onDrag;
   final VoidCallback onExit;
   final void Function(PointerDownEvent) onDown;
-  final void Function(PointerUpEvent) onUp;
+  final void Function(PointerEvent) onUp;
   final void Function(PointerScrollEvent) onScroll;
 
   @override
@@ -283,7 +309,6 @@ class _Surface extends StatelessWidget {
       onKeyEvent: onKey,
       child: MouseRegion(
         onEnter: (_) {
-          onEnter();
           focus.requestFocus();
         },
         onExit: (_) => onExit(),
@@ -292,7 +317,8 @@ class _Surface extends StatelessWidget {
         child: Listener(
           onPointerDown: onDown,
           onPointerUp: onUp,
-          onPointerMove: (event) => onMove(event.localPosition),
+          onPointerMove: onDrag,
+          onPointerCancel: onUp,
           onPointerSignal: (event) {
             if (event is PointerScrollEvent) onScroll(event);
           },
@@ -332,8 +358,11 @@ class _EmptyStage extends StatelessWidget {
               color: NyaColors.surfaceRaised,
               border: Border.all(color: NyaColors.borderStrong),
             ),
-            child: const Icon(Icons.desktop_windows_rounded,
-                size: 30, color: NyaColors.textMuted),
+            child: const Icon(
+              Icons.desktop_windows_rounded,
+              size: 30,
+              color: NyaColors.textMuted,
+            ),
           ),
           const SizedBox(height: 18),
           Text('还没有远程画面', style: NyaText.title),
@@ -342,7 +371,8 @@ class _EmptyStage extends StatelessWidget {
             error ?? '在「远程协助」页输入对方设备 ID 发起连接，连接建立后画面会显示在这里。',
             textAlign: TextAlign.center,
             style: NyaText.body.copyWith(
-                color: error == null ? NyaColors.textMuted : NyaColors.danger),
+              color: error == null ? NyaColors.textMuted : NyaColors.danger,
+            ),
           ),
           const SizedBox(height: 18),
           StatusChip(
@@ -364,12 +394,15 @@ class _SessionBar extends StatelessWidget {
   const _SessionBar({
     required this.controller,
     required this.decoded,
+    required this.fps,
+    required this.bitrate,
     required this.hardware,
     required this.onHangUp,
   });
 
   final AppController controller;
   final int decoded;
+  final int? fps, bitrate;
   final bool hardware;
   final Future<void> Function() onHangUp;
 
@@ -378,8 +411,6 @@ class _SessionBar extends StatelessWidget {
     final state = '${controller.sessionState['state'] ?? 'idle'}';
     final connected = controller.sessionConnected;
     final stats = controller.lastStats;
-    final fps = stats['fps'] ?? stats['render_fps'];
-    final bitrate = stats['bitrate_kbps'];
     final latency = stats['rtt_ms'] ?? stats['latency_ms'];
     return Panel(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
@@ -424,9 +455,13 @@ class _Metric extends StatelessWidget {
         children: [
           Text(label, style: NyaText.label.copyWith(fontSize: 10.5)),
           const SizedBox(height: 3),
-          Text(value,
-              style: NyaText.body.copyWith(
-                  color: NyaColors.text, fontWeight: FontWeight.w600)),
+          Text(
+            value,
+            style: NyaText.body.copyWith(
+              color: NyaColors.text,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
         ],
       ),
     );

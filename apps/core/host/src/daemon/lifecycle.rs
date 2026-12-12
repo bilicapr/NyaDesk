@@ -46,7 +46,7 @@ pub(super) struct Incoming {
     fps: Option<u32>,
     #[serde(default)]
     bitrate_kbps: Option<u32>,
-    /// "auto" | "1080p" | "720p" | "540p".
+    /// "auto" | "native" | "2160p" | "1440p" | "1080p" | "720p" | "540p".
     #[serde(default)]
     resolution: Option<String>,
     /// The host preference constrained by the negotiated codec list.
@@ -236,6 +236,8 @@ impl Host<'_> {
                 nyadesk_core::encode::h264::MAX_WIDTH,
                 nyadesk_core::encode::h264::MAX_HEIGHT,
             ),
+            Some("2160p") => (3840, 2160),
+            Some("1440p") => (2560, 1440),
             Some("1080p") => (1920, 1080),
             Some("720p") => (1280, 720),
             Some("540p") => (960, 540),

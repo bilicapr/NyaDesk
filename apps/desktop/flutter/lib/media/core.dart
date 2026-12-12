@@ -11,20 +11,28 @@ import 'package:ffi/ffi.dart';
 /// GPU texture without a second conversion.
 final class NyadeskCore {
   NyadeskCore._(DynamicLibrary lib)
-      : _create = lib.lookupFunction<_CreateNative, _CreateDart>(
-            'nyadesk_decoder_create'),
-        _destroy = lib.lookupFunction<_HandleNative, _HandleDart>(
-            'nyadesk_decoder_destroy'),
-        _decode = lib.lookupFunction<_DecodeNative, _DecodeDart>(
-            'nyadesk_decoder_decode'),
-        _flush = lib.lookupFunction<_HandleNative, _HandleDart>(
-            'nyadesk_decoder_flush'),
-        _frameFree = lib.lookupFunction<_FrameFreeNative, _FrameFreeDart>(
-            'nyadesk_decoded_frame_free'),
-        _isHardware = lib.lookupFunction<_IntFromHandleNative,
-            _IntFromHandleDart>('nyadesk_decoder_is_hardware'),
-        _lastError = lib.lookupFunction<_LastErrorNative, _LastErrorDart>(
-            'nyadesk_core_last_error');
+    : _create = lib.lookupFunction<_CreateNative, _CreateDart>(
+        'nyadesk_decoder_create',
+      ),
+      _destroy = lib.lookupFunction<_HandleNative, _HandleDart>(
+        'nyadesk_decoder_destroy',
+      ),
+      _decode = lib.lookupFunction<_DecodeNative, _DecodeDart>(
+        'nyadesk_decoder_decode',
+      ),
+      _flush = lib.lookupFunction<_HandleNative, _HandleDart>(
+        'nyadesk_decoder_flush',
+      ),
+      _frameFree = lib.lookupFunction<_FrameFreeNative, _FrameFreeDart>(
+        'nyadesk_decoded_frame_free',
+      ),
+      _isHardware = lib
+          .lookupFunction<_IntFromHandleNative, _IntFromHandleDart>(
+            'nyadesk_decoder_is_hardware',
+          ),
+      _lastError = lib.lookupFunction<_LastErrorNative, _LastErrorDart>(
+        'nyadesk_core_last_error',
+      );
 
   static NyadeskCore? _instance;
 
@@ -41,7 +49,9 @@ final class NyadeskCore {
 
   static String _libraryPath() {
     final override = Platform.environment['NYADESK_CORE_DLL'];
-    if (override != null && override.isNotEmpty && File(override).existsSync()) {
+    if (override != null &&
+        override.isNotEmpty &&
+        File(override).existsSync()) {
       return override;
     }
     final candidates = <String>[
@@ -61,7 +71,18 @@ final class NyadeskCore {
     return text.isEmpty ? null : text;
   }
 
-  VideoDecoder createDecoder() => VideoDecoder._(this, _create());
+  VideoDecoder createDecoder() {
+    final handle = _create();
+    if (handle == nullptr) {
+      throw StateError(lastErrorText ?? 'Failed to create video decoder');
+    }
+    try {
+      return VideoDecoder._(this, handle);
+    } catch (_) {
+      _destroy(handle);
+      rethrow;
+    }
+  }
 }
 
 /// One decoded RGBA frame copied out of Rust-owned memory.
@@ -79,13 +100,12 @@ final class DecodedVideoFrame {
   final int ptsUs;
 }
 
-final class VideoDecoder {
+class VideoDecoder {
   VideoDecoder._(this._core, this._handle);
 
   final NyadeskCore _core;
   final Pointer<Void> _handle;
-  final Pointer<NyadeskDecodedFrame> _out =
-      calloc<NyadeskDecodedFrame>(sizeOf<NyadeskDecodedFrame>());
+  final Pointer<NyadeskDecodedFrame> _out = calloc<NyadeskDecodedFrame>();
   bool _disposed = false;
   int frames = 0;
 
@@ -103,27 +123,39 @@ final class VideoDecoder {
         if (rc < 0) _logError('decode rc=$rc');
         return null;
       }
-      final frame = _out.ref;
-      if (frame.data == nullptr || frame.width == 0 || frame.height == 0) {
-        return null;
-      }
-      final width = frame.width;
-      final height = frame.height;
-      final stride = frame.stride == 0 ? width * 4 : frame.stride;
-      final rgba = Uint8List(width * height * 4);
-      final source = frame.data.asTypedList(stride * height);
-      if (stride == width * 4) {
-        rgba.setRange(0, rgba.length, source);
-      } else {
-        for (var y = 0; y < height; y++) {
-          rgba.setRange(y * width * 4, (y + 1) * width * 4, source, y * stride);
+      try {
+        final frame = _out.ref;
+        if (frame.data == nullptr || frame.width == 0 || frame.height == 0) {
+          return null;
         }
+        final width = frame.width;
+        final height = frame.height;
+        final stride = frame.stride == 0 ? width * 4 : frame.stride;
+        final rgba = Uint8List(width * height * 4);
+        final source = frame.data.asTypedList(stride * height);
+        if (stride == width * 4) {
+          rgba.setRange(0, rgba.length, source);
+        } else {
+          for (var y = 0; y < height; y++) {
+            rgba.setRange(
+              y * width * 4,
+              (y + 1) * width * 4,
+              source,
+              y * stride,
+            );
+          }
+        }
+        final pts = frame.ptsUs;
+        frames++;
+        return DecodedVideoFrame(
+          rgba: rgba,
+          width: width,
+          height: height,
+          ptsUs: pts,
+        );
+      } finally {
+        _core._frameFree(_out);
       }
-      final pts = frame.ptsUs;
-      _core._frameFree(_out);
-      frames++;
-      return DecodedVideoFrame(
-          rgba: rgba, width: width, height: height, ptsUs: pts);
     } finally {
       malloc.free(buffer);
     }
@@ -132,7 +164,8 @@ final class VideoDecoder {
   void _logError(String message) {
     final detail = _core.lastErrorText;
     stderr.writeln(
-        '[nyadesk-core] $message${detail == null ? '' : ': $detail'}');
+      '[nyadesk-core] $message${detail == null ? '' : ': $detail'}',
+    );
   }
 
   void flush() {
@@ -165,10 +198,24 @@ typedef _CreateDart = Pointer<Void> Function();
 typedef _HandleNative = Void Function(Pointer<Void>);
 typedef _HandleDart = void Function(Pointer<Void>);
 
-typedef _DecodeNative = Int32 Function(Pointer<Void>, Pointer<Uint8>, IntPtr,
-    Uint32, Uint32, Pointer<NyadeskDecodedFrame>);
-typedef _DecodeDart = int Function(Pointer<Void>, Pointer<Uint8>, int, int, int,
-    Pointer<NyadeskDecodedFrame>);
+typedef _DecodeNative =
+    Int32 Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      IntPtr,
+      Uint32,
+      Uint32,
+      Pointer<NyadeskDecodedFrame>,
+    );
+typedef _DecodeDart =
+    int Function(
+      Pointer<Void>,
+      Pointer<Uint8>,
+      int,
+      int,
+      int,
+      Pointer<NyadeskDecodedFrame>,
+    );
 
 typedef _FrameFreeNative = Void Function(Pointer<NyadeskDecodedFrame>);
 typedef _FrameFreeDart = void Function(Pointer<NyadeskDecodedFrame>);

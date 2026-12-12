@@ -1,3 +1,6 @@
+
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -12,10 +15,16 @@ class AssistPage extends StatefulWidget {
     super.key,
     required this.controller,
     this.onOpenSettings,
+    this.favorites,
+    this.recent,
   });
 
   final AppController controller;
   final VoidCallback? onOpenSettings;
+
+  /// Overridable so widget tests never touch the real user data files.
+  final FavoriteStore? favorites;
+  final RecentStore? recent;
 
   @override
   State<AssistPage> createState() => _AssistPageState();
@@ -23,22 +32,34 @@ class AssistPage extends StatefulWidget {
 
 class _AssistPageState extends State<AssistPage> {
   final _partner = TextEditingController();
-  final _favorites = FavoriteStore();
-  final _recentStore = RecentStore();
+  late final FavoriteStore _favorites;
+  late final RecentStore _recentStore;
   String _connectStatus = '';
   bool _busy = false;
+  bool _refreshing = false;
+  int _spinTurns = 0;
   List<String> _recent = const [];
+  Set<String> _starred = const {};
 
   @override
   void initState() {
     super.initState();
-    _reloadRecent();
+    _favorites = widget.favorites ?? FavoriteStore();
+    _recentStore = widget.recent ?? RecentStore();
+    unawaited(_reloadRecent());
+    unawaited(_reloadFavorites());
   }
 
   Future<void> _reloadRecent() async {
     final recent = await _recentStore.load();
     if (!mounted) return;
     setState(() => _recent = recent);
+  }
+
+  Future<void> _reloadFavorites() async {
+    final saved = await _favorites.load();
+    if (!mounted) return;
+    setState(() => _starred = {for (final device in saved) device.id});
   }
 
   @override
@@ -89,22 +110,67 @@ class _AssistPageState extends State<AssistPage> {
     }
   }
 
+  /// Stars toggle: a starred device lands in 收藏设备, and the icon turns amber
+  /// right away instead of only writing a status line.
   Future<void> _star(String id) async {
     final saved = await _favorites.load();
-    if (saved.any((device) => device.id == id)) {
-      if (!mounted) return;
-      setState(() => _connectStatus = '$id 已在收藏设备中');
-      return;
-    }
-    await _favorites.save([...saved, FavoriteDevice(id: id)]);
+    final wasSaved = saved.any((device) => device.id == id);
+    final next = wasSaved
+        ? [
+            for (final device in saved)
+              if (device.id != id) device,
+          ]
+        : [...saved, FavoriteDevice(id: id)];
+    await _favorites.save(next);
     if (!mounted) return;
-    setState(() => _connectStatus = '已收藏 $id');
+    setState(() {
+      _starred = {for (final device in next) device.id};
+      _connectStatus = wasSaved ? '已取消收藏 $id' : '已收藏 $id';
+    });
   }
 
   Future<void> _clearRecent() async {
     await _recentStore.clear();
     if (!mounted) return;
     setState(() => _recent = const []);
+  }
+
+  /// Switches the pairing mode on the daemon. A mode that needs a custom code
+  /// falls back to temporary codes while none exists, so send the user to the
+  /// settings tab instead of writing a mode that silently does nothing.
+  Future<void> _setPairingMode(String mode) async {
+    final custom =
+        '${widget.controller.deviceInfo['pairing_custom_code'] ?? ''}'.trim();
+    if (mode != 'temporary' && custom.isEmpty) {
+      setState(() => _connectStatus = '请先填写自定义验证码');
+      widget.onOpenSettings?.call();
+      return;
+    }
+    try {
+      await widget.controller.updateSettings({'pairing_mode': mode});
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() => _connectStatus = '验证方式未生效：${describeDaemonError(error)}');
+    }
+  }
+
+  /// Spins the sync icon for one full turn, then asks the daemon for a fresh
+  /// code — the rotation is what tells the user the click did something.
+  Future<void> _refreshCode() async {
+    if (_refreshing) return;
+    setState(() {
+      _refreshing = true;
+      _spinTurns += 1;
+    });
+    try {
+      await widget.controller.refreshPairing();
+    } on Object catch (error) {
+      if (mounted) {
+        setState(() => _connectStatus = '刷新验证码失败：${describeDaemonError(error)}');
+      }
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
   }
 
   @override
@@ -120,6 +186,10 @@ class _AssistPageState extends State<AssistPage> {
           _ThisDeviceCard(
             controller: controller,
             onOpenSettings: widget.onOpenSettings,
+            onModeChanged: (mode) => unawaited(_setPairingMode(mode)),
+            onRefresh: () => unawaited(_refreshCode()),
+            refreshing: _refreshing,
+            turns: _spinTurns.toDouble(),
           ),
           const SizedBox(height: 16),
           _PartnerCard(
@@ -128,6 +198,7 @@ class _AssistPageState extends State<AssistPage> {
             busy: _busy,
             status: _connectStatus,
             recent: _recent,
+            starred: _starred,
             onConnect: _connect,
             onStar: _star,
             onClearRecent: _clearRecent,
@@ -139,16 +210,41 @@ class _AssistPageState extends State<AssistPage> {
 }
 
 class _ThisDeviceCard extends StatelessWidget {
-  const _ThisDeviceCard({required this.controller, this.onOpenSettings});
+  const _ThisDeviceCard({
+    required this.controller,
+    required this.onModeChanged,
+    required this.onRefresh,
+    required this.refreshing,
+    required this.turns,
+    this.onOpenSettings,
+  });
 
   final AppController controller;
+  final ValueChanged<String> onModeChanged;
+  final VoidCallback onRefresh;
+  final bool refreshing;
+  final double turns;
   final VoidCallback? onOpenSettings;
+
+  static const List<(String, String)> _modes = [
+    ('temporary', '仅临时验证码'),
+    ('custom', '仅固定验证码'),
+    ('both', '临时 + 固定验证码'),
+  ];
 
   @override
   Widget build(BuildContext context) {
     final info = controller.deviceInfo;
     final code = '${info['code'] ?? info['pairing_code'] ?? ''}'.trim();
     final allow = info['allow_connections'] != false;
+    final rawMode = '${info['pairing_mode'] ?? ''}'.trim();
+    final mode =
+        _modes.any((item) => item.$1 == rawMode) ? rawMode : 'temporary';
+    final hint = switch (mode) {
+      'custom' => '固定验证码，可在设置中修改',
+      'both' => '临时验证码自动刷新，固定验证码在设置中管理',
+      _ => '连接信令服务器后自动生成验证码',
+    };
     return _Card(
       header: Row(
         children: [
@@ -161,7 +257,7 @@ class _ThisDeviceCard extends StatelessWidget {
             child: Switch(
               value: allow,
               onChanged: (value) =>
-                  controller.setFlag('allow_connections', value),
+                  controller.setLocalFlag('allow_connections', value),
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ),
@@ -197,41 +293,49 @@ class _ThisDeviceCard extends StatelessWidget {
                         Text('验证方式：', style: NyaText.label),
                         const SizedBox(width: 6),
                         _InlineDropdown(
-                          value: 'pairing',
-                          items: const [
-                            ('pairing', '仅使用临时验证码'),
-                            ('password', '仅使用固定密码'),
-                          ],
-                          onChanged: (_) {},
+                          value: mode,
+                          items: _modes,
+                          onChanged: onModeChanged,
                         ),
                       ],
                     ),
                     const SizedBox(height: 8),
-                    Text(
-                      code.isEmpty ? '获取中…' : code,
-                      style: NyaText.code.copyWith(fontSize: 18),
+                    Row(
+                      children: [
+                        Text(
+                          code.isEmpty ? '获取中…' : code,
+                          style: NyaText.code.copyWith(fontSize: 18),
+                        ),
+                        const SizedBox(width: 6),
+                        Tooltip(
+                          message: '刷新验证码',
+                          child: IconButton(
+                            onPressed: refreshing ? null : onRefresh,
+                            iconSize: 16,
+                            visualDensity: VisualDensity.compact,
+                            color: NyaColors.textMuted,
+                            icon: AnimatedRotation(
+                              turns: turns,
+                              duration: const Duration(milliseconds: 700),
+                              curve: Curves.easeInOut,
+                              child: const Icon(Icons.sync_rounded, size: 16),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 6),
-                    Text('连接信令服务器后自动生成验证码', style: NyaText.label),
+                    Text(hint, style: NyaText.label),
                   ],
                 ),
               ),
               const SizedBox(width: 12),
               Column(
                 children: [
-                  Row(
-                    children: [
-                      _IconAction(
-                        icon: Icons.sync_rounded,
-                        tooltip: '刷新验证码',
-                        onTap: controller.refresh,
-                      ),
-                      _IconAction(
-                        icon: Icons.settings_outlined,
-                        tooltip: '连接设置',
-                        onTap: onOpenSettings,
-                      ),
-                    ],
+                  _IconAction(
+                    icon: Icons.settings_outlined,
+                    tooltip: '连接设置',
+                    onTap: onOpenSettings,
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton(
@@ -262,6 +366,7 @@ class _PartnerCard extends StatelessWidget {
     required this.busy,
     required this.status,
     required this.recent,
+    required this.starred,
     required this.onConnect,
     required this.onStar,
     required this.onClearRecent,
@@ -272,6 +377,7 @@ class _PartnerCard extends StatelessWidget {
   final bool busy;
   final String status;
   final List<String> recent;
+  final Set<String> starred;
   final Future<void> Function() onConnect;
   final Future<void> Function(String id) onStar;
   final Future<void> Function() onClearRecent;
@@ -368,6 +474,7 @@ class _PartnerCard extends StatelessWidget {
                 for (final id in recent)
                   _RecentChip(
                     label: id,
+                    starred: starred.contains(id),
                     onStar: () => onStar(id),
                     onPick: () => partner.text = id,
                   ),
@@ -382,11 +489,13 @@ class _PartnerCard extends StatelessWidget {
 class _RecentChip extends StatelessWidget {
   const _RecentChip({
     required this.label,
+    required this.starred,
     required this.onStar,
     required this.onPick,
   });
 
   final String label;
+  final bool starred;
   final VoidCallback onStar;
   final VoidCallback onPick;
 
@@ -406,11 +515,14 @@ class _RecentChip extends StatelessWidget {
             onTap: onStar,
             borderRadius: BorderRadius.circular(4),
             child: Tooltip(
-              message: '收藏此设备',
+              message: starred ? '取消收藏' : '收藏此设备',
               child: Padding(
                 padding: const EdgeInsets.all(3),
-                child: Icon(Icons.star_border_rounded,
-                    size: 14, color: NyaColors.textMuted),
+                child: Icon(
+                  starred ? Icons.star_rounded : Icons.star_border_rounded,
+                  size: 14,
+                  color: starred ? NyaColors.warning : NyaColors.textMuted,
+                ),
               ),
             ),
           ),
@@ -430,7 +542,7 @@ class _RecentChip extends StatelessWidget {
 }
 
 /// A bordered block whose header is separated by a hairline, like the Qt
-/// `QGroupBox` cards.
+/// QGroupBox cards.
 class _Card extends StatelessWidget {
   const _Card({required this.header, required this.child});
 
@@ -521,4 +633,3 @@ class _IconAction extends StatelessWidget {
     );
   }
 }
-

@@ -1,0 +1,131 @@
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:nyadesk_desktop/app/app_state.dart';
+import 'package:nyadesk_desktop/app/theme.dart';
+import 'package:nyadesk_desktop/data/ui_settings.dart';
+import 'package:nyadesk_desktop/ipc/net_client.dart';
+import 'package:nyadesk_desktop/pages/settings_page.dart';
+
+class _Daemon {
+  final events = StreamController<DaemonEvent>.broadcast(sync: true);
+  final closed = StreamController<Object>.broadcast(sync: true);
+  final patches = <Map<String, dynamic>>[];
+  final info = <String, dynamic>{
+    'server_connected': true,
+    'server_url': 'wss://signal.example',
+    'stun': ['stun:a.example:3478'],
+    'resolution': 'auto',
+    'codec': 'h264',
+    'fps': 60,
+    'bitrate_kbps': 8000,
+    'pairing_mode': 'temporary',
+    'pairing_custom_code': 'aBc123',
+    'allow_control': true,
+    'allow_insecure_http': false,
+    'prefer_physical_udp': true,
+  };
+
+  Future<DaemonLink> connect() async => DaemonLink(
+    helloResult: const {'server_connected': true},
+    events: events.stream,
+    closed: closed.stream,
+    videoFrames: const Stream.empty(),
+    sendInput: (_) async {},
+    close: () async {},
+    call: (method, params) async {
+      if (method == 'device.info') return Map<String, dynamic>.from(info);
+      if (method == 'settings.update') {
+        final patch = Map<String, dynamic>.from(params);
+        patches.add(patch);
+        info.addAll(patch);
+        return <String, dynamic>{};
+      }
+      return <String, dynamic>{};
+    },
+  );
+}
+
+class _MemoryStore extends UiSettingsStore {
+  _MemoryStore() : super(path: 'C:/nonexistent/ui-settings-test.json');
+  UiSettings? saved;
+
+  @override
+  Future<UiSettings> load() async => UiSettings(
+    captureDir: 'C:/shots',
+  );
+
+  @override
+  Future<void> save(UiSettings settings) async {
+    saved = settings;
+  }
+}
+
+Future<(_Daemon, AppController, _MemoryStore)> _pumpPage(
+  WidgetTester tester,
+) async {
+  final daemon = _Daemon();
+  final controller = AppController.forTesting(daemon.connect);
+  await controller.start();
+  final store = _MemoryStore();
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: NyaTheme.build(),
+      home: Scaffold(
+        body: SettingsPage(controller: controller, store: store),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return (daemon, controller, store);
+}
+
+Future<void> _pick(WidgetTester tester, String current, String next) async {
+  await tester.tap(find.text(current).first);
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(next).last);
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets('writes every change immediately and has no save button', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+    final (daemon, controller, store) = await _pumpPage(tester);
+
+    expect(find.text('保存'), findsNothing);
+
+    // 画质: resolution and frame rate go straight to the daemon.
+    await tester.tap(find.text('画质'));
+    await tester.pumpAndSettle();
+    await _pick(tester, '智能（自动）', '4K · 3840×2160');
+    expect(daemon.patches.last['resolution'], '2160p');
+    await _pick(tester, '60 fps', '165 fps');
+    expect(daemon.patches.last['fps'], 165);
+
+    // 安全: the third pairing mode exists and is written as pairing_mode.
+    await tester.tap(find.text('安全'));
+    await tester.pumpAndSettle();
+    await _pick(tester, '仅临时验证码', '临时 + 固定验证码');
+    expect(daemon.patches.last['pairing_mode'], 'both');
+
+    // 常规: client-only toggles land in the local store, never in the daemon.
+    final before = daemon.patches.length;
+    await tester.tap(find.text('常规'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Switch).first);
+    await tester.pumpAndSettle();
+    expect(daemon.patches.length, before);
+    expect(store.saved, isNotNull);
+
+    // The controller keeps a 5 s signaling poll armed; dispose it inside the
+    // test body so the timer is gone before the framework checks for leaks.
+    controller.dispose();
+    await tester.pump();
+  });
+}
