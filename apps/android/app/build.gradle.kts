@@ -5,8 +5,8 @@ plugins {
 }
 
 // Single source of truth consumed by the Flutter Android application and release script.
-val nyadeskVersionName = "0.2.77"
-val nyadeskVersionCode = 21
+val nyadeskVersionName = "0.2.84"
+val nyadeskVersionCode = 22
 extra["nyadeskVersionName"] = nyadeskVersionName
 extra["nyadeskVersionCode"] = nyadeskVersionCode
 
@@ -26,13 +26,6 @@ android {
     }
 
     kotlinOptions { jvmTarget = "17" }
-
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
-            version = "3.22.1"
-        }
-    }
 
     testOptions { unitTests.isReturnDefaultValues = true }
 }

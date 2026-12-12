@@ -31,7 +31,6 @@ dist/
 
 # Go / NDK generated native artifacts (rebuilt via scripts/build-go-net.*)
 app/src/main/jniLibs/**/*.so
-app/src/main/cpp/include/libnyadesk_net.h
 *.a
 *.o
 

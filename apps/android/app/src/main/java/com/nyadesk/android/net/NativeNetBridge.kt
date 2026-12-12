@@ -4,7 +4,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Callback interface invoked from C/JNI (`nyadesk_jni.c`) on Go dispatcher goroutines.
+ * Callback interface invoked from the Go JNI bridge on Go dispatcher goroutines.
  * All JSON payloads are passed as raw UTF-8 byte arrays to avoid JNI Modified-UTF-8
  * issues with supplementary Unicode / emoji characters.
  */
@@ -52,7 +52,7 @@ internal interface NativeBackend {
 }
 
 /**
- * JNI bridge binding Kotlin to `libnyadesk_jni.so` -> `libnyadesk_net.so` (Go).
+ * Native entry points exported by `libnyadesk_net.so` (Go) and bound in Kotlin.
  */
 internal object NativeNetBridge : NativeBackend {
     private val librariesLoaded = AtomicBoolean(false)
@@ -61,9 +61,8 @@ internal object NativeNetBridge : NativeBackend {
         if (librariesLoaded.get()) return
         synchronized(this) {
             if (librariesLoaded.get()) return
-            // Preload Go shared library if present so dlopen fallback also finds it.
-            runCatching { System.loadLibrary("nyadesk_net") }
-            System.loadLibrary("nyadesk_jni")
+            // One native library only: the Go runtime plus the JNI surface.
+            System.loadLibrary("nyadesk_net")
             librariesLoaded.set(true)
         }
     }

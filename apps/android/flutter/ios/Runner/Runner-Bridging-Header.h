@@ -1,2 +1,2 @@
 #import "GeneratedPluginRegistrant.h"
-#import "../../../app/src/main/cpp/include/nyadesk_net.h"
+#import "../../../ios/interop/nyadesk_net.h"

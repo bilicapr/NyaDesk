@@ -97,7 +97,7 @@ try {
 
         $archive = [IO.Compression.ZipFile]::OpenRead($source)
         try {
-            foreach ($library in 'libapp.so', 'libflutter.so', 'libnyadesk_net.so', 'libnyadesk_jni.so') {
+            foreach ($library in 'libapp.so', 'libflutter.so', 'libnyadesk_net.so') {
                 if ($null -eq $archive.GetEntry("lib/$abi/$library")) { throw "APK missing $abi/$library." }
             }
         } finally { $archive.Dispose() }

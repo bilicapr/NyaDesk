@@ -170,13 +170,13 @@ Flutter 客户端通过 C ABI 调用 Rust 媒体核心解码，把画面逐帧�
 
 ```
 apps/
-├── desktop/   Windows/Linux/macOS 桌面客户端：Rust core/host + Go net 守护进程 + Flutter UI
+├── desktop/   Windows/Linux/macOS/macOS 桌面壳与打包脚本：Flutter UI（Rust core/host 在 apps/core，Go net 在 apps/network）
 ├── server/    Cloudflare Worker 信令与中继服务（SQLite Durable Objects）
-└── android/   Android/iOS 客户端：Flutter 壳 + Kotlin + JNI + 嵌入式 Go 引擎
+└── android/   Android/iOS 客户端：Flutter 壳 + Kotlin + 嵌入式 Go 引擎（JNI 入口由 Go 直接导出）
 ```
 
-- [`apps/desktop/net/`](apps/desktop/net/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`net/mobile/capi` 同时是移动端的 Go 引擎。
-- [`apps/desktop/core/`](apps/desktop/core/) · [`apps/desktop/host/`](apps/desktop/host/) Rust 媒体核心、C ABI 与被控端进程。
+- [`apps/network/`](apps/network/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`mobile/capi` 同时是移动端的 Go 引擎（含 JNI 导出）。
+- [`apps/core/`](apps/core/) Rust 媒体核心、C ABI 与被控端进程（`core/` 与 `host/` 两个 crate）。
 - [`apps/desktop/flutter/`](apps/desktop/flutter/) Flutter 桌面程序（Windows / Linux / macOS 共用一套 UI）。
 - [`apps/server/src/`](apps/server/src/) Worker 路由、设备、配对与中继 DO。
 - [`apps/android/flutter/`](apps/android/flutter/) Android 与 iOS 共用的 Flutter 界面与会话导航。
@@ -238,12 +238,12 @@ Linux 的 `.deb` 由脚本自行组装（`/usr/lib/nyadesk` 放 Flutter bundle�
 
 ### Android
 
-要求 Flutter 3.44.4（Dart 3.12.2）、JDK 17（AGP 适配；JDK 21 亦可，不要用 JDK 25+）、与 `apps/desktop/net/go.mod` 匹配的 Go 工具链；Android SDK Platform 35/36、Build Tools 35.0.0+、NDK `28.2.13676358`、CMake `3.22.1`，并设置 `ANDROID_HOME`。
+要求 Flutter 3.44.4（Dart 3.12.2）、JDK 17（AGP 适配；JDK 21 亦可，不要用 JDK 25+）、与 `apps/network/go.mod` 匹配的 Go 工具链；Android SDK Platform 35/36、Build Tools 35.0.0+、NDK `28.2.13676358`，并设置 `ANDROID_HOME`。JNI 层由 Go 的 cgo 直接导出，不再需要 CMake 或 C 源文件。
 
 ```powershell
 git clone https://github.com/bilicapr/NyaDesk.git
 cd NyaDesk\apps\android
-.\scripts\build-go-net.ps1     # 交叉编译 Go 引擎（自动使用 ..\desktop\net）
+.\scripts\build-go-net.ps1     # 交叉编译 Go 引擎（自动使用 ..\network）
 .\scripts\package-debug.ps1    # 测试、打包 APK 及 SHA-256 到 dist/
 ```
 
@@ -255,7 +255,7 @@ cd NyaDesk\apps\android
 
 ```bash
 cd apps/android
-GO_NET_DIR=../desktop/net bash scripts/build-ios-net.sh
+GO_NET_DIR=../network bash scripts/build-ios-net.sh
 cd flutter
 flutter pub get --enforce-lockfile
 flutter build ios --simulator --debug --no-pub   # 模拟器产物
@@ -358,7 +358,7 @@ bash scripts/make-installer.sh
 | [`apps/desktop/docs/wayland.md`](apps/desktop/docs/wayland.md) | Linux Wayland 采集与输入设计。 |
 | [`apps/server/src/`](apps/server/src/) | Worker 路由（`http/`）、设备（`device/`）、配对（`pairing/`）与中继实现。 |
 
-设备 id 推导与 `apps/server/src/auth.ts` 的 `publicKeyIdentity` 必须与 `apps/desktop/net/internal/device` 逐位一致（45 bit、5 bit/字符、Base32 字母表），详见协议文档。
+设备 id 推导与 `apps/server/src/auth.ts` 的 `publicKeyIdentity` 必须与 `apps/network/internal/device` 逐位一致（45 bit、5 bit/字符、Base32 字母表），详见协议文档。
 
 ## License
 [GPL-3.0](LICENSE) 发布。

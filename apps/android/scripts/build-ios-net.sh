@@ -24,7 +24,7 @@ trap 'rm -rf -- "$stage"' EXIT
 
 mkdir "$stage/headers"
 # Keep one canonical public C interface for both JNI and Swift.
-cp "$repo/app/src/main/cpp/include/nyadesk_net.h" "$repo/ios/interop/module.modulemap" "$stage/headers/"
+cp "$repo/ios/interop/nyadesk_net.h" "$repo/ios/interop/module.modulemap" "$stage/headers/"
 
 for sdk in iphoneos iphonesimulator; do
     target="arm64-apple-ios$min_ios"

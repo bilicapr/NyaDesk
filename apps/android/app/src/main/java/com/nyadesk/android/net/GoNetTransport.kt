@@ -66,7 +66,7 @@ class ProtocolException(
 
 /**
  * Production [NetTransport] implementation backed by the embedded Go `nyadesk-net`
- * library (`libnyadesk_net.so`) via thin JNI wrapper (`libnyadesk_jni.so`).
+ * library (`libnyadesk_net.so`), which exports its own JNI entry points.
  *
  * Supports both `ui` (controller) and `host` (be-controlled) roles simultaneously
  * inside the Android process and wires [AndroidNetworkMonitor] for automatic

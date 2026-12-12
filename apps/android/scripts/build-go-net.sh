@@ -63,13 +63,10 @@ if [[ ! -d "${TOOLCHAIN_BIN}" ]]; then
 fi
 
 JNI_LIBS_ROOT="${REPO_ROOT}/app/src/main/jniLibs"
-INCLUDE_DIR="${REPO_ROOT}/app/src/main/cpp/include"
-mkdir -p "${INCLUDE_DIR}"
 
 echo "Using Go module  : ${GO_NET_DIR}"
 echo "Using Android NDK: ${NDK_DIR} (API ${API_LEVEL})"
 
-HEADER_SAVED=0
 for ABI in ${ABIS}; do
     case "${ABI}" in
         arm64-v8a)
@@ -114,13 +111,8 @@ for ABI in ${ABIS}; do
         CGO_LDFLAGS="-Wl,-soname,libnyadesk_net.so -Wl,-z,max-page-size=16384" \
         go -C "${GO_NET_DIR}" build -buildmode=c-shared -trimpath -ldflags="-s -w -checklinkname=0" -o "${OUT_SO}" ./mobile/capi
 
-    if [[ -f "${OUT_H}" ]]; then
-        if [[ "${HEADER_SAVED}" -eq 0 ]]; then
-            cp -f "${OUT_H}" "${INCLUDE_DIR}/libnyadesk_net.h"
-            HEADER_SAVED=1
-        fi
-        rm -f "${OUT_H}"
-    fi
+    # The cgo header is only needed by the removed C glue; keep it out of the tree.
+    rm -f "${OUT_H}"
     ls -lh "${OUT_SO}"
 done
 

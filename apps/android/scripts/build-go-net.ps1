@@ -4,8 +4,8 @@
 
 .DESCRIPTION
     Builds Go c-shared native libraries for arm64-v8a, armeabi-v7a, and x86_64 into
-    app/src/main/jniLibs/<abi>/libnyadesk_net.so using the Android NDK LLVM toolchain,
-    and saves the generated CGo reference header into app/src/main/cpp/include/libnyadesk_net.h.
+    app/src/main/jniLibs/<abi>/libnyadesk_net.so using the Android NDK LLVM toolchain.
+    libnyadesk_net.so also carries the JNI surface (JNI_OnLoad + NativeNetBridge entries).
 
 .EXAMPLE
     .\scripts\build-go-net.ps1
@@ -83,8 +83,6 @@ if (-not (Test-Path $ToolchainBin)) {
 }
 
 $JniLibsRoot = Join-Path $RepoRoot "app\src\main\jniLibs"
-$IncludeDir = Join-Path $RepoRoot "app\src\main\cpp\include"
-New-Item -ItemType Directory -Force -Path $IncludeDir | Out-Null
 
 $AbiSpecs = @{
     "arm64-v8a" = @{
@@ -116,7 +114,6 @@ $savedEnv = @{
     CGO_LDFLAGS = $env:CGO_LDFLAGS
 }
 
-$headerSaved = $false
 try {
     foreach ($abi in $Abis) {
         if (-not $AbiSpecs.ContainsKey($abi)) {
@@ -155,11 +152,8 @@ try {
             throw "go build failed for ABI $abi (exit code $LASTEXITCODE)"
         }
 
+        # The cgo header is only needed by the removed C glue; keep it out of the tree.
         if (Test-Path $outHeader) {
-            if (-not $headerSaved) {
-                Copy-Item -Force $outHeader (Join-Path $IncludeDir "libnyadesk_net.h")
-                $headerSaved = $true
-            }
             Remove-Item -Force $outHeader
         }
 
