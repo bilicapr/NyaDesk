@@ -24,6 +24,7 @@ fi
 ZIP="dist/NyaDesk-win64-$VERSION.zip"
 
 for f in "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" \
+         "$CARGO_OUT/nyadesk_core.dll" \
          "$SRC_UI/nyadesk.exe" "$SRC_UI/flutter_windows.dll"; do
   [ -f "$f" ] || { echo "[dist] missing $f" >&2; exit 1; }
 done
@@ -32,6 +33,8 @@ rm -rf "$OUT" "$ZIP"
 mkdir -p "$OUT/bin"
 
 cp "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" "$OUT/bin/"
+# The Flutter shell dlopens nyadesk_core.dll for decode; it must sit beside it.
+cp "$CARGO_OUT/nyadesk_core.dll" "$OUT/"
 cp "$SRC_UI/nyadesk.exe" "$SRC_UI/flutter_windows.dll" "$OUT/"
 
 # Flutter's engine dependencies: the ANGLE/D3D shims and the app-local CRT.
