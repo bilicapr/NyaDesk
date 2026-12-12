@@ -8,11 +8,11 @@ set(BINARY_NAME "nyadesk")
 
 # Product version written into the executable's version resource. Keep it in
 # sync with pubspec.yaml and with apps/desktop/CMakeLists.txt.
-set(FLUTTER_VERSION "0.2.86+33")
+set(FLUTTER_VERSION "0.2.87+34")
 set(FLUTTER_VERSION_MAJOR 0)
 set(FLUTTER_VERSION_MINOR 2)
-set(FLUTTER_VERSION_PATCH 86)
-set(FLUTTER_VERSION_BUILD 33)
+set(FLUTTER_VERSION_PATCH 87)
+set(FLUTTER_VERSION_BUILD 34)
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.

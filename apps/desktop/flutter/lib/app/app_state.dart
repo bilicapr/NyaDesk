@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -7,27 +6,21 @@ import '../ipc/net_client.dart';
 import '../ipc/pipe_factory.dart';
 import '../ipc/pipe.dart';
 import 'daemon_launcher.dart';
+import 'log_file.dart';
 
 enum DaemonState { idle, connecting, online, offline }
 
-/// Appends a diagnostic line to the platform temp directory and stderr.
-///
-/// Release builds have no console, so this is the only way a field report can
-/// show why the daemon link failed.
+/// Appends a diagnostic line to the rotating log file.
+LogFile? _logFile;
+bool _logOpened = false;
+
 void debugLog(String message) {
   if (kDebugMode) debugPrint('[nyadesk] $message');
-  try {
-    stderr.writeln('[nyadesk] $message');
-    final file = File(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}nyadesk-flutter.log');
-    file.writeAsStringSync(
-      '${DateTime.now().toIso8601String()} $message\n',
-      mode: FileMode.append,
-      flush: true,
-    );
-  } on Object {
-    // Diagnostics must never break the UI.
+  if (!_logOpened) {
+    _logOpened = true;
+    _logFile = LogFile.open();
   }
+  _logFile?.write('${DateTime.now().toIso8601String()} $message\n');
 }
 
 /// Owns the daemon connection and every piece of state the shell renders.

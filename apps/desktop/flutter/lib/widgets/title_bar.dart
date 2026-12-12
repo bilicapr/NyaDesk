@@ -6,59 +6,29 @@ import '../win/win32.dart';
 
 /// The window's own caption bar.
 ///
-/// The shell creates the top-level window as a borderless popup, so this row
-/// is the only thing that looks like a title bar. Dragging is done by moving
-/// the window from the pointer deltas instead of handing the click to
-/// `WM_NCLBUTTONDOWN`: the Flutter view covers the whole client area, so the
-/// shell never sees a non-client hit test for this strip.
-class TitleBar extends StatefulWidget {
+/// The shell creates the top-level window as a borderless popup, so this row is
+/// the only thing that looks like a title bar. Dragging hands the click to the
+/// shell, which starts the system move loop: replaying pointer deltas from the
+/// Flutter side fights the feedback the embedding reports once the window has
+/// moved, so the window jitters under the cursor.
+class TitleBar extends StatelessWidget {
   const TitleBar({super.key, required this.window});
 
   final ShellWindow window;
 
   static const double height = 36;
 
-  @override
-  State<TitleBar> createState() => _TitleBarState();
-}
-
-class _TitleBarState extends State<TitleBar> {
-  ({int left, int top})? _origin;
-  Offset _travelled = Offset.zero;
-
-  Win32Window? get _native {
-    final window = widget.window;
-    return window is Win32Window ? window : null;
-  }
-
-  void _startDrag() {
-    final origin = _native?.origin;
-    if (origin == null) return;
-    _origin = origin;
-    _travelled = Offset.zero;
-  }
-
-  void _drag(DragUpdateDetails details, double scale) {
-    final native = _native;
-    final origin = _origin;
-    if (native == null || origin == null) return;
-    _travelled += details.delta;
-    native.moveTo(
-      origin.left + (_travelled.dx * scale).round(),
-      origin.top + (_travelled.dy * scale).round(),
-    );
-  }
+  Win32Window? get _native =>
+      window is Win32Window ? window as Win32Window : null;
 
   @override
   Widget build(BuildContext context) {
     final native = _native;
-    final scale = MediaQuery.maybeOf(context)?.devicePixelRatio ?? 1.0;
     return SizedBox(
-      height: TitleBar.height,
+      height: height,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onPanStart: (_) => _startDrag(),
-        onPanUpdate: (details) => _drag(details, scale),
+        onPanStart: (_) => native?.beginDrag(),
         onDoubleTap: () => native?.toggleMaximize(),
         child: Container(
           color: NyaColors.background,

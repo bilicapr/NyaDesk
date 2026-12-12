@@ -1,7 +1,7 @@
 [package]
 name = "nyadesk-shell"
 # Kept in step with apps/desktop/VERSION by scripts/check-shell-version.sh.
-version = "0.2.86"
+version = "0.2.87"
 edition = "2024"
 rust-version = "1.89"
 description = "Native desktop shell that hosts the Flutter engine without a Flutter runner project"
