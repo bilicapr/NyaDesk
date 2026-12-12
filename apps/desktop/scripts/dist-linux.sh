@@ -32,6 +32,9 @@ echo "[dist-linux] NyaDesk $version"
 cargo build --locked --release -p nyadesk-core -p nyadesk-host --manifest-path ../core/Cargo.toml --target-dir "$work/cargo"
 
 flutter=${FLUTTER:-flutter}
+# The window layer is the Rust shell, not Flutter's C++ runner, so it must exist
+# before `flutter build linux` runs its install step.
+cargo build --locked --release --manifest-path shell/Cargo.toml
 (cd flutter && "$flutter" build linux --release)
 
 bundle=flutter/build/linux/x64/release/bundle

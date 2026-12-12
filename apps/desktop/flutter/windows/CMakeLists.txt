@@ -8,11 +8,11 @@ set(BINARY_NAME "nyadesk")
 
 # Product version written into the executable's version resource. Keep it in
 # sync with pubspec.yaml and with apps/desktop/CMakeLists.txt.
-set(FLUTTER_VERSION "0.2.81+29")
+set(FLUTTER_VERSION "0.2.85+32")
 set(FLUTTER_VERSION_MAJOR 0)
 set(FLUTTER_VERSION_MINOR 2)
-set(FLUTTER_VERSION_PATCH 80)
-set(FLUTTER_VERSION_BUILD 28)
+set(FLUTTER_VERSION_PATCH 85)
+set(FLUTTER_VERSION_BUILD 32)
 
 # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
 # versions of CMake.
@@ -57,8 +57,12 @@ endfunction()
 set(FLUTTER_MANAGED_DIR "${CMAKE_CURRENT_SOURCE_DIR}/flutter")
 add_subdirectory(${FLUTTER_MANAGED_DIR})
 
-# Application build; see runner/CMakeLists.txt.
-add_subdirectory("runner")
+# Application build. The window/host layer is the Rust shell in
+# apps/desktop/shell, not Flutter's C++ runner: the runner only ever opened a
+# window and handed the HWND to the engine, and Rust does that with the same
+# Flutter embedding API. `flutter build-windows` therefore builds no executable
+# itself; the install step below drops the already-built shell in its place.
+set(NYADESK_SHELL_EXE "${CMAKE_CURRENT_SOURCE_DIR}/../../shell/target/release/nyadesk.exe")
 
 
 # Generated plugin build rules, which manage building the plugins and adding
@@ -70,7 +74,7 @@ include(flutter/generated_plugins.cmake)
 # Support files are copied into place next to the executable, so that it can
 # run in place. This is done instead of making a separate bundle (as on Linux)
 # so that building and running from within Visual Studio will work.
-set(BUILD_BUNDLE_DIR "$<TARGET_FILE_DIR:${BINARY_NAME}>")
+set(BUILD_BUNDLE_DIR "${CMAKE_BINARY_DIR}/runner/$<CONFIG>")
 # Make the "install" step default, as it's required to run.
 set(CMAKE_VS_INCLUDE_INSTALL_TO_DEFAULT_BUILD 1)
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
@@ -80,7 +84,7 @@ endif()
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 
-install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+install(PROGRAMS "${NYADESK_SHELL_EXE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

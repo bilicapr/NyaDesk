@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'app/app_state.dart';
 import 'app/shell.dart';
@@ -28,8 +29,7 @@ Future<void> main() async {
   });
 }
 
-String _profileFromEnvironment() {
-  final fromEnv = Platform.environment['NYADESK_PROFILE'];
+String _profileFromEnvironment() {  final fromEnv = Platform.environment['NYADESK_PROFILE'];
   if (fromEnv != null && fromEnv.trim().isNotEmpty) return fromEnv.trim();
   const baked = String.fromEnvironment('NYADESK_PROFILE', defaultValue: '');
   if (baked.isNotEmpty) return baked;

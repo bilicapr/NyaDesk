@@ -200,12 +200,13 @@ Windows 上从源码起一个开发实例（Git Bash）：
 
 ```bash
 cd apps/desktop
-cargo build -p nyadesk-core -p nyadesk-host          # Rust 媒体核心与被控进程
-(cd ../network && go build -o ../core/target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
+cargo build --manifest-path ../core/Cargo.toml -p nyadesk-core -p nyadesk-host
+(cd ../network && go build -o ../desktop/target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
+cargo build --manifest-path shell/Cargo.toml        # 原生壳，先于 flutter build
 (cd flutter && flutter run -d windows)               # 起 Flutter 壳
 ```
 
-Flutter 从 `flutter/build/windows/x64/runner/Debug/` 启动 exe，壳会在该目录（或 `NYADESK_BIN_DIR` 指定的目录）里找 `nyadesk-net.exe` 与 `nyadesk-host.exe`。想在源码目录直接跑，先把两个守护进程复制进去；想得到可分发的完整目录，直接用 `bash scripts/dist.sh`。
+窗口层是 `apps/desktop/shell` 里的 Rust 程序，不是 Flutter 的 C++ runner：它用 Flutter 的 embedding C API 自己创建窗口，`flutter/windows/runner` 与 `flutter/linux/runner` 都已删除。`flutter build windows` 因此不产出 exe，只产出 `data/`、`flutter_windows.dll` 等引擎文件，安装步骤把 `shell/target/release/nyadesk.exe` 放进去。壳在 exe 所在目录（或 `NYADESK_BIN_DIR` 指定的目录）里找 `nyadesk-net.exe` 与 `nyadesk-host.exe`；想得到可分发的完整目录，直接用 `bash scripts/dist.sh`。
 
 FFmpeg 与 libclang 的 Windows 准备方式不变：
 

@@ -54,20 +54,17 @@ add_subdirectory(${FLUTTER_MANAGED_DIR})
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GTK REQUIRED IMPORTED_TARGET gtk+-3.0)
 
-# Application build; see runner/CMakeLists.txt.
-add_subdirectory("runner")
+# Application build. The window/host layer is the Rust shell in
+# apps/desktop/shell, not Flutter's C++ runner: the runner only opened a
+# GtkWindow and put an FlView in it, and Rust does the same through
+# flutter_linux_gtk's C API. `flutter build-linux` therefore builds no
+# executable itself; the install step below drops the already-built shell in its
+# place.
+set(NYADESK_SHELL_EXE "${CMAKE_CURRENT_SOURCE_DIR}/../../shell/target/release/nyadesk")
 
-# Run the Flutter tool portions of the build. This must not be removed.
-add_dependencies(${BINARY_NAME} flutter_assemble)
-
-# Only the install-generated bundle's copy of the executable will launch
-# correctly, since the resources must in the right relative locations. To avoid
-# people trying to run the unbundled copy, put it in a subdirectory instead of
-# the default top-level location.
-set_target_properties(${BINARY_NAME}
-  PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/intermediates_do_not_run"
-)
+# Run the Flutter tool portions of the build. This must not be removed; with no
+# executable target left it becomes the default build's only real work.
+add_custom_target(nyadesk_flutter_assets ALL DEPENDS flutter_assemble)
 
 
 # Generated plugin build rules, which manage building the plugins and adding
@@ -91,7 +88,7 @@ install(CODE "
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
 
-install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+install(PROGRAMS "${NYADESK_SHELL_EXE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

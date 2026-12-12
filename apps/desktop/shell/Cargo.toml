@@ -1,0 +1,38 @@
+[package]
+name = "nyadesk-shell"
+# Kept in step with apps/desktop/VERSION by scripts/check-shell-version.sh.
+version = "0.2.85"
+edition = "2024"
+rust-version = "1.89"
+description = "Native desktop shell that hosts the Flutter engine without a Flutter runner project"
+
+[[bin]]
+name = "nyadesk"
+path = "src/main.rs"
+
+# `windows-sys` emits plain `extern` declarations, so the shell needs no
+# proc-macro crates (the `windows` crate's derive macros fail to link on this
+# toolchain with `-C prefer-dynamic`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+glib = "0.18"
+# dlopen/dlsym only: the engine library is resolved at runtime from the bundle.
+libc = "0.2"
+
+# Embeds the exe icon and version resource, which the deleted C++ runner's
+# Runner.rc used to provide.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
