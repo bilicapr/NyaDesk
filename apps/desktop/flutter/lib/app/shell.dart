@@ -3,11 +3,12 @@ import 'package:flutter/material.dart';
 import '../pages/assist_page.dart';
 import '../pages/debug_log_page.dart';
 import '../pages/favorites_page.dart';
+import '../pages/session_page.dart';
 import '../pages/settings_page.dart';
 import 'app_state.dart';
 import 'theme.dart';
 
-enum ShellTab { assist, favorites, settings, debugLog }
+enum ShellTab { assist, favorites, session, settings, debugLog }
 
 /// Root layout: a narrow navigation column on the left and the active page on
 /// the right, matching the Qt shell it replaces.
@@ -22,8 +23,42 @@ class AppShell extends StatefulWidget {
 
 class _AppShellState extends State<AppShell> {
   ShellTab _tab = ShellTab.assist;
+  bool _hadSession = false;
 
-  void _select(ShellTab tab) => setState(() => _tab = tab);
+  @override
+  void initState() {
+    super.initState();
+    _hadSession = widget.controller.hasSession;
+    widget.controller.addListener(_onController);
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onController);
+    super.dispose();
+  }
+
+  /// Opens the remote screen as soon as a session comes up, and falls back to
+  /// the assist page once it ends.
+  void _onController() {
+    final hasSession = widget.controller.hasSession;
+    if (hasSession == _hadSession) return;
+    _hadSession = hasSession;
+    if (!mounted) return;
+    if (hasSession) {
+      _select(ShellTab.session);
+    } else if (_tab == ShellTab.session) {
+      _select(ShellTab.assist);
+    }
+  }
+
+  void _select(ShellTab tab) {
+    if (!mounted) {
+      _tab = tab;
+      return;
+    }
+    setState(() => _tab = tab);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -55,6 +90,7 @@ class _AppShellState extends State<AppShell> {
           onOpenSettings: () => _select(ShellTab.settings),
         ),
       ShellTab.favorites => FavoritesPage(controller: controller),
+      ShellTab.session => SessionPage(controller: controller),
       ShellTab.settings => SettingsPage(controller: controller),
       ShellTab.debugLog => DebugLogPage(
           controller: controller,
@@ -127,6 +163,13 @@ class _Sidebar extends StatelessWidget {
             active: tab == ShellTab.favorites,
             onTap: () => onSelect(ShellTab.favorites),
           ),
+          if (controller.hasSession)
+            _SidebarItem(
+              icon: Icons.desktop_windows_outlined,
+              label: '远程会话',
+              active: tab == ShellTab.session,
+              onTap: () => onSelect(ShellTab.session),
+            ),
           const Spacer(),
           _SignalStatus(controller: controller),
           const SizedBox(height: 6),

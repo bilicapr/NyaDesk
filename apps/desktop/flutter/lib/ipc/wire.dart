@@ -45,6 +45,73 @@ final class IpcFrame {
   }
 }
 
+/// One media-pipe video frame: a fixed 30-byte header followed by one Annex-B
+/// access unit (`proto/protocol.md` §2.3).
+///
+/// The decoder must never see the header, so [parse] hands out a zero-copy
+/// window onto the access unit only.
+final class VideoFrame {
+  const VideoFrame({
+    required this.sessionId,
+    required this.seq,
+    required this.flags,
+    required this.screen,
+    required this.width,
+    required this.height,
+    required this.ptsUs,
+    required this.nal,
+  });
+
+  /// Bytes of the fixed header that precedes every access unit.
+  static const int headerSize = 30;
+
+  static const int _flagKeyframe = 1 << 0;
+  static const int _flagConfig = 1 << 1;
+  static const int _flagScreenChanged = 1 << 2;
+  static const int _flagBt709 = 1 << 5;
+  static const int _flagFullRange = 1 << 6;
+
+  final int sessionId;
+  final int seq;
+  final int flags;
+  final int screen;
+  final int width;
+  final int height;
+  final int ptsUs;
+
+  /// The Annex-B bytes, viewed in place.
+  final Uint8List nal;
+
+  bool get isKeyframe => flags & _flagKeyframe != 0;
+  bool get hasConfig => flags & _flagConfig != 0;
+  bool get screenChanged => flags & _flagScreenChanged != 0;
+
+  /// `0` legacy/auto, `1` H.264, `2` HEVC, `3` AV1.
+  int get codecId => (flags >> 3) & 0x3;
+
+  /// Colour metadata packed for `nyadesk_decoder_decode_yuv_ex`: bit 0 BT.709,
+  /// bit 1 full range. Mirrors `NYADESK_FLAG_COLOR_*` on the Rust side.
+  int get colorFlags => (flags & _flagBt709 != 0 ? 1 : 0) | (flags & _flagFullRange != 0 ? 2 : 0);
+
+  /// Returns null when the payload is too short or carries no access unit.
+  static VideoFrame? parse(Uint8List payload) {
+    if (payload.length <= headerSize) return null;
+    final view = ByteData.view(payload.buffer, payload.offsetInBytes, payload.length);
+    final nal = Uint8List.sublistView(payload, headerSize);
+    if (nal.isEmpty) return null;
+    return VideoFrame(
+      sessionId: view.getUint64(0, Endian.little),
+      seq: view.getUint64(8, Endian.little),
+      flags: view.getUint8(16),
+      screen: view.getUint8(17),
+      width: view.getUint16(18, Endian.little),
+      height: view.getUint16(20, Endian.little),
+      ptsUs: view.getUint64(22, Endian.little),
+      nal: nal,
+    );
+  }
+}
+
 /// Builds the wire frame for [kind] and returns the bytes to write.
 Uint8List encodeFrame(int kind, List<int> payload) {
   final total = payload.length + 1;

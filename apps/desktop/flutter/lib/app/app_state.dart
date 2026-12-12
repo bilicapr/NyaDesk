@@ -71,6 +71,38 @@ final class AppController extends ChangeNotifier {
   /// Video packets from the daemon, or null while offline.
   Stream<Uint8List>? get videoFrames => _client?.videoFrames;
 
+  /// Session id of the current (or last) remote session, if any.
+  String? get sessionId => _sessionState['session_id']?.toString();
+
+  /// True once a session exists and has not ended, so the shell can show the
+  /// remote screen tab.
+  bool get hasSession {
+    if (sessionId == null) return false;
+    final state = '${_sessionState['state'] ?? ''}';
+    return state != 'closed' && state != 'failed' && state != 'ended';
+  }
+
+  /// True while the media path is up and input may be sent.
+  bool get sessionConnected => '${_sessionState['state'] ?? ''}' == 'connected';
+
+  /// Platform reported by the daemon for the controlled side.
+  String? get peerPlatform => _sessionState['peer_platform']?.toString();
+
+  /// Forwards one input event to the daemon on the media-control pipe.
+  ///
+  /// The envelope carries `session_id`; the daemon routes it to the session's
+  /// host, which turns the HID codes into real input.
+  Future<void> sendInput(Map<String, dynamic> event) async {
+    final client = _client;
+    final id = sessionId;
+    if (client == null || id == null) return;
+    try {
+      await client.sendInput({'session_id': id, 'event': event});
+    } on Object catch (error) {
+      _note('input failed: $error');
+    }
+  }
+
   Future<void> start() async {
     if (_state == DaemonState.connecting) return;
     _set(DaemonState.connecting, null);
