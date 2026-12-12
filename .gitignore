@@ -18,3 +18,16 @@ Thumbs.db
 
 # CodeGraph index
 .codegraph/
+
+# Build outputs (Rust, CMake, WSL and Windows build trees)
+**/target/
+**/build/
+**/build-*/
+apps/desktop/dist/
+
+# Flutter/Dart tooling
+apps/desktop/flutter/.dart_tool/
+apps/desktop/flutter/build/
+apps/desktop/flutter/.flutter-plugins
+apps/desktop/flutter/.flutter-plugins-dependencies
+apps/desktop/flutter/windows/flutter/ephemeral/

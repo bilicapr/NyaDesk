@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Assemble a Windows distribution folder and zip it.
-# Layout: nyadesk.exe and the Qt runtime live at the root (as windeployqt
-# expects); the helper executables ship under bin\ next to it.
-# Expects: target/<debug|release>/{nyadesk-net,nyadesk-host}.exe,
-#          build/ui/<CONFIG>/nyadesk.exe with Qt runtime deployed by windeployqt.
+# Layout: the Flutter shell (nyadesk.exe, flutter_windows.dll, data\) lives at
+# the root; the helper executables ship under bin\ next to it.
+# Expects: ../core/target/<debug|release>/{nyadesk-net,nyadesk-host}.exe and a
+#          finished `flutter build windows` in flutter/build/windows/x64/runner/
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 CONFIG=${CONFIG:-Debug}
 if [ "$CONFIG" = "Release" ]; then
-  CARGO_OUT="target/release"
+  CARGO_OUT="../core/target/release"
 else
-  CARGO_OUT="target/debug"
+  CARGO_OUT="../core/target/debug"
 fi
-SRC_UI="build/ui/$CONFIG"
+SRC_UI="flutter/build/windows/x64/runner/$CONFIG"
 OUT="dist/NyaDesk"
 VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -24,7 +24,7 @@ fi
 ZIP="dist/NyaDesk-win64-$VERSION.zip"
 
 for f in "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" \
-         "$SRC_UI/nyadesk.exe" "$SRC_UI/nyadesk_core.dll"; do
+         "$SRC_UI/nyadesk.exe" "$SRC_UI/flutter_windows.dll"; do
   [ -f "$f" ] || { echo "[dist] missing $f" >&2; exit 1; }
 done
 
@@ -32,18 +32,21 @@ rm -rf "$OUT" "$ZIP"
 mkdir -p "$OUT/bin"
 
 cp "$CARGO_OUT/nyadesk-net.exe" "$CARGO_OUT/nyadesk-host.exe" "$OUT/bin/"
-cp "$SRC_UI/nyadesk.exe" "$SRC_UI/nyadesk_core.dll" "$OUT/"
+cp "$SRC_UI/nyadesk.exe" "$SRC_UI/flutter_windows.dll" "$OUT/"
 
-# Qt runtime: windeployqt puts DLLs next to the exe and plugins in subdirs.
-find "$SRC_UI" -maxdepth 1 -name '*.dll' -exec cp {} "$OUT/" \;
-for d in platforms styles tls imageformats iconengines networkinformation generic fonts; do
-  [ -d "$SRC_UI/$d" ] && cp -r "$SRC_UI/$d" "$OUT/"
+# Flutter's engine dependencies: the ANGLE/D3D shims and the app-local CRT.
+for dll in D3Dcompiler_47.dll dxcompiler.dll; do
+  [ -f "$SRC_UI/$dll" ] && cp "$SRC_UI/$dll" "$OUT/"
 done
+find "$SRC_UI" -maxdepth 1 \( -name 'msvcp140*.dll' -o -name 'vcruntime140*.dll' \
+  -o -name 'concrt140.dll' \) -exec cp {} "$OUT/" \;
 
-# MSVC runtime: Qt and the Rust binaries link the VC143 CRT. Machines that
-# never installed the Visual C++ redistributable cannot start nyadesk.exe at
-# all (and then not even a log folder is created), so ship the app-local CRT
-# DLLs next to the exe. windeployqt only copies them from a VS developer shell.
+# The AOT snapshot and Flutter assets.
+[ -d "$SRC_UI/data" ] && cp -r "$SRC_UI/data" "$OUT/"
+
+# MSVC runtime: Qt-free builds still link the VC143 CRT for the Rust helpers.
+# Machines that never installed the Visual C++ redistributable cannot start
+# nyadesk.exe at all, so ship the app-local CRT DLLs next to the exe.
 find_msvc_crt() {
   local vswhere vs_path crt
   for vswhere in \
@@ -56,7 +59,6 @@ find_msvc_crt() {
       [ -n "$crt" ] && { echo "$crt"; return 0; }
     fi
   done
-  # Fallback for machines without vswhere: scan the usual install roots.
   crt=$(ls -d \
     "/c/Program Files/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT \
     "/c/Program Files (x86)/Microsoft Visual Studio/"*/*/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT \

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compiles the desktop net/mobile/capi (apps/desktop/net) into libnyadesk_net.so for Android ABIs.
+# Cross-compiles the shared Go network stack (apps/network/mobile/capi) into libnyadesk_net.so for Android ABIs.
 #
 # Usage:
 #   ./scripts/build-go-net.sh
@@ -10,7 +10,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-GO_NET_DIR="${GO_NET_DIR:-$(cd "${REPO_ROOT}/../desktop/net" && pwd)}"
+GO_NET_DIR="${GO_NET_DIR:-$(cd "${REPO_ROOT}/../network" && pwd)}"
 API_LEVEL="${API_LEVEL:-26}"
 ABIS="${ABIS:-arm64-v8a armeabi-v7a x86_64}"
 

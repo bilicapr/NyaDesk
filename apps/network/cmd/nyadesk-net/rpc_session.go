@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"nyadesk/net/internal/config"
 	"nyadesk/net/internal/device"
 	"nyadesk/net/internal/ipc"
 	"nyadesk/net/internal/quicx"
@@ -14,6 +15,22 @@ import (
 )
 
 const sessionStarting = "session manager is starting"
+
+// resolvePairingCode picks the secret that authorises an outgoing session.
+// A frontend with a single secret field may place a six-character pairing code
+// in the password slot; promoting it keeps "the code is the consent" working
+// instead of falling through to the host's manual approval prompt.
+func resolvePairingCode(password, pairingCode string) string {
+	code := strings.TrimSpace(pairingCode)
+	if code != "" {
+		return code
+	}
+	trimmed := strings.TrimSpace(password)
+	if config.ValidPairingCode(trimmed) {
+		return trimmed
+	}
+	return ""
+}
 
 type sessionConnectParams struct {
 	DeviceID    string   `json:"device_id"`
@@ -64,7 +81,12 @@ func (a *daemon) rpcConnectSession(_ context.Context, _ string, req ipc.Request)
 	if sm == nil {
 		return rpcFailure("SIGNAL_REJECTED", sessionStarting)
 	}
-	id, err := sm.Start(client, p.DeviceID, a.pins[cfg.ServerURL][p.DeviceID], p.Password, p.Mode, strings.TrimSpace(p.PairingCode), a.name, friendlyPlatform(), cfg.STUN, session.StartOption{
+	// A frontend that only owns one secret field sends the six-character code as
+	// the password. Treating it as the pairing code lets a correct code authorise
+	// the session on its own, instead of leaving the host to prompt for an
+	// approval the code already answered.
+	pairingCode := resolvePairingCode(p.Password, p.PairingCode)
+	id, err := sm.Start(client, p.DeviceID, a.pins[cfg.ServerURL][p.DeviceID], p.Password, p.Mode, pairingCode, a.name, friendlyPlatform(), cfg.STUN, session.StartOption{
 		RequestID:    req.ID,
 		RelayEnabled: cfg.RelayEnabled(),
 		RelayURL:     cfg.EffectiveRelayURL(),

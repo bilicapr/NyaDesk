@@ -6,12 +6,12 @@ on:
     branches: [main]
     paths:
       - 'apps/android/**'
-      - 'apps/desktop/net/**'
+      - 'apps/network/**'
       - '.github/workflows/ios-preflight.yml'
   pull_request:
     paths:
       - 'apps/android/**'
-      - 'apps/desktop/net/**'
+      - 'apps/network/**'
       - '.github/workflows/ios-preflight.yml'
 
 permissions:
@@ -30,7 +30,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: apps/desktop/net/go.mod
+          go-version-file: apps/network/go.mod
           cache: false
 
       - name: Build device and simulator archives; link Swift smoke probe

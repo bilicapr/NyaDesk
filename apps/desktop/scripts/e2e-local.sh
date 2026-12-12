@@ -68,9 +68,9 @@ echo "[e2e] staging FFmpeg runtime"
 bash "$ROOT/scripts/ffmpeg-deps.sh" || echo "[e2e] warning: FFmpeg DLLs not staged"
 
 echo "[e2e] building binaries"
-(cd net && go build -o "$ROOT/target/debug/nyadesk-net" ./cmd/nyadesk-net)
-(cd net && go build -o "$ROOT/target/debug/net-cli" ./cmd/net-cli)
-cargo build -p nyadesk-host --quiet
+(cd ../network && go build -o "$ROOT/../core/target/debug/nyadesk-net" ./cmd/nyadesk-net)
+(cd ../network && go build -o "$ROOT/../core/target/debug/net-cli" ./cmd/net-cli)
+cargo build -p nyadesk-host --quiet --manifest-path "$ROOT/../core/Cargo.toml"
 
 echo "[e2e] starting Worker"
 ( cd "$SERVER_DIR" && exec node node_modules/wrangler/bin/wrangler.js dev --port 8787 --local --persist-to .wrangler/e2e ) > "$LOG/worker.log" 2>&1 &
@@ -100,7 +100,7 @@ fi
 export NYADESK_IPC_ALLOW_UNVERIFIED_PEERS=1
 
 echo "[e2e] starting net A (host side)"
-"$ROOT/target/debug/nyadesk-net" --profile e2ea --data-dir "$LOG/data-a" \
+"$ROOT/../core/target/debug/nyadesk-net" --profile e2ea --data-dir "$LOG/data-a" \
   --server http://127.0.0.1:8787 --log-level debug > "$LOG/neta.log" 2>&1 &
 PIDS="$PIDS $!"
 wait_log "$LOG/neta.log" "signaling ready"
@@ -118,12 +118,12 @@ if [ "${E2E_INPUT:-0}" = "1" ]; then
   HOST_INPUT="--dry-run-input"
   CLI_INPUT="--input-test"
 fi
-"$ROOT/target/debug/nyadesk-host" --profile e2ea --auto-accept --mode control \
+"$ROOT/../core/target/debug/nyadesk-host" --profile e2ea --auto-accept --mode control \
   --fps 15 --bitrate-kbps 2000 $HOST_INPUT > "$LOG/host.log" 2>&1 &
 PIDS="$PIDS $!"
 
 echo "[e2e] starting net B (UI side)"
-"$ROOT/target/debug/nyadesk-net" --profile e2eb --data-dir "$LOG/data-b" \
+"$ROOT/../core/target/debug/nyadesk-net" --profile e2eb --data-dir "$LOG/data-b" \
   --server http://127.0.0.1:8787 --log-level debug > "$LOG/netb.log" 2>&1 &
 PIDS="$PIDS $!"
 wait_log "$LOG/netb.log" "signaling ready"
@@ -146,7 +146,7 @@ if [ "${E2E_UI:-0}" = "1" ]; then
   echo "[e2e] screenshots: $LOG/ui.png (remote), $LOG/ui-main.png (layout)"
   echo "[e2e] UI session running"
 else
-  PAIR_CODE=$("$ROOT/target/debug/net-cli" pairing-create --profile e2ea)
+  PAIR_CODE=$("$ROOT/../core/target/debug/net-cli" pairing-create --profile e2ea)
   if [ -z "$PAIR_CODE" ]; then
     echo "[e2e] failed to create pairing code on net A" >&2
     exit 1
@@ -154,12 +154,12 @@ else
   echo "[e2e] connecting UI -> host (pairing_code=$PAIR_CODE)"
   # wrangler's local runtime occasionally restarts mid-run and kills in-flight
   # sessions; retry the connect once before failing the whole run.
-  if ! "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
+  if ! "$ROOT/../core/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
       --pairing-code "$PAIR_CODE" --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"; then
     echo "[e2e] connect attempt failed; retrying once"
     sleep 3
-    PAIR_CODE=$("$ROOT/target/debug/net-cli" pairing-create --profile e2ea)
-    "$ROOT/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
+    PAIR_CODE=$("$ROOT/../core/target/debug/net-cli" pairing-create --profile e2ea)
+    "$ROOT/../core/target/debug/net-cli" connect --profile e2eb --device "$DEV_A" \
         --pairing-code "$PAIR_CODE" --mode control --wait 30s $CLI_INPUT | tee "$LOG/connect.log"
   fi
   if [ "${E2E_INPUT:-0}" = "1" ]; then

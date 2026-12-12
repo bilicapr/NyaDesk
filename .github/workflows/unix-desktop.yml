@@ -27,8 +27,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: apps/desktop/net/go.mod
-          cache-dependency-path: apps/desktop/net/go.sum
+          go-version-file: apps/network/go.mod
+          cache-dependency-path: apps/network/go.sum
       - name: Install Qt and build tools (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -55,22 +55,25 @@ jobs:
       - name: Select native Rust toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: Test the Go daemon
-        working-directory: apps/desktop/net
+        working-directory: apps/network
         run: |
           go test ./...
           go run ./cmd/net-cli selftest
       - name: Test Rust core and host
+        working-directory: apps/core
         run: cargo test --locked --workspace
       - name: Exercise X11 capture, consent, and key release
         if: runner.os == 'Linux'
+        working-directory: apps/core
         run: xvfb-run -a -s '-screen 0 1280x720x24' cargo test --locked -p nyadesk-host -- --ignored --test-threads=1
       - name: Build the native desktop host
         if: runner.os == 'macOS'
+        working-directory: apps/core
         run: cargo build --locked --release -p nyadesk-host
       - name: Build the macOS desktop client and run the IPC smoke test
         if: runner.os == 'macOS'
         run: |
-          (cd net && go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net)
+          (cd ../network && go build -o "$RUNNER_TEMP/nyadesk-net" ./cmd/nyadesk-net)
           cmake -S . -B build-unix -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DNYADESK_NET_EXECUTABLE="$RUNNER_TEMP/nyadesk-net"
           cmake --build build-unix --parallel 3

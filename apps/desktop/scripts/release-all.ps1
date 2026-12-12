@@ -134,9 +134,9 @@ function Build-Windows {
     $env:QTDIR = $QtDir
     $env:QT_PREFIX = $QtDir
     # dist.sh only copies what is already beside the UI, so deploy Qt first.
-    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../target/release/nyadesk-net.exe', './cmd/nyadesk-net') (Join-Path $desktop 'net')
-    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../target/release/net-cli.exe', './cmd/net-cli') (Join-Path $desktop 'net')
-    Invoke-Logged 'cargo' @('build', '-p', 'nyadesk-host', '--release') $desktop
+    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/nyadesk-net.exe', './cmd/nyadesk-net') (Join-Path $repoRoot 'network')
+    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/net-cli.exe', './cmd/net-cli') (Join-Path $repoRoot 'network')
+    Invoke-Logged 'cargo' @('build', '-p', 'nyadesk-host', '--release') (Join-Path $repoRoot 'core')
     Invoke-Logged 'cmake' @('-S', '.', '-B', 'build', '-G', 'Visual Studio 17 2022', '-A', 'x64', "-DCMAKE_PREFIX_PATH=$QtDir") $desktop
     Invoke-Logged 'cmake' @('--build', 'build', '--config', 'Release') $desktop
     Invoke-Logged (Join-Path $QtDir 'bin\windeployqt.exe') @('--release', '--no-translations', 'build/ui/Release/nyadesk.exe') $desktop

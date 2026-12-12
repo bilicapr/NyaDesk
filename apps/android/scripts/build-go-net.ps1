@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Cross-compiles the desktop net/mobile/capi (apps/desktop/net) into libnyadesk_net.so for Android ABIs.
+    Cross-compiles the shared Go network stack (apps/network/mobile/capi) into libnyadesk_net.so for Android ABIs.
 
 .DESCRIPTION
     Builds Go c-shared native libraries for arm64-v8a, armeabi-v7a, and x86_64 into
@@ -24,7 +24,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if ([string]::IsNullOrWhiteSpace($GoNetDir)) {
-    $GoNetDir = (Resolve-Path (Join-Path $RepoRoot "..\desktop\net")).Path
+    $GoNetDir = (Resolve-Path (Join-Path $RepoRoot "..\network")).Path
 }
 if (-not (Test-Path (Join-Path $GoNetDir "go.mod"))) {
     throw "Go module not found at: $GoNetDir (pass -GoNetDir to override)"

@@ -1,0 +1,70 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+
+import 'app/app_state.dart';
+import 'app/shell.dart';
+import 'app/theme.dart';
+import 'win/win32.dart';
+
+/// Logical window size shared with the Qt shell it replaces.
+const _kWindowWidth = 980;
+const _kWindowHeight = 660;
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final window = await _attachWindow();
+  final controller = AppController(profile: _profileFromEnvironment());
+  unawaited(controller.start());
+  runApp(NyaDeskApp(controller: controller));
+  // The window exists before the engine reports its monitor DPI, so the size is
+  // applied again once Flutter knows the real device pixel ratio.
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    final dpr = WidgetsBinding.instance.platformDispatcher.views.first
+        .devicePixelRatio;
+    window.centreAndResize(_kWindowWidth, _kWindowHeight, devicePixelRatio: dpr);
+  });
+}
+
+String _profileFromEnvironment() {
+  final fromEnv = Platform.environment['NYADESK_PROFILE'];
+  if (fromEnv != null && fromEnv.trim().isNotEmpty) return fromEnv.trim();
+  const baked = String.fromEnvironment('NYADESK_PROFILE', defaultValue: '');
+  if (baked.isNotEmpty) return baked;
+  return 'default';
+}
+
+/// The Win32 window exists before Dart runs, but FindWindow needs the runner to
+/// have published its class name; retry briefly instead of racing it.
+Future<Win32Window> _attachWindow() async {
+  for (var attempt = 0; attempt < 20; attempt++) {
+    final window = Win32Window.attach();
+    if (window.isValid) {
+      // The reference shell keeps the native frame; only the caption colour and
+      // the corners are customised.
+      window.useDarkMode();
+      window.roundCorners();
+      window.centreAndResize(_kWindowWidth, _kWindowHeight);
+      return window;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+  }
+  return Win32Window.attach();
+}
+
+class NyaDeskApp extends StatelessWidget {
+  const NyaDeskApp({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'NyaDesk',
+      debugShowCheckedModeBanner: false,
+      theme: NyaTheme.build(),
+      home: AppShell(controller: controller),
+    );
+  }
+}

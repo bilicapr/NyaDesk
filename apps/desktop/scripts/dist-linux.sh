@@ -13,8 +13,8 @@ build_dir=${BUILD_DIR:-build-linux}
 mkdir -p "$build_dir"
 build_dir=$(cd "$build_dir" && pwd)
 
-(cd net && go build -trimpath -o "$build_dir/nyadesk-net" ./cmd/nyadesk-net)
-cargo build --locked --release -p nyadesk-host --target-dir "$build_dir/cargo"
+(cd ../network && go build -trimpath -o "$build_dir/nyadesk-net" ./cmd/nyadesk-net)
+cargo build --locked --release -p nyadesk-host --manifest-path ../core/Cargo.toml --target-dir "$build_dir/cargo"
 cmake -S . -B "$build_dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
   -DNYADESK_PACKAGE_DEB=ON -DNYADESK_NET_EXECUTABLE="$build_dir/nyadesk-net"
 cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-3}"

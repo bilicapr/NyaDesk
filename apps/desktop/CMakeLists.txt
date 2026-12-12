@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(NyaDesk VERSION 0.2.78 LANGUAGES CXX)
+project(NyaDesk VERSION 0.2.79 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # output so that a checkout can also be built from WSL or to multiple build dirs.
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
 if (WIN32)
-    set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target")
+    set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../core/target")
 else()
     set(NYADESK_CARGO_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 endif()
@@ -36,7 +36,7 @@ add_custom_target(nyadesk_core ALL
         --target-dir "${NYADESK_CARGO_DIR}" --profile "${NYADESK_CARGO_PROFILE}"
         ${NYADESK_CARGO_LINK_ARGS}
     BYPRODUCTS ${NYADESK_CORE_BYPRODUCTS}
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../core"
     COMMENT "Building nyadesk-core"
     VERBATIM
 )
