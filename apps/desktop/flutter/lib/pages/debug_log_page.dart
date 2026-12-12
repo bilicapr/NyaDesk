@@ -58,7 +58,7 @@ class _DebugLogPageState extends State<DebugLogPage> {
   Widget build(BuildContext context) {
     final lines = _lines();
     return Padding(
-      padding: const EdgeInsets.fromLTRB(28, 20, 28, 20),
+      padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -185,7 +185,9 @@ class _FilterChip extends StatelessWidget {
         child: Container(
           height: 30,
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          alignment: Alignment.center,
+          // No `alignment` here: a Container with an alignment grows to fill the
+          // constraint it is given, and inside a Wrap that means every chip takes
+          // the full row width and the strip collapses into one chip per line.
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(6),
             color: active ? NyaColors.primary : Colors.transparent,
@@ -193,11 +195,15 @@ class _FilterChip extends StatelessWidget {
               color: active ? NyaColors.primary : NyaColors.border,
             ),
           ),
-          child: Text(
-            label,
-            style: NyaText.body.copyWith(
-              fontSize: 12.5,
-              color: active ? Colors.white : NyaColors.textSoft,
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Text(
+              label,
+              style: NyaText.body.copyWith(
+                fontSize: 12.5,
+                color: active ? Colors.white : NyaColors.textSoft,
+              ),
             ),
           ),
         ),

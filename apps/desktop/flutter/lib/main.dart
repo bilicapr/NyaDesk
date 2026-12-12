@@ -19,7 +19,7 @@ Future<void> main() async {
   final window = await _attachWindow();
   final controller = AppController(profile: _profileFromEnvironment());
   unawaited(controller.start());
-  runApp(NyaDeskApp(controller: controller));
+  runApp(NyaDeskApp(controller: controller, window: window));
   // The window exists before the engine reports its monitor DPI, so the size is
   // applied again once Flutter knows the real device pixel ratio.
   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -56,9 +56,10 @@ Future<ShellWindow> _attachWindow() async {
 }
 
 class NyaDeskApp extends StatelessWidget {
-  const NyaDeskApp({super.key, required this.controller});
+  const NyaDeskApp({super.key, required this.controller, required this.window});
 
   final AppController controller;
+  final ShellWindow window;
 
   @override
   Widget build(BuildContext context) {
@@ -66,7 +67,7 @@ class NyaDeskApp extends StatelessWidget {
       title: 'NyaDesk',
       debugShowCheckedModeBanner: false,
       theme: NyaTheme.build(),
-      home: AppShell(controller: controller),
+      home: AppShell(controller: controller, window: window),
     );
   }
 }

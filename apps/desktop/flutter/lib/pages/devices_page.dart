@@ -20,7 +20,7 @@ class DevicesPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final info = controller.deviceInfo;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(28, 24, 28, 28),
+      padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [

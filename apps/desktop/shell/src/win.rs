@@ -5,14 +5,14 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
@@ -25,12 +25,13 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassW,
-    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_ACTIVATE, WM_DESTROY, WM_DPICHANGED,
-    WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_NCCREATE, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, IDC_ARROW,
+    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_ACTIVATE,
+    WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_GETMINMAXINFO,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 type EngineRef = *mut c_void;
@@ -118,6 +119,9 @@ struct Shell {
     controller: ViewControllerRef,
     engine: EngineRef,
     child: HWND,
+    /// Only the main window ends the process when it closes. A session window is
+    /// opened and closed repeatedly while the app keeps running.
+    is_main: bool,
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -341,10 +345,67 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
 
             match message {
                 WM_DESTROY => {
-                    PostQuitMessage(0);
+                    // Only the control panel ends the process. A session window is
+                    // opened and closed while the app keeps running, so closing it
+                    // must not post the quit message.
+                    if shell.is_main {
+                        PostQuitMessage(0);
+                    }
                     return 0;
                 }
-                WM_DPICHANGED => {
+                WM_NCDESTROY => {
+                    // The session window owns its engine through its view
+                    // controller, so tearing the controller down here is what
+                    // frees the Dart isolate. The main window keeps its own
+                    // lifetime and is destroyed by `run`.
+                    if !shell.is_main {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let owned = Box::from_raw(raw);
+                        if !owned.controller.is_null() {
+                            (owned.api.controller_destroy)(owned.controller);
+                        }
+                    }
+                    return DefWindowProcW(hwnd, message, wparam, lparam);
+                }
+                WM_APP_OPEN_SESSION => {
+                    let spec = SESSION_REQUEST.lock().ok().and_then(|mut queue| queue.pop());
+                    if let Some(spec) = spec {
+                        create_session_window(&spec);
+                    }
+                    return 0;
+                }
+                WM_NCCALCSIZE => {
+                    // Flutter draws the frame, Windows does not: collapsing the
+                    // non-client area lets the view cover the window edge to edge.
+                    // WS_THICKFRAME stays on, so the DWM shadow and the resize
+                    // border survive even though no title bar is drawn.
+                    if wparam != 0 {
+                        return 0;
+                    }
+                    return DefWindowProcW(hwnd, message, wparam, lparam);
+                }
+                WM_GETMINMAXINFO => {
+                    // A popup-style window maximises over the taskbar unless the
+                    // maximised rectangle is pinned to the work area.
+                    let info = lparam as *mut MINMAXINFO;
+                    if !info.is_null() {
+                        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                        let mut monitor_info = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
+                            let work = monitor_info.rcWork;
+                            let full = monitor_info.rcMonitor;
+                            (*info).ptMaxPosition.x = work.left - full.left;
+                            (*info).ptMaxPosition.y = work.top - full.top;
+                            (*info).ptMaxSize.x = work.right - work.left;
+                            (*info).ptMaxSize.y = work.bottom - work.top;
+                        }
+                        return 0;
+                    }
+                    return DefWindowProcW(hwnd, message, wparam, lparam);
+                }                WM_DPICHANGED => {
                     let suggested = lparam as *const RECT;
                     if !suggested.is_null() {
                         let rect = *suggested;
@@ -387,6 +448,154 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     }
 }
 
+/// Requests from Dart land here; the UI thread drains the queue.
+static SESSION_REQUEST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+const WM_APP_OPEN_SESSION: u32 = 0x0400 + 1;
+
+/// Opens a second top-level window with its own engine and its own Dart isolate.
+///
+/// The main window is a control panel; a remote session is a window of its own,
+/// the way Sunlogin and ToDesk present one. Dart cannot create a Flutter engine,
+/// and a window made on the Dart thread would own the wrong message queue, so
+/// Dart hands the spec to this function and the UI thread creates it.
+///
+/// `spec` is `title ␟ width ␟ height ␟ argv…` in UTF-8.
+#[unsafe(no_mangle)]
+pub extern "C" fn nyadesk_open_session_window(utf8: *const u8, len: usize) -> i32 {
+    unsafe {
+        if utf8.is_null() || len == 0 {
+            return 0;
+        }
+        let Ok(spec) = std::str::from_utf8(std::slice::from_raw_parts(utf8, len)) else {
+            return 0;
+        };
+        let Ok(mut queue) = SESSION_REQUEST.lock() else {
+            return 0;
+        };
+        queue.push(spec.to_owned());
+        drop(queue);
+        let hwnd = MAIN_HWND.load(Ordering::Acquire) as HWND;
+        if hwnd.is_null() {
+            return 0;
+        }
+        if PostMessageW(hwnd, WM_APP_OPEN_SESSION, 0, 0) != 0 {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// Builds the session window: engine first (Dart entry point `sessionMain`),
+/// then the frame, then the view controller, then parenting the view into it.
+unsafe fn create_session_window(spec: &str) -> Option<HWND> {
+    unsafe {
+        let mut parts = spec.split('\u{1f}');
+        let title = parts.next().filter(|value| !value.is_empty()).unwrap_or("NyaDesk");
+        let width: i32 = parts.next().and_then(|value| value.parse().ok()).unwrap_or(1280);
+        let height: i32 = parts.next().and_then(|value| value.parse().ok()).unwrap_or(800);
+        let arguments: Vec<std::ffi::CString> =
+            parts.filter_map(|arg| std::ffi::CString::new(arg).ok()).collect();
+        let argument_refs: Vec<*const i8> = arguments.iter().map(|arg| arg.as_ptr()).collect();
+
+        let api = Api::load()?;
+        let install_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()))
+            .map(|dir| dir.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let assets = wide(&format!("{install_root}\\data\\flutter_assets"));
+        let icu = wide(&format!("{install_root}\\data\\icudtl.dat"));
+        let aot = wide(&format!("{install_root}\\data\\app.so"));
+        // `dart_entrypoint` is a UTF-8 C string, not a wide one.
+        let entrypoint = std::ffi::CString::new("sessionMain").ok()?;
+
+        let properties = EngineProperties {
+            assets_path: assets.as_ptr(),
+            icu_data_path: icu.as_ptr(),
+            aot_library_path: aot.as_ptr(),
+            dart_entrypoint: entrypoint.as_ptr(),
+            dart_entrypoint_argc: argument_refs.len() as i32,
+            dart_entrypoint_argv: argument_refs.as_ptr(),
+            gpu_preference: 0,
+            ui_thread_policy: 1,
+            accessibility_mode: if std::env::var_os("NYADESK_SHELL_ACCESSIBILITY").is_some() {
+                1
+            } else {
+                0
+            },
+        };
+
+        let engine = (api.engine_create)(&properties);
+        if engine.is_null() {
+            eprintln!("nyadesk: the session engine could not be created");
+            return None;
+        }
+        trace("session: engine created");
+
+        let controller_create = api.controller_create;
+        let controller_view = api.controller_view;
+        let view_hwnd = api.view_hwnd;
+        let controller_engine = api.controller_engine;
+        let next_frame = api.next_frame;
+        let controller_redraw = api.controller_redraw;
+        let class_name = wide("NYADESK_SHELL_WINDOW");
+        let title_wide = wide(title);
+        let shell = Box::into_raw(Box::new(Shell {
+            api,
+            controller: null_mut(),
+            engine,
+            child: null_mut(),
+            is_main: false,
+        }));
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title_wide.as_ptr(),
+            WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()) as *mut c_void,
+            shell as *const c_void,
+        );
+        if hwnd.is_null() {
+            eprintln!("nyadesk: the session window could not be created");
+            drop(Box::from_raw(shell));
+            return None;
+        }
+        update_theme(hwnd);
+
+        let rect = client_rect(hwnd);
+        let controller = (controller_create)(rect.right - rect.left, rect.bottom - rect.top, engine);
+        if controller.is_null() {
+            eprintln!("nyadesk: the session view could not be created");
+            DestroyWindow(hwnd);
+            return None;
+        }
+
+        let view = (controller_view)(controller);
+        let child = (view_hwnd)(view);
+        let state = &mut *shell;
+        state.controller = controller;
+        state.child = child;
+        state.engine = (controller_engine)(controller);
+
+        SetParent(child, hwnd);
+        fill_child(hwnd, child);
+        SetFocus(child);
+        (next_frame)(state.engine, Some(on_first_frame), hwnd as *mut c_void);
+        (controller_redraw)(controller);
+        trace("session: window ready");
+        Some(hwnd)
+    }
+}
+
 pub fn run() {
     unsafe {
         trace("run: enter");
@@ -403,6 +612,12 @@ pub fn run() {
         let module = GetModuleHandleW(null());
         let instance = module as *mut c_void;
 
+        let controller_create = api.controller_create;
+        let controller_view = api.controller_view;
+        let view_hwnd = api.view_hwnd;
+        let controller_engine = api.controller_engine;
+        let next_frame = api.next_frame;
+        let controller_redraw = api.controller_redraw;
         let class_name = wide("NYADESK_SHELL_WINDOW");
         let cursor = LoadCursorW(null_mut(), IDC_ARROW);
         let window_class = WNDCLASSW {
@@ -495,8 +710,8 @@ pub fn run() {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let mut width = scale(1280, factor);
-        let mut height = scale(720, factor);
+        let mut width = scale(980, factor);
+        let mut height = scale(660, factor);
         let mut left = scale(10, factor);
         let mut top = scale(10, factor);
         if GetMonitorInfoW(monitor, &mut monitor_info) != 0 {
@@ -524,6 +739,7 @@ pub fn run() {
             controller: null_mut(),
             engine,
             child: null_mut(),
+            is_main: true,
         }));
 
         trace("run: creating window");
@@ -531,7 +747,7 @@ pub fn run() {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN,
             left,
             top,
             width,
@@ -546,6 +762,7 @@ pub fn run() {
             std::process::exit(1);
         }
         trace("run: window created");
+        MAIN_HWND.store(hwnd as isize, Ordering::Release);
         update_theme(hwnd);
 
         let rect = client_rect(hwnd);

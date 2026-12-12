@@ -111,7 +111,7 @@ class _AssistPageState extends State<AssistPage> {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(36, 26, 36, 30),
+      padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [

@@ -31,7 +31,7 @@ final class Win32Window implements ShellWindow {
     final user32 = DynamicLibrary.open('user32.dll');
     final findWindow =
         user32.lookupFunction<_FindWindowNative, _FindWindowDart>('FindWindowW');
-    final className = 'FLUTTER_RUNNER_WIN32_WINDOW'.toNativeUtf16();
+    final className = 'NYADESK_SHELL_WINDOW'.toNativeUtf16();
     final windowName = title.toNativeUtf16();
     try {
       final raw = findWindow(className, nullptr);
@@ -132,10 +132,34 @@ final class Win32Window implements ShellWindow {
   }
 
   /// Moves the window while the user drags the Flutter-drawn title bar.
+  ///
+  /// Kept for callers that want the system move loop; the caption bar drives
+  /// [origin] and [moveTo] instead, because the move loop needs a non-client
+  /// hit the embedding never produces for a borderless popup.
   void beginDrag() {
     if (!isValid) return;
     _releaseCapture();
     _sendMessage(_hwnd, _wmNcLButtonDown, _htCaption, 0);
+  }
+
+  /// The window's outer origin in physical pixels.
+  ({int left, int top})? get origin {
+    if (!isValid) return null;
+    final getRect =
+        _user32.lookupFunction<_GetRectNative, _GetRectDart>('GetWindowRect');
+    final box = calloc<_Rect>();
+    try {
+      if (getRect(_hwnd, box) == 0) return null;
+      return (left: box.ref.left, top: box.ref.top);
+    } finally {
+      calloc.free(box);
+    }
+  }
+
+  /// Moves the window without resizing it or changing the z-order.
+  void moveTo(int left, int top) {
+    if (!isValid) return;
+    _setPos(_hwnd, 0, left, top, 0, 0, _swpNoSize | _swpNoZOrder);
   }
 
   static const int _swMinimize = 6;

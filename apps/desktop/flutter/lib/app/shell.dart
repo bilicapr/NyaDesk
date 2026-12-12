@@ -5,7 +5,9 @@ import '../pages/debug_log_page.dart';
 import '../pages/favorites_page.dart';
 import '../pages/session_page.dart';
 import '../pages/settings_page.dart';
+import '../widgets/title_bar.dart';
 import 'app_state.dart';
+import '../win/shell_window.dart';
 import 'theme.dart';
 
 enum ShellTab { assist, favorites, session, settings, debugLog }
@@ -13,9 +15,10 @@ enum ShellTab { assist, favorites, session, settings, debugLog }
 /// Root layout: a narrow navigation column on the left and the active page on
 /// the right, matching the Qt shell it replaces.
 class AppShell extends StatefulWidget {
-  const AppShell({super.key, required this.controller});
+  const AppShell({super.key, required this.controller, required this.window});
 
   final AppController controller;
+  final ShellWindow window;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -68,14 +71,21 @@ class _AppShellState extends State<AppShell> {
         final controller = widget.controller;
         return Scaffold(
           backgroundColor: NyaColors.background,
-          body: Row(
+          body: Column(
             children: [
-              _Sidebar(
-                tab: _tab,
-                onSelect: _select,
-                controller: controller,
+              TitleBar(window: widget.window),
+              Expanded(
+                child: Row(
+                  children: [
+                    _Sidebar(
+                      tab: _tab,
+                      onSelect: _select,
+                      controller: controller,
+                    ),
+                    Expanded(child: _page(controller)),
+                  ],
+                ),
               ),
-              Expanded(child: _page(controller)),
             ],
           ),
         );
