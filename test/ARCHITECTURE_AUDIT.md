@@ -2,7 +2,7 @@
 
 审计日期：2026-12-13。基线：0.2.91+38 工作区。原审计为静态抽查；本次另核对了桌面启动日志和测试记录。行数含注释和空行。
 
-**验证范围**：Go 全套测试、Flutter 静态分析及测试（39 通过、2 跳过）、Rust 测试（80 通过、2 忽略）、服务端类型检查及本地中继验证和吞吐脚本通过。Windows 已构建并启动，尚未完成最终包复验。未验证 Android 实机或 4K 实际输出。
+**验证范围**：Go 全套测试、Flutter 静态分析及测试（39 通过、2 跳过）、Rust 测试（80 通过、2 忽略）、服务端类型检查及本地中继验证和吞吐脚本通过。Windows 安装器版本为 0.2.91.0；最终 ZIP 解压后窗口响应正常，网络组件哈希与构建产物一致。未执行安装器安装。未验证 Android 实机或 4K 实际输出。
 
 **启动基线**：从 shell start 到 signaling ready，02:06 样本耗时 6.63 秒（首次拨号失败 4.38 秒、等待 0.30 秒、再次拨号成功 1.70 秒），02:07 样本首次成功，共 2.10 秒。两者都是优化前记录，不代表提速幅度。参见[重试循环](../apps/network/internal/signal/client.go#L509)和[握手](../apps/network/internal/signal/client.go#L566)。
 
@@ -47,7 +47,7 @@
 
 - 桌面输入修正按键释放、失焦清理和小幅滚轮累计，视频解码移出 UI 路径；断连时清理旧帧和统计，信令状态与本地 IPC 分开显示。回归见 [输入](../apps/desktop/flutter/test/session_input_test.dart)、[视频](../apps/desktop/flutter/test/video_pipeline_test.dart)和[会话](../apps/desktop/flutter/test/session_state_test.dart)。
 - [客户端](../apps/network/internal/relay/batch.go#L13)与[服务端](../apps/server/src/relay/batch.ts#L3)协商批量中继，未协商时继续逐包发送。服务端部署不属于本地验证。
-- [首次 HTTPS 拨号](../apps/network/internal/signal/client.go#L575)在已有注册信息时将 TLS 超时从 4 秒调整为 2.5 秒，重试仍用原预算。慢但能成功的握手可能因此多重试一次。最终包启动作业超时，未取得新的就绪时间，不能量化提速。
+- [首次 HTTPS 拨号](../apps/network/internal/signal/client.go#L575)在已有注册信息时将 TLS 超时从 4 秒调整为 2.5 秒，重试仍用原预算。慢但能成功的握手可能因此多重试一次。最终 ZIP 独立复测：02:33:50.749 启动，首次拨号约 2.92 秒后失败，重试后于 02:33:58.426 就绪，共 7.68 秒。确认可恢复，但比此前重试样本慢约 1.05 秒，不能认定整体提速。
 
 以下为后续建议，不能从上述测试推断架构重构已经完成。
 
