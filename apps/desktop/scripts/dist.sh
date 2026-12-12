@@ -16,9 +16,9 @@ else
 fi
 SRC_UI="flutter/build/windows/x64/runner/$CONFIG"
 OUT="dist/NyaDesk"
-VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
+VERSION=$(tr -d '[:space:]' < VERSION)
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "[dist] invalid NyaDesk version in CMakeLists.txt" >&2
+  echo "[dist] invalid NyaDesk version in VERSION" >&2
   exit 1
 fi
 ZIP="dist/NyaDesk-win64-$VERSION.zip"

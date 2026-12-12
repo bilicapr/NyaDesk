@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+import 'pipe_api.dart';
 import 'wire.dart';
 
 // Win32 named-pipe client for the Go daemon's control pipe.
@@ -67,7 +68,7 @@ typedef _GetLastErrorNative = Uint32 Function();
 typedef _GetLastErrorDart = int Function();
 
 /// A live connection to the Go daemon's control pipe.
-final class DaemonPipe {
+final class DaemonPipe implements DaemonPipeApi {
   DaemonPipe._(this._handle, this._frames, this._receivePort, this._errors,
       this._writeFile, this._getOverlapped, this._getLastError, this._getFileType,
       this._closeHandle, this._createEvent, this._waitForSingleObject);
@@ -88,9 +89,11 @@ final class DaemonPipe {
   bool _closed = false;
 
   /// Frames arriving from the daemon, in wire order.
+  @override
   Stream<IpcFrame> get frames => _frames.stream;
 
   /// Terminal transport failures (the reader stops after the first one).
+  @override
   Stream<Object> get errors => _errors.stream;
 
   static Future<DaemonPipe> connect(
@@ -194,6 +197,7 @@ final class DaemonPipe {
 
   /// Writes one frame to the daemon. Throws [PipeException] when the pipe is
   /// gone so callers can surface a reconnectable state instead of hanging.
+  @override
   Future<void> send(int kind, List<int> payload) async {
     if (_closed) {
       throw const PipeException('pipe is closed');
@@ -244,6 +248,7 @@ final class DaemonPipe {
     }
   }
 
+  @override
   void close() {
     if (_closed) return;
     _closed = true;

@@ -146,10 +146,10 @@ nyadesk-ui ── IPC(control+media) ── nyadesk-net ◀──QUIC/UDP(P2P)�
 | `nyadesk-net` | Go | 每图形会话一个守护进程 | 信令客户端、STUN/打洞、QUIC 会话、本地 IPC 服务 |
 | `nyadesk-core` | Rust | cdylib + rlib | 屏幕捕获、H.264 编解码、输入注入、C ABI |
 | `nyadesk-host` | Rust | 被控端守护进程 | 经 IPC 接入 net；采集→编码→推帧；收输入→注入 |
-| `nyadesk-ui` | C++/Qt6 | 控制端 GUI | 设备/配对码、远程画面、键鼠转发、设置 |
+| `nyadesk-ui` | Flutter/Dart | 控制端 GUI | 设备/配对码、远程画面、键鼠转发、设置 |
 | `nyadesk-signal` | TypeScript | Cloudflare Worker + DO | 设备注册、配对码、在线状态、信令转发 |
 
-Qt 客户端通过 C ABI 调用 Rust 媒体核心解码，由独立窗口呈现画面；Windows 被控端使用 DXGI 捕获，编码后送往网络进程，并在获准的会话中通过 SendInput 注入键鼠。一个桌面端既能发起协助，也能作为被控端接收协助。
+Flutter 客户端通过 C ABI 调用 Rust 媒体核心解码，把画面逐帧贴到会话页；Windows 被控端使用 DXGI 捕获，编码后送往网络进程，并在获准的会话中通过 SendInput 注入键鼠。一个桌面端既能发起协助，也能作为被控端接收协助。整个桌面端只由 Dart、Go 与 Rust 三种语言构成，没有 C++ 中间层。
 
 ### 连接建立
 
@@ -170,71 +170,71 @@ Qt 客户端通过 C ABI 调用 Rust 媒体核心解码，由独立窗口呈现�
 
 ```
 apps/
-├── desktop/   Windows/Linux/macOS 桌面客户端：Rust core/host + Go net 守护进程 + Qt6 UI
+├── desktop/   Windows/Linux/macOS 桌面客户端：Rust core/host + Go net 守护进程 + Flutter UI
 ├── server/    Cloudflare Worker 信令与中继服务（SQLite Durable Objects）
 └── android/   Android/iOS 客户端：Flutter 壳 + Kotlin + JNI + 嵌入式 Go 引擎
 ```
 
 - [`apps/desktop/net/`](apps/desktop/net/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`net/mobile/capi` 同时是移动端的 Go 引擎。
 - [`apps/desktop/core/`](apps/desktop/core/) · [`apps/desktop/host/`](apps/desktop/host/) Rust 媒体核心、C ABI 与被控端进程。
-- [`apps/desktop/ui/`](apps/desktop/ui/) C++ / Qt Widgets 桌面程序。
+- [`apps/desktop/flutter/`](apps/desktop/flutter/) Flutter 桌面程序（Windows / Linux / macOS 共用一套 UI）。
 - [`apps/server/src/`](apps/server/src/) Worker 路由、设备、配对与中继 DO。
 - [`apps/android/flutter/`](apps/android/flutter/) Android 与 iOS 共用的 Flutter 界面与会话导航。
 - [`apps/android/app/`](apps/android/app/) Android 原生模块：会话、持久化、共享、输入与解码。
 
 ## 从源码构建
 
-### Windows 桌面端
+### 桌面端（Windows / Linux / macOS）
 
-以下步骤以 **Windows x64、Visual Studio 2022、Git Bash** 为例。Makefile 调用 Cargo、Go 和 CMake，并使用 `Visual Studio 17 2022` 生成器，不需要手动运行 `vcvars`。
+桌面 UI 是一份 Flutter 工程（`apps/desktop/flutter/`），三个平台共用同一套页面。构建前准备：
 
 | 依赖 | 要求 |
 | --- | --- |
-| 编译器 | Visual Studio 2022 或 Build Tools，安装 **使用 C++ 的桌面开发** 工作负载（含 MSVC 与 Windows SDK）；Rust 使用 `x86_64-pc-windows-msvc` 工具链。 |
-| 构建工具 | Git for Windows（含 Git Bash）、GNU Make、Go 1.26+、CMake 3.24+；不要把 WSL 的 `bash.exe` 当作此处的 Git Bash。 |
-| Qt | Qt 6 的 **MSVC 2022 64-bit** 套件，包含 Widgets、Network、OpenGL、OpenGLWidgets、Svg 和 LinguistTools。`QTDIR` 应指向套件根目录；已有 Qt 时也可向 `make` 传入 `QT_PREFIX=...`。 |
-| FFmpeg、libclang | FFmpeg 9.1 的 Windows x64 **LGPL shared 开发包**（含 `bin/`、`include/`、`lib/`），以及供 Rust `bindgen` 使用的 `libclang.dll`。不要只下载静态版 `ffmpeg.exe`。 |
-| 按需安装 | 本地信令和 E2E 测试需要 Node.js 24+ 与 npm。制作 Windows 安装包需要 Inno Setup 6（`ISCC.exe`，6.3 或更高）。 |
+| Flutter | 3.35+（Dart 3.9+），先 `flutter config --enable-windows-desktop --enable-linux-desktop --enable-macos-desktop` |
+| 平台工具链 | Windows：Visual Studio 2022 的「使用 C++ 的桌面开发」；Linux：`clang` `cmake` `ninja-build` `pkg-config` `libgtk-3-dev` `libblkid-dev` `liblzma-dev`；macOS：Xcode 命令行工具与 CocoaPods |
+| Rust | stable 工具链（`x86_64-pc-windows-msvc` / `x86_64-unknown-linux-gnu` / `aarch64-apple-darwin`） |
+| Go | 与 `apps/network/go.mod` 匹配的版本 |
+| FFmpeg、libclang | Windows 需要 FFmpeg 9.1 x64 **LGPL shared** 开发包与 `libclang.dll`（`bindgen` 用），见下文 |
 
-可用 [Windows 工具链脚本](apps/desktop/scripts/setup-toolchain.ps1) 安装 Go、Python、CMake、Ninja、aqtinstall 和 Qt，并配置用户级 `QTDIR`。Rust、Visual Studio、GNU Make、Git Bash、FFmpeg 和 libclang 仍需自行准备。
-
-```powershell
-git clone https://github.com/bilicapr/NyaDesk.git
-cd NyaDesk
-.\apps\desktop\scripts\setup-toolchain.ps1
-```
-
-将 FFmpeg 开发包解压到 `%LOCALAPPDATA%\Programs\NyaDeskTools\ffmpeg`（`win64-lgpl-shared-9.1` 构建，确认 `bin/` 里有 `avcodec-63.dll`、`avutil-61.dll`、`swresample-7.dll`、`swscale-10.dll`）。重新打开 Git Bash 后设置构建环境：
+Windows 上从源码起一个开发实例（Git Bash）：
 
 ```bash
 cd apps/desktop
+cargo build -p nyadesk-core -p nyadesk-host          # Rust 媒体核心与被控进程
+(cd ../network && go build -o ../core/target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
+(cd flutter && flutter run -d windows)               # 起 Flutter 壳
+```
+
+Flutter 从 `flutter/build/windows/x64/runner/Debug/` 启动 exe，壳会在该目录（或 `NYADESK_BIN_DIR` 指定的目录）里找 `nyadesk-net.exe` 与 `nyadesk-host.exe`。想在源码目录直接跑，先把两个守护进程复制进去；想得到可分发的完整目录，直接用 `bash scripts/dist.sh`。
+
+FFmpeg 与 libclang 的 Windows 准备方式不变：
+
+```bash
 export FFMPEG_DIR="$(cygpath -w "$LOCALAPPDATA/Programs/NyaDeskTools/ffmpeg")"
 export PATH="$(cygpath -u "$FFMPEG_DIR")/bin:$PATH"
 python -m pip install libclang
 export LIBCLANG_PATH="$(python -c 'from pathlib import Path; import clang; print(Path(clang.__file__).resolve().parent / "native")')"
 ```
 
-编译并运行开发版：
-
-```bash
-make core
-(cd net && go build -o ../target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
-make deploy
-./build/ui/Debug/nyadesk.exe
-```
-
-`make core` 构建 Rust 媒体库与被控进程；`make deploy` 构建 Qt 桌面端并用 `windeployqt` 部署 Qt 运行库。单独执行 `make` 或 `make net` 只做编译检查，不会输出 `target/debug/nyadesk-net.exe`，源码运行时不要省略上面那条 `go build -o`。
-
 同一台机器手动联调时，先启动本地信令，再开两个终端分别运行（不同的 `NYADESK_PROFILE` 会隔离设备身份与 IPC 端点）：
 
 ```bash
-NYADESK_PROFILE=host-dev ./build/ui/Debug/nyadesk.exe    # 终端 A：被控端
-NYADESK_PROFILE=viewer-dev ./build/ui/Debug/nyadesk.exe  # 终端 B：控制端
+NYADESK_PROFILE=host-dev bash apps/desktop/scripts/dist.sh && ./apps/desktop/dist/NyaDesk/nyadesk.exe
 ```
 
 ### Linux / macOS
 
-参见[跨平台开发与验证](apps/desktop/docs/desktop-portability.md)，了解构建方法、X11／Wayland／macOS 的授权步骤和当前限制。Ubuntu 24.04 x64 也可用系统 Qt6 直接 `make dist` 生成 `.deb`。
+两个平台都走 Flutter，不再需要 Qt 或桌面端 CMake 工程：
+
+```bash
+# Ubuntu 24.04 x64 → dist/nyadesk_<版本>_amd64.deb
+cd apps/desktop && bash scripts/dist-linux.sh
+
+# macOS（需要 Xcode 与 CocoaPods）→ dist/NyaDesk-<版本>-macos-<arch>.dmg / .zip
+cd apps/desktop && bash scripts/dist-macos.sh
+```
+
+Linux 的 `.deb` 由脚本自行组装（`/usr/lib/nyadesk` 放 Flutter bundle，`/usr/bin/nyadesk` 是软链），依赖用 `dpkg-shlibdeps` 自动计算。X11／Wayland／macOS 的授权步骤与当前限制见[跨平台开发与验证](apps/desktop/docs/desktop-portability.md)。
 
 ### Android
 

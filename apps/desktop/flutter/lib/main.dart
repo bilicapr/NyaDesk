@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'app/app_state.dart';
 import 'app/shell.dart';
 import 'app/theme.dart';
+import 'win/shell_window.dart';
 import 'win/win32.dart';
 
 /// Logical window size shared with the Qt shell it replaces.
@@ -37,7 +38,8 @@ String _profileFromEnvironment() {
 
 /// The Win32 window exists before Dart runs, but FindWindow needs the runner to
 /// have published its class name; retry briefly instead of racing it.
-Future<Win32Window> _attachWindow() async {
+Future<ShellWindow> _attachWindow() async {
+  if (!Platform.isWindows) return const NoopShellWindow();
   for (var attempt = 0; attempt < 20; attempt++) {
     final window = Win32Window.attach();
     if (window.isValid) {

@@ -25,7 +25,14 @@ abstract final class NyaColors {
 
 abstract final class NyaText {
   static const String family = 'Segoe UI';
-  static const List<String> fallback = ['Microsoft YaHei UI', 'Microsoft YaHei'];
+  static const List<String> fallback = [
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'Noto Sans CJK SC',
+    'Noto Sans SC',
+    'Source Han Sans SC',
+    'DejaVu Sans',
+  ];
 
   static const TextStyle display = TextStyle(
     fontFamily: family,

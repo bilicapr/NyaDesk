@@ -4,19 +4,22 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../ipc/net_client.dart';
+import '../ipc/pipe_factory.dart';
 import '../ipc/pipe.dart';
 import 'daemon_launcher.dart';
 
 enum DaemonState { idle, connecting, online, offline }
 
-/// Appends a diagnostic line to `%TEMP%\nyadesk-flutter.log`.
+/// Appends a diagnostic line to the platform temp directory and stderr.
 ///
 /// Release builds have no console, so this is the only way a field report can
 /// show why the daemon link failed.
 void debugLog(String message) {
   if (kDebugMode) debugPrint('[nyadesk] $message');
   try {
-    final file = File('${Directory.systemTemp.path}\\nyadesk-flutter.log');
+    stderr.writeln('[nyadesk] $message');
+    final file = File(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}nyadesk-flutter.log');
     file.writeAsStringSync(
       '${DateTime.now().toIso8601String()} $message\n',
       mode: FileMode.append,
@@ -132,7 +135,7 @@ final class AppController extends ChangeNotifier {
 
   /// Connects to the daemon, starting one when nothing is listening yet.
   Future<NetClient> _connectOrLaunch() async {
-    if (!daemonPipeListening(profile)) {
+    if (!await daemonChannelListening(profile)) {
       debugLog('no daemon listening; launching one');
       if (!await _launcher.ensure(profile)) {
         throw const PipeException(
@@ -141,7 +144,7 @@ final class AppController extends ChangeNotifier {
         );
       }
       for (var attempt = 0; attempt < 100; attempt += 1) {
-        if (daemonPipeListening(profile)) break;
+        if (await daemonChannelListening(profile)) break;
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     }

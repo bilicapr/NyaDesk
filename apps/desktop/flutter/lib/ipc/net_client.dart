@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'pipe.dart';
+import 'pipe_api.dart';
+import 'pipe_factory.dart';
 import 'wire.dart';
 
 /// Thrown when the daemon answers a call with an error envelope.
@@ -30,7 +31,7 @@ final class NetClient {
   }
 
   final String profile;
-  final DaemonPipe _pipe;
+  final DaemonPipeApi _pipe;
   late final StreamSubscription<IpcFrame> _subscription;
   late final StreamSubscription<Object> _errorSubscription;
 
@@ -56,7 +57,7 @@ final class NetClient {
     String? profileOverride,
   }) async {
     final effective = profileOverride ?? profile;
-    final pipe = await DaemonPipe.connect(effective);
+    final pipe = await connectDaemonPipe(effective);
     final client = NetClient._(pipe, effective);
     await client._handshake();
     return client;

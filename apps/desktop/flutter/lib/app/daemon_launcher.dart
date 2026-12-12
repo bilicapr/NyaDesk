@@ -22,6 +22,10 @@ class DaemonLauncher {
 
   String get _separator => Platform.pathSeparator;
 
+  /// The daemon binary carries a `.exe` suffix on Windows only.
+  static String get _binaryName =>
+      Platform.isWindows ? 'nyadesk-net.exe' : 'nyadesk-net';
+
   String _join(List<String> parts) => parts.join(_separator);
 
   /// Locates the daemon next to the shell, then falls back to a repo checkout.
@@ -36,9 +40,10 @@ class DaemonLauncher {
 
     final shellDir = File(Platform.resolvedExecutable).parent.path;
     final neighbours = <String>[
-      _join([shellDir, 'bin', 'nyadesk-net.exe']),
-      _join([shellDir, 'nyadesk-net.exe']),
-      _join([shellDir, '..', 'bin', 'nyadesk-net.exe']),
+      _join([shellDir, 'bin', _binaryName]),
+      _join([shellDir, _binaryName]),
+      _join([shellDir, 'lib', 'nyadesk', 'bin', _binaryName]),
+      _join([shellDir, '..', 'bin', _binaryName]),
     ];
     for (final candidate in neighbours) {
       if (File(candidate).existsSync()) return _resolved = candidate;
@@ -53,7 +58,7 @@ class DaemonLauncher {
         'core',
         'target',
         'release',
-        'nyadesk-net.exe',
+        _binaryName,
       ]));
       if (candidate.existsSync()) return _resolved = candidate.path;
       final parent = directory.parent;

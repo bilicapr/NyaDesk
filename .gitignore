@@ -31,3 +31,10 @@ apps/desktop/flutter/build/
 apps/desktop/flutter/.flutter-plugins
 apps/desktop/flutter/.flutter-plugins-dependencies
 apps/desktop/flutter/windows/flutter/ephemeral/
+# Go build cache used by the desktop scripts
+/.gocache/
+apps/desktop/tmp/
+
+# Flutter-generated platform scaffolding
+apps/desktop/flutter/linux/flutter/ephemeral/
+apps/desktop/flutter/macos/Flutter/ephemeral/

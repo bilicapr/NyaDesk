@@ -1,0 +1,35 @@
+/// Window-level polish the shell asks for at start-up.
+///
+/// Windows answers with [Win32Window]; Linux and macOS rely on the runner's own
+/// window manager, which already sizes and themes the frame, so they get a no-op
+/// that keeps the call sites identical.
+abstract interface class ShellWindow {
+  /// False when the native window could not be found (wrong build, early call).
+  bool get isValid;
+
+  /// Dark title bar, where the platform has one.
+  void useDarkMode();
+
+  /// Rounded corners, where the platform supports them.
+  void roundCorners();
+
+  /// Sizes the window once the engine knows the real device pixel ratio.
+  void centreAndResize(int width, int height, {double devicePixelRatio = 1.0});
+}
+
+/// Stand-in used on platforms without the Win32 layer.
+final class NoopShellWindow implements ShellWindow {
+  const NoopShellWindow();
+
+  @override
+  bool get isValid => true;
+
+  @override
+  void useDarkMode() {}
+
+  @override
+  void roundCorners() {}
+
+  @override
+  void centreAndResize(int width, int height, {double devicePixelRatio = 1.0}) {}
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build a Windows installer with Inno Setup 6.3+ or a Linux installer with QtIFW.
+# Build the Windows installer. Linux and macOS packages come from
+# scripts/dist-linux.sh and scripts/dist-macos.sh, which drive Flutter directly.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,18 +20,17 @@ for entry in docs README.md '使用说明.txt'; do
   fi
 done
 
-VERSION=$(sed -n 's/^project(NyaDesk VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+VERSION=$(tr -d '[:space:]' < VERSION)
 if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "[installer] invalid NyaDesk version in CMakeLists.txt" >&2
+  echo "[installer] invalid NyaDesk version in VERSION" >&2
   exit 1
 fi
 
 find_iscc() {
   if [[ -n ${ISCC:-} ]]; then
-    command -v "$(cygpath -u "$ISCC")"
+    cygpath -u "$ISCC"
     return
   fi
-  command -v ISCC.exe && return
   local folder candidate
   for folder in "$(printenv 'ProgramFiles(x86)' || true)" "${ProgramFiles:-}"; do
     [[ -n "$folder" ]] || continue
@@ -44,47 +44,20 @@ find_iscc() {
 }
 
 case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    if ! compiler=$(find_iscc); then
-      echo "[installer] Inno Setup 6 compiler (ISCC.exe) not found; set ISCC to its path" >&2
-      exit 1
-    fi
-    MSYS2_ARG_CONV_EXCL='*' "$compiler" \
-      "/DAppVersion=$VERSION" "/DPayloadDir=$(cygpath -aw dist/NyaDesk)" \
-      "/DSetupIcon=$(cygpath -aw ui/assets/nyadesk.ico)" "/O$(cygpath -aw dist)" \
-      "$(cygpath -aw scripts/installer/inno/nyadesk.iss)"
-    exit
+  MINGW*|MSYS*|CYGWIN*) ;;
+  *)
+    echo "[installer] the Inno Setup build only runs on Windows; use scripts/dist-linux.sh for the .deb" >&2
+    exit 1
     ;;
 esac
 
-# Linux keeps the existing Qt Installer Framework installer.
-binarycreator=${BINARYCREATOR:-binarycreator}
-if ! command -v "$binarycreator" >/dev/null; then
-  echo "[installer] QtIFW binarycreator not found; set BINARYCREATOR to its path" >&2
+if ! compiler=$(find_iscc); then
+  echo "[installer] Inno Setup 6 compiler (ISCC.exe) not found; set ISCC to its path" >&2
   exit 1
 fi
-DATE=$(date +%Y-%m-%d)
-mkdir -p build
-STAGE=$(mktemp -d "$ROOT/build/qifw.XXXXXXXX")
-trap 'rm -rf -- "$STAGE"' EXIT
-mkdir -p "$STAGE/config" "$STAGE/packages/org.nyadesk.app/meta" \
-  "$STAGE/packages/org.nyadesk.app/data"
 
-sed -e "s|@VERSION@|$VERSION|g" -e "s|@RUNPROGRAM@|@TargetDir@/nyadesk|g" \
-  scripts/installer/qifw/config/config.xml > "$STAGE/config/config.xml"
-sed -e "s|@VERSION@|$VERSION|g" -e "s|@DATE@|$DATE|g" \
-  scripts/installer/qifw/packages/org.nyadesk.app/meta/package.xml \
-  > "$STAGE/packages/org.nyadesk.app/meta/package.xml"
-cp scripts/installer/qifw/packages/org.nyadesk.app/meta/installscript.qs \
-  "$STAGE/packages/org.nyadesk.app/meta/"
-cp ui/assets/nyadesk.ico "$STAGE/config/nyadesk.ico"
-cp ui/assets/nyadesk.png "$STAGE/config/nyadesk.png"
-cp ui/assets/nyadesk-128.png "$STAGE/config/nyadesk-logo.png"
-cp -R dist/NyaDesk/. "$STAGE/packages/org.nyadesk.app/data/"
-
-OUT="$ROOT/dist/NyaDesk-Setup-$VERSION.run"
-echo "[installer] compiling $OUT"
-"$binarycreator" --offline-only -v \
-  -c "$STAGE/config/config.xml" -p "$STAGE/packages" -f "$OUT"
-echo "[installer] done"
-ls -la "$OUT"
+MSYS2_ARG_CONV_EXCL='*' "$compiler" \
+  "/DAppVersion=$VERSION" "/DPayloadDir=$(cygpath -aw dist/NyaDesk)" \
+  "/DSetupIcon=$(cygpath -aw branding/nyadesk.ico)" "/O$(cygpath -aw dist)" \
+  "$(cygpath -aw scripts/installer/inno/nyadesk.iss)"
+echo "[installer] dist/NyaDesk-Setup-$VERSION.exe"

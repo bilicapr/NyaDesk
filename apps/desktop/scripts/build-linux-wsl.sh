@@ -15,28 +15,23 @@ cd "$repo"
 echo "[linux] $(. /etc/os-release && echo "$PRETTY_NAME") / $(uname -m)"
 
 need=()
-for tool in cmake ninja g++ pkg-config dpkg-deb dpkg-shlibdeps file go cargo; do
+for tool in clang cmake ninja pkg-config dpkg-deb dpkg-shlibdeps file go cargo flutter; do
   command -v "$tool" >/dev/null || need+=("$tool")
 done
-for mod in Qt6Widgets Qt6Network; do
-  pkg-config --exists "$mod" 2>/dev/null || need+=("$mod")
-done
+pkg-config --exists gtk+-3.0 2>/dev/null || need+=("libgtk-3-dev")
 
 if ((${#need[@]})); then
   echo "[linux] missing: ${need[*]}"
   pkgs=()
   for p in "${need[@]}"; do
     case "$p" in
-      cmake) pkgs+=(cmake) ;;
-      ninja) pkgs+=(ninja-build) ;;
-      g++) pkgs+=(g++) ;;
-      pkg-config) pkgs+=(pkg-config) ;;
+      clang|cmake|ninja|pkg-config) pkgs+=("$p") ;;
       dpkg-deb|dpkg-shlibdeps) pkgs+=(dpkg-dev) ;;
       file) pkgs+=(file) ;;
-      Qt6Widgets) pkgs+=(qt6-base-dev libqt6svg6-dev) ;;
-      Qt6Network) pkgs+=(qt6-base-dev) ;;
+      libgtk-3-dev) pkgs+=(libgtk-3-dev libblkid-dev liblzma-dev libstdc++-12-dev) ;;
       go) echo "[linux] install Go inside WSL first (tools/go/bin on PATH)" >&2; exit 1 ;;
       cargo) echo "[linux] install Rust inside WSL first (~/.cargo/bin on PATH)" >&2; exit 1 ;;
+      flutter) echo "[linux] install the Flutter SDK inside WSL first (flutter on PATH)" >&2; exit 1 ;;
     esac
   done
   if ((${#pkgs[@]})); then
@@ -54,8 +49,7 @@ rm -rf "$build_dir"
 mkdir -p "$build_dir"
 
 echo "[linux] building in $build_dir"
-BUILD_DIR="$build_dir" CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}" \
-  bash apps/desktop/scripts/dist-linux.sh
+BUILD_DIR="$build_dir" bash apps/desktop/scripts/dist-linux.sh
 
 deb=$(ls -t "$repo"/apps/desktop/dist/nyadesk_*_amd64.deb | head -1)
 got=$(dpkg-deb -f "$deb" Version)

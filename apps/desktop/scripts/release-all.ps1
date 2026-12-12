@@ -55,10 +55,11 @@ if ($HttpProxy) {
 }
 
 function Get-RepoVersion {
-    $cmake = Get-Content -Raw -LiteralPath (Join-Path $desktop 'CMakeLists.txt')
-    $m = [regex]::Match($cmake, 'project\(NyaDesk VERSION (\d+\.\d+\.\d+)')
-    if (-not $m.Success) { throw 'Cannot read the version from apps/desktop/CMakeLists.txt' }
-    return $m.Groups[1].Value
+    $file = Join-Path $desktop 'VERSION'
+    if (-not (Test-Path -LiteralPath $file)) { throw 'Cannot read the version from apps/desktop/VERSION' }
+    $text = (Get-Content -Raw -LiteralPath $file).Trim()
+    if ($text -notmatch '^\d+\.\d+\.\d+$') { throw 'apps/desktop/VERSION does not contain a version' }
+    return $text
 }
 
 function Invoke-Logged {

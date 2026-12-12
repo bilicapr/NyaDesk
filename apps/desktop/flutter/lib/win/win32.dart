@@ -2,12 +2,14 @@ import 'dart:ffi';
 
 import 'package:ffi/ffi.dart';
 
+import 'shell_window.dart';
+
 /// Thin Win32 layer for the borderless shell: drop the system caption, round
 /// the corners, enable Mica, and hand drag regions back to `DefWindowProc`.
 ///
 /// Everything here is optional polish. If a call fails on an older build the
 /// window still works, so failures are reported instead of thrown.
-final class Win32Window {
+final class Win32Window implements ShellWindow {
   Win32Window._(this._hwnd)
       : _user32 = DynamicLibrary.open('user32.dll'),
         _dwm = DynamicLibrary.open('dwmapi.dll') {
@@ -69,6 +71,7 @@ final class Win32Window {
   late final _VoidFnDart _releaseCapture;
   late final _DwmSetDart _dwmSet;
 
+  @override
   bool get isValid => _hwnd != 0;
 
   /// Removes the caption and resize frame so Flutter can draw the whole shell.
@@ -83,6 +86,7 @@ final class Win32Window {
   }
 
   /// Windows 11 rounded corners (DWMWCP_ROUND).
+  @override
   void roundCorners({int preference = 2}) {
     final value = calloc<Int32>();
     try {
@@ -94,6 +98,7 @@ final class Win32Window {
   }
 
   /// Dark chrome for the (hidden) caption, which still tints the frame edge.
+  @override
   void useDarkMode({bool dark = true}) {
     final value = calloc<Int32>();
     try {
@@ -148,6 +153,7 @@ final class Win32Window {
   /// a 125% DPI display, so the shell asks for its own comfortable size. Both
   /// the request and the work area are in physical pixels, so the caller's
   /// logical size is scaled by the window's DPI first.
+  @override
   void centreAndResize(int width, int height, {double? devicePixelRatio}) {
     if (!isValid) return;
     final user32 = DynamicLibrary.open('user32.dll');
