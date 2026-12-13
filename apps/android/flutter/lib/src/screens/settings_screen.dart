@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'package:flutter/material.dart';
 import '../domain/signaling_endpoint.dart';
 import '../native/nya_app.dart';
@@ -22,24 +23,17 @@ class SettingsPage extends StatelessWidget {
               icon: Icons.palette_outlined,
               child: Column(
                 children: [
-                  _select<ThemeMode>(
-                    context,
-                    title: t.text('theme'),
-                    value: switch (app.theme) {
-                      'light' => ThemeMode.light,
-                      'dark' => ThemeMode.dark,
-                      _ => ThemeMode.system,
-                    },
-                    items: {
-                      ThemeMode.system: t.text('system'),
-                      ThemeMode.light: t.text('light'),
-                      ThemeMode.dark: t.text('dark'),
-                    },
-                    onChanged: (v) => app.setTheme(switch (v) {
-                      ThemeMode.light => 'light',
-                      ThemeMode.dark => 'dark',
-                      _ => 'system',
-                    }),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 5),
+                    child: InputDecorator(
+                      decoration: InputDecoration(labelText: t.text('theme')),
+                      child: DropdownButtonHideUnderline(
+                        child: AppearancePicker(
+                          value: app.theme,
+                          onChanged: app.setTheme,
+                        ),
+                      ),
+                    ),
                   ),
                   _select<String>(
                     context,

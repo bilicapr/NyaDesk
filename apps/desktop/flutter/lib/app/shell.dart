@@ -1,3 +1,4 @@
+import '../data/ui_settings.dart';
 import 'package:flutter/material.dart';
 
 import '../pages/assist_page.dart';
@@ -15,10 +16,11 @@ enum ShellTab { assist, favorites, session, settings, debugLog }
 /// Root layout: a narrow navigation column on the left and the active page on
 /// the right, matching the Qt shell it replaces.
 class AppShell extends StatefulWidget {
-  const AppShell({super.key, required this.controller, required this.window});
+  const AppShell({super.key, required this.controller, required this.window, required this.prefs});
 
   final AppController controller;
   final ShellWindow window;
+  final DesktopPreferences prefs;
 
   @override
   State<AppShell> createState() => _AppShellState();
@@ -70,7 +72,7 @@ class _AppShellState extends State<AppShell> {
       builder: (context, _) {
         final controller = widget.controller;
         return Scaffold(
-          backgroundColor: NyaColors.background,
+          backgroundColor: context.nya.background,
           body: Column(
             children: [
               TitleBar(window: widget.window),
@@ -109,7 +111,7 @@ class _AppShellState extends State<AppShell> {
         controller: controller,
       ),
       ShellTab.session => const SizedBox.shrink(),
-      ShellTab.settings => SettingsPage(controller: controller),
+      ShellTab.settings => SettingsPage(controller: controller,prefs:widget.prefs),
       ShellTab.debugLog => DebugLogPage(
         controller: controller,
         onBack: () => _select(ShellTab.assist),
@@ -133,14 +135,14 @@ class _Sidebar extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       width: 208,
-      decoration: const BoxDecoration(
-        color: NyaColors.sidebar,
-        border: Border(right: BorderSide(color: NyaColors.border)),
+      decoration: BoxDecoration(
+        color: context.nya.sidebar,
+        border: Border(right: BorderSide(color: context.nya.border)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Padding(
+          Padding(
             padding: EdgeInsets.fromLTRB(23, 26, 16, 0),
             child: Text(
               'NyaDesk',
@@ -151,12 +153,12 @@ class _Sidebar extends StatelessWidget {
                 height: 1.15,
                 fontWeight: FontWeight.w700,
                 letterSpacing: -0.4,
-                color: NyaColors.primary,
+                color: context.nya.primary,
               ),
             ),
           ),
           const SizedBox(height: 26),
-          const Padding(
+          Padding(
             padding: EdgeInsets.fromLTRB(23, 0, 16, 10),
             child: Text(
               '远程协助',
@@ -165,7 +167,7 @@ class _Sidebar extends StatelessWidget {
                 fontFamilyFallback: NyaText.fallback,
                 fontSize: 11.5,
                 height: 1.2,
-                color: NyaColors.textMuted,
+                color: context.nya.textMuted,
               ),
             ),
           ),
@@ -234,8 +236,8 @@ class _SidebarItemState extends State<_SidebarItem> {
   Widget build(BuildContext context) {
     final active = widget.active;
     final color = active
-        ? NyaColors.text
-        : (_hover ? NyaColors.textSoft : NyaColors.textMuted);
+        ? context.nya.text
+        : (_hover ? context.nya.textSoft : context.nya.textMuted);
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 1, 14, 1),
       child: MouseRegion(
@@ -252,8 +254,8 @@ class _SidebarItemState extends State<_SidebarItem> {
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(6),
               color: active
-                  ? NyaColors.selected
-                  : (_hover ? NyaColors.surfaceHover : Colors.transparent),
+                  ? context.nya.selected
+                  : (_hover ? context.nya.surfaceHover : Colors.transparent),
             ),
             child: Row(
               children: [
@@ -287,7 +289,7 @@ class _SignalStatus extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final connected = controller.serverConnected;
-    final color = connected ? NyaColors.accent : NyaColors.textMuted;
+    final color = connected ? context.nya.accent : context.nya.textMuted;
     return Padding(
       padding: const EdgeInsets.fromLTRB(24, 0, 16, 10),
       child: Row(

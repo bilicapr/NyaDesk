@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
 
 import 'dart:async';
 
@@ -53,9 +54,8 @@ class _MemoryStore extends UiSettingsStore {
   UiSettings? saved;
 
   @override
-  Future<UiSettings> load() async => UiSettings(
-    captureDir: 'C:/shots',
-  );
+  Future<UiSettings> load() async =>
+      saved ?? UiSettings(captureDir: 'C:/shots');
 
   @override
   Future<void> save(UiSettings settings) async {
@@ -64,8 +64,9 @@ class _MemoryStore extends UiSettingsStore {
 }
 
 Future<(_Daemon, AppController, _MemoryStore)> _pumpPage(
-  WidgetTester tester, {bool emptyCode = false}
-) async {
+  WidgetTester tester, {
+  bool emptyCode = false,
+}) async {
   final daemon = _Daemon();
   if (emptyCode) daemon.info['pairing_custom_code'] = '';
   final controller = AppController.forTesting(daemon.connect);
@@ -75,7 +76,10 @@ Future<(_Daemon, AppController, _MemoryStore)> _pumpPage(
     MaterialApp(
       theme: NyaTheme.build(),
       home: Scaffold(
-        body: SettingsPage(controller: controller, store: store),
+        body: SettingsPage(
+          controller: controller,
+          prefs: await DesktopPreferences.load(store),
+        ),
       ),
     ),
   );
@@ -90,7 +94,85 @@ Future<void> _pick(WidgetTester tester, String current, String next) async {
   await tester.pumpAndSettle();
 }
 
+class _DelayedStore extends _MemoryStore {
+  final gate = Completer<void>();
+  final started = Completer<void>();
+  int calls = 0;
+  @override
+  Future<void> save(UiSettings settings) async {
+    if (++calls == 1) {
+      started.complete();
+      await gate.future;
+      throw StateError('disk full');
+    }
+    await super.save(settings);
+  }
+}
+
 void main() {
+  test(
+    'failed appearance is not replayed; latest successful mode survives restart',
+    () async {
+      final store = _DelayedStore();
+      final prefs = await DesktopPreferences.load(store);
+      addTearDown(prefs.dispose);
+      expect(appearanceMode(prefs.value.appearance), ThemeMode.system);
+      final failed = expectLater(
+        prefs.update((v) => v.copyWith(appearance: 'dark')),
+        throwsStateError,
+      );
+      await store.started.future;
+      final next = prefs.update((v) => v.copyWith(autoStart: true));
+      await Future<void>.delayed(Duration.zero);
+      expect(store.calls, 1);
+      store.gate.complete();
+      await failed;
+      await next;
+      expect(store.saved!.appearance, 'system');
+      await Future.wait([
+        for (final mode in ['light', 'dark'])
+          prefs.update((v) => v.copyWith(appearance: mode)),
+      ]);
+      final restarted = await DesktopPreferences.load(store);
+      addTearDown(restarted.dispose);
+      expect(restarted.value.appearance, 'dark');
+      expect(restarted.value.captureDir, 'C:/shots');
+      expect(restarted.value.autoStart, isTrue);
+    },
+  );
+  testWidgets('shared appearance persists locally', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final (daemon, controller, store) = await _pumpPage(tester);
+    try {
+      expect(find.text('界面语言'), findsOneWidget);
+      expect(find.text('外观'), findsOneWidget);
+      final picker = find.byType(AppearancePicker);
+      expect(picker, findsOneWidget);
+      expect(
+        tester.getCenter(picker).dy,
+        greaterThan(tester.getCenter(find.text('界面语言')).dy),
+      );
+      await tester.tap(find.text('跟随系统').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('English').last);
+      await tester.pumpAndSettle();
+      expect(store.saved!.language, 'en');
+      expect(store.saved!.appearance, 'system');
+      await tester.tap(picker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('浅色').last);
+      await tester.pumpAndSettle();
+      final restored = await DesktopPreferences.load(store);
+      addTearDown(restored.dispose);
+      expect(restored.value.appearance, 'light');
+      expect(restored.value.language, 'en');
+      expect(daemon.patches, isEmpty);
+    } finally {
+      controller.dispose();
+    }
+  });
   testWidgets('cancel preserves mode; confirm sends one patch', (tester) async {
     tester.view.physicalSize = const Size(1440, 1200);
     tester.view.devicePixelRatio = 1;
@@ -107,13 +189,18 @@ void main() {
       await tester.enterText(find.byType(TextField), 'Ab12Cd');
       await tester.tap(find.text('保存'));
       await tester.pumpAndSettle();
-      expect(daemon.patches.single, {'pairing_mode':'custom','pairing_custom_code':'Ab12Cd'});
+      expect(daemon.patches.single, {
+        'pairing_mode': 'custom',
+        'pairing_custom_code': 'Ab12Cd',
+      });
       expect(find.text('Ab12Cd'), findsOneWidget);
     } finally {
       controller.dispose();
     }
   });
-  testWidgets('settings header stays fixed across scroll and tabs', (tester) async {
+  testWidgets('settings header stays fixed across scroll and tabs', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(980, 420);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
@@ -122,10 +209,15 @@ void main() {
       final title = tester.getTopLeft(find.text('设置'));
       final tabs = tester.getTopLeft(find.text('常规'));
       final body = find.byType(SingleChildScrollView);
-      final scroll = find.descendant(of: body, matching: find.byType(Scrollable)).first;
+      final scroll = find
+          .descendant(of: body, matching: find.byType(Scrollable))
+          .first;
       await tester.drag(body.first, const Offset(0, -180));
       await tester.pumpAndSettle();
-      expect(tester.state<ScrollableState>(scroll).position.pixels, greaterThan(0));
+      expect(
+        tester.state<ScrollableState>(scroll).position.pixels,
+        greaterThan(0),
+      );
       for (final tab in ['画质', '网络', '常规']) {
         expect(tester.getTopLeft(find.text('设置')), title);
         expect(tester.getTopLeft(find.text('常规')), tabs);

@@ -89,7 +89,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
         children: [
           Row(
             children: [
-              Text('收藏设备', style: NyaText.display),
+              Text('收藏设备', style: context.nya.display),
               const Spacer(),
               OutlinedButton(
                 onPressed: () => _edit(),
@@ -117,10 +117,10 @@ class _FavoritesPageState extends State<FavoritesPage> {
             const SizedBox(height: 10),
             Text(
               _status,
-              style: NyaText.label.copyWith(
+              style: context.nya.label.copyWith(
                 color: _status.startsWith('连接失败')
-                    ? NyaColors.danger
-                    : NyaColors.textSoft,
+                    ? context.nya.danger
+                    : context.nya.textSoft,
               ),
             ),
           ],
@@ -136,20 +136,20 @@ class _EmptyState extends StatelessWidget {
     return Container(
       alignment: Alignment.center,
       decoration: BoxDecoration(
-        color: NyaColors.surface,
+        color: context.nya.surface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: NyaColors.border),
+        border: Border.all(color: context.nya.border),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(Icons.star_border, size: 34, color: NyaColors.textMuted),
+          Icon(Icons.star_border, size: 34, color: context.nya.textMuted),
           const SizedBox(height: 12),
-          Text('暂无收藏设备', style: NyaText.cardTitle),
+          Text('暂无收藏设备', style: context.nya.cardTitle),
           const SizedBox(height: 6),
           Text(
             '点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏',
-            style: NyaText.label,
+            style: context.nya.label,
             textAlign: TextAlign.center,
           ),
         ],
@@ -178,9 +178,9 @@ class _FavoriteRow extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
       decoration: BoxDecoration(
-        color: NyaColors.surface,
+        color: context.nya.surface,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: NyaColors.border),
+        border: Border.all(color: context.nya.border),
       ),
       child: Row(
         children: [
@@ -188,13 +188,13 @@ class _FavoriteRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(device.label, style: NyaText.body),
+                Text(device.label, style: context.nya.body),
                 const SizedBox(height: 4),
                 Text(
                   device.code.isEmpty
                       ? '${device.id} · 未保存验证码'
                       : '${device.id} · 已保存验证码',
-                  style: NyaText.label,
+                  style: context.nya.label,
                 ),
               ],
             ),
@@ -206,7 +206,7 @@ class _FavoriteRow extends StatelessWidget {
           const SizedBox(width: 8),
           PopupMenuButton<String>(
             tooltip: '更多操作',
-            color: NyaColors.surfaceRaised,
+            color: context.nya.surfaceRaised,
             onSelected: (value) {
               if (value == 'edit') onEdit();
               if (value == 'remove') onRemove();
@@ -217,7 +217,7 @@ class _FavoriteRow extends StatelessWidget {
             ],
             child: Padding(
               padding: const EdgeInsets.all(6),
-              child: Icon(Icons.more_horiz, size: 18, color: NyaColors.textMuted),
+              child: Icon(Icons.more_horiz, size: 18, color: context.nya.textMuted),
             ),
           ),
         ],
@@ -269,15 +269,15 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
   Widget build(BuildContext context) {
     final editing = widget.device != null;
     return AlertDialog(
-      backgroundColor: NyaColors.surfaceRaised,
-      title: Text(editing ? '编辑收藏设备' : '添加收藏设备', style: NyaText.cardTitle),
+      backgroundColor: context.nya.surfaceRaised,
+      title: Text(editing ? '编辑收藏设备' : '添加收藏设备', style: context.nya.cardTitle),
       content: SizedBox(
         width: 380,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text('设备ID', style: NyaText.label),
+            Text('设备ID', style: context.nya.label),
             const SizedBox(height: 6),
             TextField(
               controller: _id,
@@ -285,14 +285,14 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
               textCapitalization: TextCapitalization.characters,
             ),
             const SizedBox(height: 14),
-            Text('备注名称（选填）', style: NyaText.label),
+            Text('备注名称（选填）', style: context.nya.label),
             const SizedBox(height: 6),
             TextField(
               controller: _alias,
               decoration: const InputDecoration(hintText: '留空则直接显示设备ID'),
             ),
             const SizedBox(height: 14),
-            Text('设备验证码（选填，填写后可一键免确认直连）', style: NyaText.label),
+            Text('设备验证码（选填，填写后可一键免确认直连）', style: context.nya.label),
             const SizedBox(height: 6),
             TextField(
               controller: _code,
@@ -301,7 +301,7 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
             if (_error != null) ...[
               const SizedBox(height: 10),
               Text(_error!,
-                  style: NyaText.label.copyWith(color: NyaColors.danger)),
+                  style: context.nya.label.copyWith(color: context.nya.danger)),
             ],
           ],
         ),

@@ -1,3 +1,5 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
+import 'data/ui_settings.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -27,13 +29,18 @@ Future<void> main() async {
     controller.releaseTransport();
   });
   unawaited(controller.start());
-  runApp(NyaDeskApp(controller: controller, window: window));
+  final prefs = await DesktopPreferences.load(UiSettingsStore());
+  runApp(NyaDeskApp(prefs: prefs, controller: controller, window: window));
   // The window exists before the engine reports its monitor DPI, so the size is
   // applied again once Flutter knows the real device pixel ratio.
   WidgetsBinding.instance.addPostFrameCallback((_) {
-    final dpr = WidgetsBinding.instance.platformDispatcher.views.first
-        .devicePixelRatio;
-    window.centreAndResize(_kWindowWidth, _kWindowHeight, devicePixelRatio: dpr);
+    final dpr =
+        WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio;
+    window.centreAndResize(
+      _kWindowWidth,
+      _kWindowHeight,
+      devicePixelRatio: dpr,
+    );
   });
 }
 
@@ -65,18 +72,30 @@ Future<ShellWindow> _attachWindow() async {
 }
 
 class NyaDeskApp extends StatelessWidget {
-  const NyaDeskApp({super.key, required this.controller, required this.window});
+  const NyaDeskApp({
+    super.key,
+    required this.controller,
+    required this.window,
+    required this.prefs,
+  });
 
   final AppController controller;
   final ShellWindow window;
+  final DesktopPreferences prefs;
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'NyaDesk',
-      debugShowCheckedModeBanner: false,
-      theme: NyaTheme.build(),
-      home: AppShell(controller: controller, window: window),
+    return ValueListenableBuilder<UiSettings>(
+      valueListenable: prefs,
+      child: AppShell(controller: controller, window: window, prefs: prefs),
+      builder: (context, ui, child) => MaterialApp(
+        title: 'NyaDesk',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData.light(useMaterial3: true),
+        darkTheme: NyaTheme.build(),
+        themeMode: appearanceMode(ui.appearance),
+        home: child,
+      ),
     );
   }
 }

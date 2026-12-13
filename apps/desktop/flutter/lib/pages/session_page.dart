@@ -237,7 +237,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
               decoration: BoxDecoration(
                 color: const Color(0xFF04070D),
                 borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: NyaColors.border),
+                border: Border.all(color: context.nya.border),
               ),
               clipBehavior: Clip.antiAlias,
               child: _image == null
@@ -355,29 +355,29 @@ class _EmptyStage extends StatelessWidget {
             height: 72,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              color: NyaColors.surfaceRaised,
-              border: Border.all(color: NyaColors.borderStrong),
+              color: context.nya.surfaceRaised,
+              border: Border.all(color: context.nya.borderStrong),
             ),
-            child: const Icon(
+            child: Icon(
               Icons.desktop_windows_rounded,
               size: 30,
-              color: NyaColors.textMuted,
+              color: context.nya.textMuted,
             ),
           ),
           const SizedBox(height: 18),
-          Text('还没有远程画面', style: NyaText.title),
+          Text('还没有远程画面', style: context.nya.title),
           const SizedBox(height: 8),
           Text(
             error ?? '在「远程协助」页输入对方设备 ID 发起连接，连接建立后画面会显示在这里。',
             textAlign: TextAlign.center,
-            style: NyaText.body.copyWith(
-              color: error == null ? NyaColors.textMuted : NyaColors.danger,
+            style: context.nya.body.copyWith(
+              color: error == null ? context.nya.textMuted : context.nya.danger,
             ),
           ),
           const SizedBox(height: 18),
           StatusChip(
             label: _stateLabel(controller),
-            color: NyaColors.textMuted,
+            color: context.nya.textMuted,
           ),
         ],
       ),
@@ -418,7 +418,7 @@ class _SessionBar extends StatelessWidget {
         children: [
           StatusChip(
             label: connected ? '已连接' : state,
-            color: connected ? NyaColors.accent : NyaColors.textMuted,
+            color: connected ? context.nya.accent : context.nya.textMuted,
             pulse: connected,
           ),
           const SizedBox(width: 16),
@@ -431,7 +431,7 @@ class _SessionBar extends StatelessWidget {
           GhostButton(
             label: '断开',
             icon: Icons.call_end_rounded,
-            tone: NyaColors.danger,
+            tone: context.nya.danger,
             onPressed: () => onHangUp(),
           ),
         ],
@@ -453,12 +453,12 @@ class _Metric extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(label, style: NyaText.label.copyWith(fontSize: 10.5)),
+          Text(label, style: context.nya.label.copyWith(fontSize: 10.5)),
           const SizedBox(height: 3),
           Text(
             value,
-            style: NyaText.body.copyWith(
-              color: NyaColors.text,
+            style: context.nya.body.copyWith(
+              color: context.nya.text,
               fontWeight: FontWeight.w600,
             ),
           ),

@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -13,12 +14,11 @@ import '../data/ui_settings.dart';
 /// settings.update (then are re-read from device.info), client-only values go
 /// to [UiSettingsStore]. There is no save button to forget to press.
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.controller, this.store});
+  const SettingsPage({super.key, required this.controller, required this.prefs});
 
   final AppController controller;
 
-  /// Overridable so widget tests never touch the real user settings file.
-  final UiSettingsStore? store;
+  final DesktopPreferences prefs;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -66,8 +66,8 @@ class _SettingsPageState extends State<SettingsPage> {
   ];
 
   int _tab = 0;
-  late final UiSettingsStore _store;
-  UiSettings _ui = UiSettings(captureDir: UiSettings.defaultCaptureDir());
+  UiSettings get _ui => widget.prefs.value;
+  void _onUi() => setState(() {});
 
   // Daemon-owned mirrors, kept in step with device.info.
   String _resolution = 'auto';
@@ -90,19 +90,18 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
-    _store = widget.store ?? UiSettingsStore();
+    widget.prefs.addListener(_onUi);
     final info = widget.controller.deviceInfo;
     _server = TextEditingController(text: '${info['server_url'] ?? ''}');
     _stun = TextEditingController(text: _stunText(info['stun']));
     _syncFromDaemon(info);
     widget.controller.addListener(_onController);
-    unawaited(_store.load().then((value) {
-      if (mounted) setState(() => _ui = value);
-    }));
+
   }
 
   @override
   void dispose() {
+    widget.prefs.removeListener(_onUi);
     widget.controller.removeListener(_onController);
     _networkTimer?.cancel();
     _server.dispose();
@@ -166,10 +165,9 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
-  Future<void> _applyUi(UiSettings next) async {
-    setState(() => _ui = next);
+  Future<void> _applyUi(UiSettings Function(UiSettings) change) async {
     try {
-      await _store.save(next);
+      await widget.prefs.update(change);
     } on Object {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
@@ -218,7 +216,7 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (value == null || !mounted) return;
-    await _applyUi(_ui.copyWith(captureDir: value));
+    await _applyUi((ui)=>ui.copyWith(captureDir: value));
   }
 
   void _queueNetworkWrite() {
@@ -239,7 +237,7 @@ class _SettingsPageState extends State<SettingsPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('设置', style: NyaText.display),
+          Text('设置', style: context.nya.display),
           const SizedBox(height: 16),
           _TabStrip(
             tabs: _tabs,
@@ -278,20 +276,16 @@ class _SettingsPageState extends State<SettingsPage> {
                 ('en', 'English'),
               ],
               actual: _ui.language,
-              onChanged: (value) => _applyUi(_ui.copyWith(language: value)),
+              onChanged: (value) => _applyUi((ui) => ui.copyWith(language: value)),
             ),
           ),
           _SettingRow(
             icon: Icons.brightness_6_outlined,
             title: '外观',
-            trailing: _dropdown(
-              value: const [
-                ('system', '跟随系统'),
-                ('dark', '深色'),
-                ('light', '浅色'),
-              ],
-              actual: _ui.appearance,
-              onChanged: (value) => _applyUi(_ui.copyWith(appearance: value)),
+            trailing: AppearancePicker(
+              locale: const Locale('zh', 'CN'),
+              value: _ui.appearance,
+              onChanged: (value) => _applyUi((ui) => ui.copyWith(appearance: value)),
             ),
           ),
         ]),
@@ -302,7 +296,7 @@ class _SettingsPageState extends State<SettingsPage> {
             title: '开机自动启动',
             trailing: _switch(
               value: _ui.autoStart,
-              onChanged: (value) => _applyUi(_ui.copyWith(autoStart: value)),
+              onChanged: (value) => _applyUi((ui)=>ui.copyWith(autoStart: value)),
             ),
           ),
         ]),
@@ -314,7 +308,7 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: '休眠将导致电脑无法远程控制（强烈推荐开启）',
             trailing: _switch(
               value: _ui.preventSleep,
-              onChanged: (value) => _applyUi(_ui.copyWith(preventSleep: value)),
+              onChanged: (value) => _applyUi((ui)=>ui.copyWith(preventSleep: value)),
             ),
           ),
         ]),
@@ -327,7 +321,7 @@ class _SettingsPageState extends State<SettingsPage> {
             trailing: _switch(
               value: _ui.clipboardWatch,
               onChanged: (value) =>
-                  _applyUi(_ui.copyWith(clipboardWatch: value)),
+                  _applyUi((ui)=>ui.copyWith(clipboardWatch: value)),
             ),
           ),
         ]),
@@ -354,7 +348,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 ('quit', '退出程序'),
               ],
               actual: _ui.closeAction,
-              onChanged: (value) => _applyUi(_ui.copyWith(closeAction: value)),
+              onChanged: (value) => _applyUi((ui)=>ui.copyWith(closeAction: value)),
             ),
           ),
         ]),
@@ -433,7 +427,7 @@ class _SettingsPageState extends State<SettingsPage> {
             subtitle: '防止客户端设置被修改，保障数据与使用安全',
             trailing: _switch(
               value: _ui.clientLock,
-              onChanged: (value) => _applyUi(_ui.copyWith(clientLock: value)),
+              onChanged: (value) => _applyUi((ui)=>ui.copyWith(clientLock: value)),
             ),
           ),
         ]),
@@ -520,7 +514,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 child: TextField(
                   controller: _server,
                   focusNode: _serverFocus,
-                  style: NyaText.body.copyWith(fontSize: 12.5),
+                  style: context.nya.body.copyWith(fontSize: 12.5),
                   decoration: const InputDecoration(
                     isDense: true,
                     contentPadding:
@@ -541,7 +535,7 @@ class _SettingsPageState extends State<SettingsPage> {
                   controller: _stun,
                   focusNode: _stunFocus,
                   maxLines: 3,
-                  style: NyaText.body.copyWith(fontSize: 12),
+                  style: context.nya.body.copyWith(fontSize: 12),
                   decoration: const InputDecoration(
                     isDense: true,
                     contentPadding:
@@ -599,10 +593,10 @@ class _SettingsPageState extends State<SettingsPage> {
       child: DropdownButton<String>(
         value: actual,
         isDense: true,
-        dropdownColor: NyaColors.surfaceRaised,
-        icon: const Icon(Icons.keyboard_arrow_down_rounded,
-            size: 16, color: NyaColors.textMuted),
-        style: NyaText.body.copyWith(fontSize: 12.5, color: NyaColors.text),
+        dropdownColor: context.nya.surfaceRaised,
+        icon: Icon(Icons.keyboard_arrow_down_rounded,
+            size: 16, color: context.nya.textMuted),
+        style: context.nya.body.copyWith(fontSize: 12.5, color: context.nya.text),
         items: [
           for (final (key, label) in value)
             DropdownMenuItem(value: key, child: Text(label)),
@@ -669,10 +663,10 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      backgroundColor: NyaColors.surfaceRaised,
+      backgroundColor: context.nya.surfaceRaised,
       title: Text(
         widget.title,
-        style: NyaText.body.copyWith(fontSize: 15, fontWeight: FontWeight.w600),
+        style: context.nya.body.copyWith(fontSize: 15, fontWeight: FontWeight.w600),
       ),
       content: SizedBox(
         width: 320,
@@ -680,7 +674,7 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
           controller: _text,
           autofocus: true,
           maxLength: widget.maxLength,
-          style: NyaText.body.copyWith(fontSize: 13),
+          style: context.nya.body.copyWith(fontSize: 13),
           decoration: InputDecoration(hintText: widget.hint, errorText: _error),
           onChanged: (_) {
             if (_error != null) setState(() => _error = null);
@@ -724,9 +718,9 @@ class _TabStrip extends StatelessWidget {
                 children: [
                   Text(
                     tabs[i],
-                    style: NyaText.body.copyWith(
+                    style: context.nya.body.copyWith(
                       fontSize: 14,
-                      color: i == index ? NyaColors.text : NyaColors.textMuted,
+                      color: i == index ? context.nya.text : context.nya.textMuted,
                       fontWeight:
                           i == index ? FontWeight.w600 : FontWeight.w400,
                     ),
@@ -735,7 +729,7 @@ class _TabStrip extends StatelessWidget {
                   Container(
                     height: 2,
                     width: 26,
-                    color: i == index ? NyaColors.primary : Colors.transparent,
+                    color: i == index ? context.nya.primary : Colors.transparent,
                   ),
                 ],
               ),
@@ -762,21 +756,21 @@ class _SettingsGroup extends StatelessWidget {
           Padding(
             padding: const EdgeInsets.only(left: 4, bottom: 8),
             child: Text(heading,
-                style: NyaText.body.copyWith(
+                style: context.nya.body.copyWith(
                     fontSize: 13, fontWeight: FontWeight.w600)),
           ),
         ],
         Container(
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: NyaColors.border),
+            border: Border.all(color: context.nya.border),
           ),
           child: Column(
             children: [
               for (var i = 0; i < rows.length; i += 1) ...[
                 rows[i],
                 if (i != rows.length - 1)
-                  const Divider(height: 1, color: NyaColors.border),
+                  Divider(height: 1, color: context.nya.border),
               ],
             ],
           ),
@@ -806,18 +800,18 @@ class _SettingRow extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 12, 14, 12),
       child: Row(
         children: [
-          Icon(icon, size: 16, color: NyaColors.textMuted),
+          Icon(icon, size: 16, color: context.nya.textMuted),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(title,
-                    style: NyaText.body.copyWith(
-                        fontSize: 13.5, color: NyaColors.text)),
+                    style: context.nya.body.copyWith(
+                        fontSize: 13.5, color: context.nya.text)),
                 if (detail != null) ...[
                   const SizedBox(height: 4),
-                  Text(detail, style: NyaText.label),
+                  Text(detail, style: context.nya.label),
                 ],
               ],
             ),

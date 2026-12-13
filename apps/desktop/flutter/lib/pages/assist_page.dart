@@ -181,7 +181,7 @@ class _AssistPageState extends State<AssistPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('远程协助', style: NyaText.display),
+          Text('远程协助', style: context.nya.display),
           const SizedBox(height: 20),
           _ThisDeviceCard(
             controller: controller,
@@ -248,9 +248,9 @@ class _ThisDeviceCard extends StatelessWidget {
     return _Card(
       header: Row(
         children: [
-          Text('本设备', style: NyaText.cardTitle),
+          Text('本设备', style: context.nya.cardTitle),
           const Spacer(),
-          Text('允许他人远程协助', style: NyaText.body.copyWith(fontSize: 12.5)),
+          Text('允许他人远程协助', style: context.nya.body.copyWith(fontSize: 12.5)),
           const SizedBox(width: 8),
           Transform.scale(
             scale: 0.82,
@@ -274,11 +274,11 @@ class _ThisDeviceCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('本设备ID', style: NyaText.label),
+                    Text('本设备ID', style: context.nya.label),
                     const SizedBox(height: 10),
                     SelectableText(
                       controller.deviceId,
-                      style: NyaText.code.copyWith(fontSize: 22),
+                      style: context.nya.code.copyWith(fontSize: 22),
                     ),
                   ],
                 ),
@@ -290,7 +290,7 @@ class _ThisDeviceCard extends StatelessWidget {
                   children: [
                     Row(
                       children: [
-                        Text('验证方式：', style: NyaText.label),
+                        Text('验证方式：', style: context.nya.label),
                         const SizedBox(width: 6),
                         _InlineDropdown(
                           value: mode,
@@ -304,7 +304,7 @@ class _ThisDeviceCard extends StatelessWidget {
                       children: [
                         Text(
                           code.isEmpty ? '获取中…' : code,
-                          style: NyaText.code.copyWith(fontSize: 18),
+                          style: context.nya.code.copyWith(fontSize: 18),
                         ),
                         const SizedBox(width: 6),
                         Tooltip(
@@ -313,7 +313,7 @@ class _ThisDeviceCard extends StatelessWidget {
                             onPressed: refreshing ? null : onRefresh,
                             iconSize: 16,
                             visualDensity: VisualDensity.compact,
-                            color: NyaColors.textMuted,
+                            color: context.nya.textMuted,
                             icon: AnimatedRotation(
                               turns: turns,
                               duration: const Duration(milliseconds: 700),
@@ -325,7 +325,7 @@ class _ThisDeviceCard extends StatelessWidget {
                       ],
                     ),
                     const SizedBox(height: 6),
-                    Text(hint, style: NyaText.label),
+                    Text(hint, style: context.nya.label),
                   ],
                 ),
               ),
@@ -388,16 +388,16 @@ class _PartnerCard extends StatelessWidget {
       header: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('远控伙伴设备', style: NyaText.cardTitle),
+          Text('远控伙伴设备', style: context.nya.cardTitle),
           const SizedBox(height: 6),
           Text('通过其他设备的【设备ID】及【设备验证码】启动远程控制',
-              style: NyaText.label),
+              style: context.nya.label),
         ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('伙伴的设备ID', style: NyaText.label),
+          Text('伙伴的设备ID', style: context.nya.label),
           const SizedBox(height: 10),
           Row(
             children: [
@@ -407,7 +407,7 @@ class _PartnerCard extends StatelessWidget {
                 child: TextField(
                   controller: partner,
                   textCapitalization: TextCapitalization.characters,
-                  style: NyaText.body.copyWith(fontSize: 13),
+                  style: context.nya.body.copyWith(fontSize: 13),
                   decoration: const InputDecoration(
                     hintText: '请输入设备ID',
                     isDense: true,
@@ -425,11 +425,11 @@ class _PartnerCard extends StatelessWidget {
                   onPressed: busy || !controller.online ? null : onConnect,
                   style: OutlinedButton.styleFrom(
                     foregroundColor:
-                        controller.online ? NyaColors.accent : NyaColors.textMuted,
+                        controller.online ? context.nya.accent : context.nya.textMuted,
                     side: BorderSide(
                         color: controller.online
-                            ? NyaColors.accent.withValues(alpha: 0.55)
-                            : NyaColors.borderStrong),
+                            ? context.nya.accent.withValues(alpha: 0.55)
+                            : context.nya.borderStrong),
                     minimumSize: const Size(130, 34),
                     padding: EdgeInsets.zero,
                   ),
@@ -443,19 +443,19 @@ class _PartnerCard extends StatelessWidget {
             const SizedBox(height: 8),
             Text(
               status,
-              style: NyaText.label.copyWith(
+              style: context.nya.label.copyWith(
                 color: status.startsWith('连接失败')
-                    ? NyaColors.danger
-                    : NyaColors.textSoft,
+                    ? context.nya.danger
+                    : context.nya.textSoft,
               ),
             ),
           ],
           const SizedBox(height: 18),
-          const Divider(height: 1, color: NyaColors.border),
+          Divider(height: 1, color: context.nya.border),
           const SizedBox(height: 14),
           Row(
             children: [
-              Text('最近连接', style: NyaText.label),
+              Text('最近连接', style: context.nya.label),
               const Spacer(),
               TextButton(
                 onPressed: recent.isEmpty ? null : onClearRecent,
@@ -465,7 +465,7 @@ class _PartnerCard extends StatelessWidget {
           ),
           const SizedBox(height: 4),
           if (recent.isEmpty)
-            Text('暂无最近连接', style: NyaText.label)
+            Text('暂无最近连接', style: context.nya.label)
           else
             Wrap(
               spacing: 8,
@@ -504,9 +504,9 @@ class _RecentChip extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
       decoration: BoxDecoration(
-        color: NyaColors.surfaceHover,
+        color: context.nya.surfaceHover,
         borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: NyaColors.border),
+        border: Border.all(color: context.nya.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -521,7 +521,7 @@ class _RecentChip extends StatelessWidget {
                 child: Icon(
                   starred ? Icons.star_rounded : Icons.star_border_rounded,
                   size: 14,
-                  color: starred ? NyaColors.warning : NyaColors.textMuted,
+                  color: starred ? context.nya.warning : context.nya.textMuted,
                 ),
               ),
             ),
@@ -531,7 +531,7 @@ class _RecentChip extends StatelessWidget {
             onTap: onPick,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-              child: Text(label, style: NyaText.code.copyWith(fontSize: 12.5)),
+              child: Text(label, style: context.nya.code.copyWith(fontSize: 12.5)),
             ),
           ),
           const SizedBox(width: 6),
@@ -553,9 +553,9 @@ class _Card extends StatelessWidget {
   Widget build(BuildContext context) {
     return Container(
       decoration: BoxDecoration(
-        color: NyaColors.surface,
+        color: context.nya.surface,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: NyaColors.border),
+        border: Border.all(color: context.nya.border),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -564,7 +564,7 @@ class _Card extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
             child: header,
           ),
-          const Divider(height: 1, color: NyaColors.border),
+          Divider(height: 1, color: context.nya.border),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 18, 18, 18),
             child: child,
@@ -592,10 +592,10 @@ class _InlineDropdown extends StatelessWidget {
       child: DropdownButton<String>(
         value: value,
         isDense: true,
-        dropdownColor: NyaColors.surface,
-        icon: const Icon(Icons.keyboard_arrow_down_rounded,
-            size: 16, color: NyaColors.textMuted),
-        style: NyaText.body.copyWith(fontSize: 12.5),
+        dropdownColor: context.nya.surface,
+        icon: Icon(Icons.keyboard_arrow_down_rounded,
+            size: 16, color: context.nya.textMuted),
+        style: context.nya.body.copyWith(fontSize: 12.5),
         items: [
           for (final (key, label) in items)
             DropdownMenuItem(value: key, child: Text(label)),
@@ -627,7 +627,7 @@ class _IconAction extends StatelessWidget {
         onPressed: onTap,
         iconSize: 16,
         visualDensity: VisualDensity.compact,
-        color: NyaColors.textMuted,
+        color: context.nya.textMuted,
         icon: Icon(icon),
       ),
     );

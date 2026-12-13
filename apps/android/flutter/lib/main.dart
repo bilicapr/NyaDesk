@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
@@ -45,11 +46,7 @@ class _NyaDeskPhoneState extends State<NyaDeskPhone> {
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         theme: NyaTheme.create(Brightness.light),
         darkTheme: NyaTheme.create(Brightness.dark),
-        themeMode: switch (app.theme) {
-          'dark' => ThemeMode.dark,
-          'light' => ThemeMode.light,
-          _ => ThemeMode.system,
-        },
+        themeMode: appearanceMode(app.theme),
         home: HostBackGuard(
           app: app,
           child: SessionRouter(

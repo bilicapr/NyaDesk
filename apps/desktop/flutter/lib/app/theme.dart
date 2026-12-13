@@ -219,8 +219,8 @@ class Panel extends StatelessWidget {
       padding: padding,
       decoration: BoxDecoration(
         borderRadius: borderRadius,
-        color: NyaColors.surface,
-        border: Border.all(color: glow ?? NyaColors.border),
+        color: context.nya.surface,
+        border: Border.all(color: glow ?? context.nya.border),
       ),
       child: child,
     );
@@ -237,16 +237,17 @@ class StatusChip extends StatelessWidget {
   const StatusChip({
     super.key,
     required this.label,
-    this.color = NyaColors.textMuted,
+    this.color,
     this.pulse = false,
   });
 
   final String label;
-  final Color color;
+  final Color? color;
   final bool pulse;
 
   @override
   Widget build(BuildContext context) {
+    final color = this.color ?? context.nya.textMuted;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
       decoration: BoxDecoration(
@@ -260,7 +261,7 @@ class StatusChip extends StatelessWidget {
           _Dot(color: color, pulse: pulse),
           const SizedBox(width: 7),
           Text(label,
-              style: NyaText.label.copyWith(color: color, letterSpacing: 0)),
+              style: context.nya.label.copyWith(color: color, letterSpacing: 0)),
         ],
       ),
     );
@@ -359,7 +360,7 @@ class GradientButton extends StatelessWidget {
         gradient: LinearGradient(
           colors: enabled
               ? [tone, Color.lerp(tone, const Color(0xFF7C4DFF), 0.45)!]
-              : [NyaColors.surfaceRaised, NyaColors.surfaceRaised],
+              : [context.nya.surfaceRaised, context.nya.surfaceRaised],
         ),
         boxShadow: enabled
             ? [
@@ -388,8 +389,8 @@ class GradientButton extends StatelessWidget {
                 ],
                 Text(
                   label,
-                  style: NyaText.body.copyWith(
-                    color: enabled ? Colors.white : NyaColors.textMuted,
+                  style: context.nya.body.copyWith(
+                    color: enabled ? Colors.white : context.nya.textMuted,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -413,16 +414,17 @@ class GhostButton extends StatelessWidget {
     required this.label,
     required this.onPressed,
     this.icon,
-    this.tone = NyaColors.textSoft,
+    this.tone,
   });
 
   final String label;
   final VoidCallback? onPressed;
   final IconData? icon;
-  final Color tone;
+  final Color? tone;
 
   @override
   Widget build(BuildContext context) {
+    final tone = this.tone ?? context.nya.textSoft;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       child: GestureDetector(
@@ -433,8 +435,8 @@ class GhostButton extends StatelessWidget {
           alignment: Alignment.center,
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(10),
-            color: NyaColors.surfaceRaised,
-            border: Border.all(color: NyaColors.borderStrong),
+            color: context.nya.surfaceRaised,
+            border: Border.all(color: context.nya.borderStrong),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -444,7 +446,7 @@ class GhostButton extends StatelessWidget {
                 const SizedBox(width: 8),
               ],
               Text(label,
-                  style: NyaText.body
+                  style: context.nya.body
                       .copyWith(color: tone, fontWeight: FontWeight.w600)),
             ],
           ),
@@ -452,4 +454,36 @@ class GhostButton extends StatelessWidget {
       ),
     );
   }
+}
+
+extension DesktopPaletteContext on BuildContext {
+  DesktopPalette get nya => DesktopPalette(Theme.of(this).brightness);
+}
+
+class DesktopPalette {
+  const DesktopPalette(this.brightness);
+  final Brightness brightness;
+  bool get _dark => brightness == Brightness.dark;
+  Color get background => _dark ? NyaColors.background : const Color(0xFFF4F6FA);
+  Color get sidebar => _dark ? NyaColors.sidebar : const Color(0xFFE9EEF6);
+  Color get surface => _dark ? NyaColors.surface : const Color(0xFFFFFFFF);
+  Color get surfaceRaised => _dark ? NyaColors.surfaceRaised : const Color(0xFFF1F4FA);
+  Color get surfaceHover => _dark ? NyaColors.surfaceHover : const Color(0xFFDDE6F5);
+  Color get selected => _dark ? NyaColors.selected : const Color(0xFFC9DDFD);
+  Color get border => _dark ? NyaColors.border : const Color(0xFFCED6E3);
+  Color get borderStrong => _dark ? NyaColors.borderStrong : const Color(0xFF9BAABD);
+  Color get primary => _dark ? NyaColors.primary : const Color(0xFF235BCE);
+  Color get accent => _dark ? NyaColors.accent : const Color(0xFF006F63);
+  Color get danger => _dark ? NyaColors.danger : const Color(0xFFB22032);
+  Color get warning => _dark ? NyaColors.warning : const Color(0xFF885100);
+  Color get text => _dark ? NyaColors.text : const Color(0xFF182134);
+  Color get textSoft => _dark ? NyaColors.textSoft : const Color(0xFF33435B);
+  Color get textMuted => _dark ? NyaColors.textMuted : const Color(0xFF53627A);
+  TextStyle get display => NyaText.display.copyWith(color: text);
+  TextStyle get cardTitle => NyaText.cardTitle.copyWith(color: text);
+  TextStyle get body => NyaText.body.copyWith(color: textSoft);
+  TextStyle get label => NyaText.label.copyWith(color: textMuted);
+  TextStyle get title => NyaText.title.copyWith(color: text);
+  TextStyle get mono => NyaText.mono.copyWith(color: text);
+  TextStyle get code => NyaText.code.copyWith(color: text);
 }

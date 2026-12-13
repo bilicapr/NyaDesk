@@ -64,9 +64,9 @@ class _DebugLogPageState extends State<DebugLogPage> {
         children: [
           Row(
             children: [
-              Text('调试日志与性能诊断', style: NyaText.display),
+              Text('调试日志与性能诊断', style: context.nya.display),
               const Spacer(),
-              Text('v${widget.controller.version}', style: NyaText.label),
+              Text('v${widget.controller.version}', style: context.nya.label),
             ],
           ),
           const SizedBox(height: 14),
@@ -85,7 +85,7 @@ class _DebugLogPageState extends State<DebugLogPage> {
                 width: 200,
                 height: 30,
                 child: TextField(
-                  style: NyaText.body.copyWith(fontSize: 12.5),
+                  style: context.nya.body.copyWith(fontSize: 12.5),
                   decoration: const InputDecoration(
                     hintText: '过滤关键字',
                     isDense: true,
@@ -104,7 +104,7 @@ class _DebugLogPageState extends State<DebugLogPage> {
                         setState(() => _autoScroll = value ?? true),
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
-                  Text('自动滚动', style: NyaText.label),
+                  Text('自动滚动', style: context.nya.label),
                 ],
               ),
             ],
@@ -114,8 +114,8 @@ class _DebugLogPageState extends State<DebugLogPage> {
             child: Container(
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(8),
-                border: Border.all(color: NyaColors.border),
-                color: NyaColors.sidebar,
+                border: Border.all(color: context.nya.border),
+                color: context.nya.sidebar,
               ),
               child: Scrollbar(
                 controller: _scroll,
@@ -128,13 +128,13 @@ class _DebugLogPageState extends State<DebugLogPage> {
                     padding: const EdgeInsets.symmetric(vertical: 1.5),
                     child: Text(
                       lines[index],
-                      style: NyaText.mono.copyWith(
+                      style: context.nya.mono.copyWith(
                         fontSize: 11.5,
                         height: 1.45,
                         color: lines[index].contains('WARN') ||
                                 lines[index].contains('ERROR')
-                            ? NyaColors.warning
-                            : NyaColors.textSoft,
+                            ? context.nya.warning
+                            : context.nya.textSoft,
                       ),
                     ),
                   ),
@@ -146,7 +146,7 @@ class _DebugLogPageState extends State<DebugLogPage> {
           Row(
             children: [
               Text('显示 ${lines.length} / 共 ${widget.controller.log.length} 条日志',
-                  style: NyaText.label),
+                  style: context.nya.label),
               const Spacer(),
               TextButton(
                 onPressed: () => widget.controller.call('session.keyframe'),
@@ -190,9 +190,9 @@ class _FilterChip extends StatelessWidget {
           // the full row width and the strip collapses into one chip per line.
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(6),
-            color: active ? NyaColors.primary : Colors.transparent,
+            color: active ? context.nya.primary : Colors.transparent,
             border: Border.all(
-              color: active ? NyaColors.primary : NyaColors.border,
+              color: active ? context.nya.primary : context.nya.border,
             ),
           ),
           child: Center(
@@ -200,9 +200,9 @@ class _FilterChip extends StatelessWidget {
             heightFactor: 1,
             child: Text(
               label,
-              style: NyaText.body.copyWith(
+              style: context.nya.body.copyWith(
                 fontSize: 12.5,
-                color: active ? Colors.white : NyaColors.textSoft,
+                color: active ? Colors.white : context.nya.textSoft,
               ),
             ),
           ),

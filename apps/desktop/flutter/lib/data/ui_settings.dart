@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -52,15 +53,15 @@ class UiSettings {
   }
 
   Map<String, dynamic> toJson() => {
-        'language': language,
-        'appearance': appearance,
-        'autostart': autoStart,
-        'prevent_sleep': preventSleep,
-        'clipboard_watch': clipboardWatch,
-        'client_lock': clientLock,
-        'close_action': closeAction,
-        'capture_dir': captureDir,
-      };
+    'language': language,
+    'appearance': appearance,
+    'autostart': autoStart,
+    'prevent_sleep': preventSleep,
+    'clipboard_watch': clipboardWatch,
+    'client_lock': clientLock,
+    'close_action': closeAction,
+    'capture_dir': captureDir,
+  };
 
   static UiSettings fromJson(Object? raw) {
     if (raw is! Map) return const UiSettings();
@@ -113,7 +114,9 @@ class UiSettingsStore {
   Future<UiSettings> load() async {
     try {
       final file = File(_path);
-      if (!await file.exists()) return UiSettings(captureDir: UiSettings.defaultCaptureDir());
+      if (!await file.exists()) {
+        return UiSettings(captureDir: UiSettings.defaultCaptureDir());
+      }
       return UiSettings.fromJson(jsonDecode(await file.readAsString()));
     } on Object {
       // A malformed file must not break the settings page.
@@ -125,5 +128,22 @@ class UiSettingsStore {
     final file = File(_path);
     await file.parent.create(recursive: true);
     await file.writeAsString(jsonEncode(settings.toJson()), flush: true);
+  }
+}
+
+class DesktopPreferences extends ValueNotifier<UiSettings> {
+  DesktopPreferences._(this.store, UiSettings initial) : super(initial);
+  final UiSettingsStore store;
+  Future<void> _tail = Future<void>.value();
+  static Future<DesktopPreferences> load(UiSettingsStore store) async =>
+      DesktopPreferences._(store, await store.load());
+  Future<void> update(UiSettings Function(UiSettings) change) {
+    final write = _tail.then((_) async {
+      final next = change(value);
+      await store.save(next);
+      value = next;
+    });
+    _tail = write.catchError((Object _) {});
+    return write;
   }
 }

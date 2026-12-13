@@ -31,7 +31,7 @@ class TitleBar extends StatelessWidget {
         onPanStart: (_) => native?.beginDrag(),
         onDoubleTap: () => native?.toggleMaximize(),
         child: Container(
-          color: NyaColors.background,
+          color: context.nya.background,
           padding: const EdgeInsets.only(left: 12),
           child: Row(
             children: [
@@ -42,12 +42,12 @@ class TitleBar extends StatelessWidget {
                 filterQuality: FilterQuality.high,
               ),
               const SizedBox(width: 8),
-              const Text(
+              Text(
                 'NyaDesk',
                 style: TextStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
-                  color: NyaColors.text,
+                  color: context.nya.text,
                 ),
               ),
               const Spacer(),
@@ -96,7 +96,7 @@ class _WindowButtonState extends State<_WindowButton> {
   @override
   Widget build(BuildContext context) {
     final background = _hovered
-        ? (widget.danger ? const Color(0xFFC42B1C) : NyaColors.sidebar)
+        ? (widget.danger ? const Color(0xFFC42B1C) : context.nya.sidebar)
         : Colors.transparent;
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -111,7 +111,7 @@ class _WindowButtonState extends State<_WindowButton> {
           child: Icon(
             widget.icon,
             size: widget.iconSize,
-            color: NyaColors.text,
+            color: context.nya.text,
           ),
         ),
       ),

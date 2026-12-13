@@ -186,9 +186,7 @@ class NyaApp extends ChangeNotifier {
         notifyListeners();
       case 'notice':
         final message = '${event['key'] ?? event['message'] ?? ''}';
-        final key = event['key'] is String
-            ? message
-            : connectErrorKey(message);
+        final key = event['key'] is String ? message : connectErrorKey(message);
         _notice(
           key ?? message,
           key: key != null,
@@ -360,6 +358,7 @@ class NyaApp extends ChangeNotifier {
     }
     return applied;
   }
+
   Future<bool> sendText(String value) => hasControl
       ? _action('keyboard', {'text': value, 'sessionId': sessionId})
       : Future.value(false);
@@ -429,15 +428,32 @@ class NyaApp extends ChangeNotifier {
     }
   }
 
-  Future<void> setTheme(String value) async {
+  Future<void> _themeWrites = Future<void>.value();
+  Future<void> setTheme(String value) {
+    if (_disposed || value == theme) return _themeWrites;
     final revision = ++_themeRevision;
     _themeDraft = value;
+    final write = _themeWrites = _themeWrites.then((_) async {
+      if (_disposed || revision != _themeRevision) return;
+      Object? failure;
+      try {
+        final result = await _port.invoke('theme', {'value': value});
+        if (result == false) failure = PlatformException(code: 'actionFailed');
+      } on Exception catch (error) {
+        failure = error;
+      }
+      if (_disposed) return;
+      if (failure == null) _state = {..._state, 'theme': value};
+      if (revision != _themeRevision) return;
+      _themeDraft = null;
+      if (failure != null) {
+        _showError(failure);
+      } else {
+        notifyListeners();
+      }
+    });
     notifyListeners();
-    final applied = await _action('theme', {'value': value});
-    if (_disposed || _themeRevision != revision) return;
-    if (applied) _state = {..._state, 'theme': value};
-    _themeDraft = null;
-    notifyListeners();
+    return write;
   }
 
   Future<void> setLanguage(String value) async {

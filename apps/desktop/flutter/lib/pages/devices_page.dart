@@ -30,11 +30,11 @@ class DevicesPage extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('设备', style: NyaText.display),
+                  Text('设备', style: context.nya.display),
                   const SizedBox(height: 6),
                   Text(
                     '本机身份与信令状态，配对后可被其他设备发现。',
-                    style: NyaText.body,
+                    style: context.nya.body,
                   ),
                 ],
               ),
@@ -93,31 +93,31 @@ class _IdentityCard extends StatelessWidget {
                   gradient: const LinearGradient(
                     colors: [Color(0xFF1E3A6E), Color(0xFF12213C)],
                   ),
-                  border: Border.all(color: NyaColors.borderStrong),
+                  border: Border.all(color: context.nya.borderStrong),
                 ),
-                child: const Icon(Icons.computer_rounded,
-                    color: NyaColors.primary, size: 22),
+                child: Icon(Icons.computer_rounded,
+                    color: context.nya.primary, size: 22),
               ),
               const SizedBox(width: 14),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(controller.deviceName, style: NyaText.title),
+                  Text(controller.deviceName, style: context.nya.title),
                   const SizedBox(height: 2),
                   Text('Windows · 桌面端',
-                      style: NyaText.label.copyWith(letterSpacing: 0)),
+                      style: context.nya.label.copyWith(letterSpacing: 0)),
                 ],
               ),
               const Spacer(),
               StatusChip(
                 label: online ? '已就绪' : '未连接',
-                color: online ? NyaColors.accent : NyaColors.danger,
+                color: online ? context.nya.accent : context.nya.danger,
                 pulse: online,
               ),
             ],
           ),
           const SizedBox(height: 22),
-          Text('设备 ID', style: NyaText.label),
+          Text('设备 ID', style: context.nya.label),
           const SizedBox(height: 8),
           Row(
             children: [
@@ -126,13 +126,13 @@ class _IdentityCard extends StatelessWidget {
                   padding:
                       const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                   decoration: BoxDecoration(
-                    color: NyaColors.background.withValues(alpha: 0.6),
+                    color: context.nya.background.withValues(alpha: 0.6),
                     borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: NyaColors.border),
+                    border: Border.all(color: context.nya.border),
                   ),
                   child: SelectableText(
                     controller.deviceId,
-                    style: NyaText.mono.copyWith(fontSize: 17),
+                    style: context.nya.mono.copyWith(fontSize: 17),
                   ),
                 ),
               ),
@@ -155,10 +155,10 @@ class _IdentityCard extends StatelessWidget {
           ),
           const SizedBox(height: 18),
           Text(controller.lastError ?? '守护进程已就绪，等待对方发起连接。',
-              style: NyaText.body.copyWith(
+              style: context.nya.body.copyWith(
                 color: controller.lastError != null
-                    ? NyaColors.warning
-                    : NyaColors.textMuted,
+                    ? context.nya.warning
+                    : context.nya.textMuted,
               )),
         ],
       ),
@@ -184,16 +184,16 @@ class _SignalCard extends StatelessWidget {
             children: [
               Icon(Icons.hub_rounded,
                   size: 18,
-                  color: connected ? NyaColors.accent : NyaColors.textMuted),
+                  color: connected ? context.nya.accent : context.nya.textMuted),
               const SizedBox(width: 8),
-              Text('信令服务', style: NyaText.title.copyWith(fontSize: 15)),
+              Text('信令服务', style: context.nya.title.copyWith(fontSize: 15)),
             ],
           ),
           const SizedBox(height: 16),
           _KeyValue(
             label: '状态',
             value: connected ? '已连接' : '未连接',
-            tone: connected ? NyaColors.accent : NyaColors.danger,
+            tone: connected ? context.nya.accent : context.nya.danger,
           ),
           _KeyValue(
             label: '服务器',
@@ -241,13 +241,13 @@ class _KeyValue extends StatelessWidget {
           SizedBox(
             width: 58,
             child: Text(label,
-                style: NyaText.label.copyWith(letterSpacing: 0, fontSize: 11.5)),
+                style: context.nya.label.copyWith(letterSpacing: 0, fontSize: 11.5)),
           ),
           Expanded(
             child: Text(
               value,
-              style: (mono ? NyaText.mono.copyWith(fontSize: 12) : NyaText.body)
-                  .copyWith(color: tone ?? NyaColors.text),
+              style: (mono ? context.nya.mono.copyWith(fontSize: 12) : context.nya.body)
+                  .copyWith(color: tone ?? context.nya.text),
             ),
           ),
         ],
@@ -271,15 +271,15 @@ class _ActivityCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text('活动', style: NyaText.title.copyWith(fontSize: 15)),
+              Text('活动', style: context.nya.title.copyWith(fontSize: 15)),
               const Spacer(),
               Text('${controller.log.length} 条',
-                  style: NyaText.label.copyWith(letterSpacing: 0)),
+                  style: context.nya.label.copyWith(letterSpacing: 0)),
             ],
           ),
           const SizedBox(height: 14),
           if (entries.isEmpty)
-            Text('暂无活动记录。', style: NyaText.body)
+            Text('暂无活动记录。', style: context.nya.body)
           else
             for (final entry in entries)
               Padding(
@@ -289,7 +289,7 @@ class _ActivityCard extends StatelessWidget {
                   children: [
                     Text(
                       _clock(entry['at'] as DateTime),
-                      style: NyaText.label.copyWith(
+                      style: context.nya.label.copyWith(
                           fontFamily: 'Consolas', letterSpacing: 0),
                     ),
                     const SizedBox(width: 12),
@@ -298,7 +298,7 @@ class _ActivityCard extends StatelessWidget {
                         '${entry['message']}',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: NyaText.body.copyWith(fontSize: 12.5),
+                        style: context.nya.body.copyWith(fontSize: 12.5),
                       ),
                     ),
                   ],
@@ -323,19 +323,19 @@ class _QuickActions extends StatelessWidget {
     final incoming = controller.incoming;
     return Panel(
       padding: const EdgeInsets.all(22),
-      glow: incoming == null ? null : NyaColors.accent,
+      glow: incoming == null ? null : context.nya.accent,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('快捷操作', style: NyaText.title.copyWith(fontSize: 15)),
+          Text('快捷操作', style: context.nya.title.copyWith(fontSize: 15)),
           const SizedBox(height: 16),
           if (incoming != null) ...[
-            StatusChip(label: '有设备请求连接', color: NyaColors.accent, pulse: true),
+            StatusChip(label: '有设备请求连接', color: context.nya.accent, pulse: true),
             const SizedBox(height: 12),
             Text('${incoming['name'] ?? incoming['device_id'] ?? '未知设备'}',
-                style: NyaText.title.copyWith(fontSize: 15)),
+                style: context.nya.title.copyWith(fontSize: 15)),
             const SizedBox(height: 4),
-            Text('${incoming['platform'] ?? ''}', style: NyaText.body),
+            Text('${incoming['platform'] ?? ''}', style: context.nya.body),
             const SizedBox(height: 14),
             Row(
               children: [
@@ -343,19 +343,19 @@ class _QuickActions extends StatelessWidget {
                   label: '接受',
                   icon: Icons.check_rounded,
                   onPressed: controller.accept,
-                  tone: NyaColors.accent,
+                  tone: context.nya.accent,
                 ),
                 const SizedBox(width: 10),
                 GhostButton(
                   label: '拒绝',
                   icon: Icons.close_rounded,
                   onPressed: controller.reject,
-                  tone: NyaColors.danger,
+                  tone: context.nya.danger,
                 ),
               ],
             ),
           ] else ...[
-            Text('当前没有待处理的连接请求。', style: NyaText.body),
+            Text('当前没有待处理的连接请求。', style: context.nya.body),
             const SizedBox(height: 14),
             GhostButton(
               label: '重新连接守护进程',
@@ -402,12 +402,12 @@ class _IconActionState extends State<_IconAction> {
             height: 42,
             decoration: BoxDecoration(
               borderRadius: BorderRadius.circular(10),
-              color: _hover ? NyaColors.surfaceHover : NyaColors.surfaceRaised,
-              border: Border.all(color: NyaColors.borderStrong),
+              color: _hover ? context.nya.surfaceHover : context.nya.surfaceRaised,
+              border: Border.all(color: context.nya.borderStrong),
             ),
             child: Icon(widget.icon,
                 size: 17,
-                color: _hover ? NyaColors.text : NyaColors.textSoft),
+                color: _hover ? context.nya.text : context.nya.textSoft),
           ),
         ),
       ),

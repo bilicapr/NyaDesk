@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -13,6 +14,7 @@ import 'package:nyadesk_phone/src/screens/session/session_controls.dart';
 import 'package:nyadesk_phone/src/strings.dart';
 
 class FakeNativePort implements NativePort {
+  Future<bool> Function(String)? saveTheme;
   FakeNativePort({String platform = 'android'})
     : state = {
         'platform': platform,
@@ -49,6 +51,10 @@ class FakeNativePort implements NativePort {
       case 'getState':
         return pendingGet?.future ?? {...state};
       case 'theme':
+        final value = readMap(arguments)['value'] as String;
+        if (await saveTheme?.call(value) == false) return false;
+        publish({'theme': value});
+        return null;
       case 'language':
         publish({method: readMap(arguments)['value']});
       case 'connect':
@@ -84,6 +90,36 @@ Future<NyaApp> start(WidgetTester tester, FakeNativePort port) async {
 }
 
 void main() {
+  test('theme saves serialize and failed last request rolls back', () async {
+    final port = FakeNativePort();
+    final app = NyaApp(port: port);
+    addTearDown(() async {
+      app.dispose();
+      await port.changes.close();
+      await port.fileTransferEvents.close();
+    });
+    await app.init();
+    final entered = Completer<void>();
+    final release = Completer<bool>();
+    port.saveTheme = (value) async {
+      if (value == 'dark') {
+        entered.complete();
+        return release.future;
+      }
+      return false;
+    };
+    final first = app.setTheme('dark');
+    await entered.future;
+    final latest = app.setTheme('light');
+    expect(app.theme, 'light');
+    release.complete(true);
+    await Future.wait([first, latest]);
+    expect(app.theme, 'dark');
+    expect(port.state['theme'], 'dark');
+    port.saveTheme = null;
+    await app.setTheme('light');
+    expect(app.theme, 'light');
+  });
   test('preserves case-sensitive codes and normalizes grouped device IDs', () {
     expect(ConnectionTarget.parse('  aB1234  ')?.value, 'aB1234');
     expect(ConnectionTarget.parse('123-456')?.value, '123456');
@@ -503,10 +539,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(port.calls.last.$1, 'disconnect');
       expect(orientationCalls().last.arguments, <String>[]);
-      expect(
-        find.byType(RemoteSessionPage, skipOffstage: false),
-        findsNothing,
-      );
+      expect(find.byType(RemoteSessionPage, skipOffstage: false), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -589,7 +622,10 @@ void main() {
         find.text('Host video quality', skipOffstage: false),
         findsNothing,
       );
-      await app.setTheme('dark');
+      await tester.tap(find.byType(AppearancePicker));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Dark').last);
+      await tester.pumpAndSettle();
       await app.setLanguage('ja');
       await tester.pumpAndSettle();
       expect(find.text('設定'), findsOneWidget);
