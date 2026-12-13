@@ -179,16 +179,14 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _setPairingMode(String mode) async {
-    setState(() => _pairingMode = mode);
+    if (mode != 'temporary' && _customCode.isEmpty) {
+      await _editCustomCode(mode: mode);
+      return;
+    }
     await _apply({'pairing_mode': mode});
-    if (!mounted) return;
-    // The daemon falls back to temporary codes while no custom code exists, so
-    // ask for one right away instead of leaving a mode that silently does not
-    // apply.
-    if (mode != 'temporary' && _customCode.isEmpty) await _editCustomCode();
   }
 
-  Future<void> _editCustomCode() async {
+  Future<void> _editCustomCode({String? mode}) async {
     final value = await showDialog<String>(
       context: context,
       builder: (_) => _TextPromptDialog(
@@ -201,8 +199,10 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (value == null || !mounted) return;
-    setState(() => _customCode = value);
-    await _apply({'pairing_custom_code': value});
+    await _apply({
+      'pairing_custom_code': value,
+      'pairing_mode': ?mode,
+    });
   }
 
   Future<void> _editCaptureDir() async {
@@ -234,7 +234,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    return SingleChildScrollView(
+    return Padding(
       padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -247,12 +247,17 @@ class _SettingsPageState extends State<SettingsPage> {
             onSelect: (index) => setState(() => _tab = index),
           ),
           const SizedBox(height: 18),
-          switch (_tab) {
-            0 => _generalTab(),
-            1 => _securityTab(),
-            2 => _qualityTab(),
-            _ => _networkTab(),
-          },
+          Expanded(
+            child: SingleChildScrollView(
+              key: ValueKey(_tab),
+              child: switch (_tab) {
+                0 => _generalTab(),
+                1 => _securityTab(),
+                2 => _qualityTab(),
+                _ => _networkTab(),
+              },
+            ),
+          ),
         ],
       ),
     );

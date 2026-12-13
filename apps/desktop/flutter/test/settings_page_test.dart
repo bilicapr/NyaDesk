@@ -64,9 +64,10 @@ class _MemoryStore extends UiSettingsStore {
 }
 
 Future<(_Daemon, AppController, _MemoryStore)> _pumpPage(
-  WidgetTester tester,
+  WidgetTester tester, {bool emptyCode = false}
 ) async {
   final daemon = _Daemon();
+  if (emptyCode) daemon.info['pairing_custom_code'] = '';
   final controller = AppController.forTesting(daemon.connect);
   await controller.start();
   final store = _MemoryStore();
@@ -90,6 +91,54 @@ Future<void> _pick(WidgetTester tester, String current, String next) async {
 }
 
 void main() {
+  testWidgets('cancel preserves mode; confirm sends one patch', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final (daemon, controller, _) = await _pumpPage(tester, emptyCode: true);
+    try {
+      await tester.tap(find.text('安全'));
+      await tester.pumpAndSettle();
+      await _pick(tester, '仅临时验证码', '仅固定验证码');
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(daemon.patches, isEmpty);
+      await _pick(tester, '仅临时验证码', '仅固定验证码');
+      await tester.enterText(find.byType(TextField), 'Ab12Cd');
+      await tester.tap(find.text('保存'));
+      await tester.pumpAndSettle();
+      expect(daemon.patches.single, {'pairing_mode':'custom','pairing_custom_code':'Ab12Cd'});
+      expect(find.text('Ab12Cd'), findsOneWidget);
+    } finally {
+      controller.dispose();
+    }
+  });
+  testWidgets('settings header stays fixed across scroll and tabs', (tester) async {
+    tester.view.physicalSize = const Size(980, 420);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final (_, controller, _) = await _pumpPage(tester);
+    try {
+      final title = tester.getTopLeft(find.text('设置'));
+      final tabs = tester.getTopLeft(find.text('常规'));
+      final body = find.byType(SingleChildScrollView);
+      final scroll = find.descendant(of: body, matching: find.byType(Scrollable)).first;
+      await tester.drag(body.first, const Offset(0, -180));
+      await tester.pumpAndSettle();
+      expect(tester.state<ScrollableState>(scroll).position.pixels, greaterThan(0));
+      for (final tab in ['画质', '网络', '常规']) {
+        expect(tester.getTopLeft(find.text('设置')), title);
+        expect(tester.getTopLeft(find.text('常规')), tabs);
+        await tester.tap(find.text(tab));
+        await tester.pumpAndSettle();
+        expect(tester.state<ScrollableState>(scroll).position.pixels, 0);
+        expect(find.text('诊断日志'), findsNothing);
+      }
+    } finally {
+      controller.dispose();
+    }
+  });
+
   testWidgets('writes every change immediately and has no save button', (
     tester,
   ) async {

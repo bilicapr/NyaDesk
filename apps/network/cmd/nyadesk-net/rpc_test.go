@@ -290,13 +290,23 @@ func TestSettingsRPCAutoAcceptPatchPreservesDisabledControl(t *testing.T) {
 
 func TestSettingsRPCAccepts4KAndHighFrameRates(t *testing.T) {
 	a := newRPCTestDaemon(t)
-	for _, params := range []string{
+	for step, params := range []string{
 		`{"resolution":"2160p"}`,
 		`{"resolution":"1440p","fps":165}`,
 		`{"fps":240,"pairing_mode":"both"}`,
 	} {
 		if result, fault := callTestRPC(t, a, ipc.UI, "settings.update", params); result != (struct{}{}) || fault != nil {
 			t.Fatalf("settings.update(%s) = %#v, %v; want success", params, result, fault)
+		}
+		stored, loadErr := config.Load(a.dir)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+		if step == 0 && stored.Resolution != "2160p" {
+			t.Fatalf("first update: resolution = %q, want 2160p", stored.Resolution)
+		}
+		if step == 1 && (stored.Resolution != "1440p" || stored.FPS != 165) {
+			t.Fatalf("second update: resolution = %q fps = %d, want 1440p/165", stored.Resolution, stored.FPS)
 		}
 	}
 	saved, err := config.Load(a.dir)
