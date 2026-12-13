@@ -44,6 +44,7 @@ async fn x11_ipc_session_requires_approval_and_releases_held_input() {
         fps: 15,
         bitrate_bps: 1_000_000,
         max_width: 640,
+        fixed_canvas: false,
         max_height: 360,
         codec: nyadesk_core::encode::h264::Codec::H264,
         screen: 0,

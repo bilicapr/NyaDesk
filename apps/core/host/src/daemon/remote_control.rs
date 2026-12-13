@@ -39,7 +39,13 @@ impl Host<'_> {
                     input::inject(event)
                 }
             };
-            if let Err(error) = self.inputs.apply(event, inject) {
+            let result = match self.session.as_ref().map(|s| s.options) {
+                Some(opts) if opts.fixed_canvas => self.inputs.apply_fixed(
+                    event, opts.screen, opts.max_width, opts.max_height, inject,
+                ),
+                _ => self.inputs.apply(event, inject),
+            };
+            if let Err(error) = result {
                 tracing::debug!(%error, "discarding input event");
             }
         }
@@ -170,6 +176,7 @@ impl Host<'_> {
                             _ => (1920, 1200),
                         };
                         next.max_width = w;
+                        next.fixed_canvas = matches!(res, "2160p" | "1440p");
                         next.max_height = h;
                     }
                     let requested_codec = match data.get("codec").and_then(Value::as_str) {

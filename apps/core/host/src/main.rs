@@ -1,5 +1,7 @@
 mod audio;
 #[cfg(windows)]
+mod canvas;
+#[cfg(windows)]
 mod capture;
 mod daemon;
 mod file_transfer;
@@ -57,6 +59,7 @@ struct CaptureOptions {
     bitrate_bps: u32,
     /// Upper bound for the encoded frame (policy "resolution" setting).
     max_width: u32,
+    fixed_canvas: bool,
     max_height: u32,
     /// Requested codec; NVENC HEVC falls back to H.264 software without it.
     codec: nyadesk_core::encode::h264::Codec,
@@ -101,6 +104,7 @@ async fn main() -> Result<()> {
         fps: cli.fps.unwrap_or(60),
         bitrate_bps: cli.bitrate_kbps.unwrap_or(8000) * 1000,
         max_width: nyadesk_core::encode::h264::MAX_WIDTH,
+        fixed_canvas: false,
         max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
         codec: nyadesk_core::encode::h264::Codec::H264,
         screen: 0,

@@ -597,6 +597,7 @@ func (c *Client) connection(ctx context.Context, token string, cold bool, receiv
 		}
 		return 0, err
 	}
+	upgradedAt := time.Now()
 	defer conn.CloseNow()
 	conn.SetReadLimit(maxMessage)
 	if err := writeWS(helloCtx, conn, Message{Type: "hello", Proto: 1}); err != nil {
@@ -625,7 +626,9 @@ func (c *Client) connection(ctx context.Context, token string, cold bool, receiv
 	c.mu.Unlock()
 	log.Info("signaling websocket connected", "host", signalHost(c.base),
 		"device_id", c.identity.ID, "proto", hello.Proto,
-		"dial_elapsed_ms", time.Since(start).Milliseconds())
+		"upgrade_ms", upgradedAt.Sub(start).Milliseconds(),
+		"hello_ms", connectedAt.Sub(upgradedAt).Milliseconds(),
+		"dial_elapsed_ms", connectedAt.Sub(start).Milliseconds())
 	defer func() { c.mu.Lock(); c.conn = nil; c.mu.Unlock() }()
 	status(true, nil)
 

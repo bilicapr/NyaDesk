@@ -261,6 +261,7 @@ impl Host<'_> {
                 .clamp(1, 500_000)
                 * 1000,
             max_width: cap_w,
+            fixed_canvas: matches!(offer.resolution.as_deref(), Some("2160p" | "1440p")),
             max_height: cap_h,
             codec: state.select_video_codec(match offer.codec.as_deref() {
                 Some("hevc") => Codec::Hevc,
@@ -537,6 +538,7 @@ mod video_tests {
                 fps: 60,
                 bitrate_bps: 8_000_000,
                 max_width: 1920,
+                fixed_canvas: false,
                 max_height: 1080,
                 codec: Codec::H264,
                 screen: 0,

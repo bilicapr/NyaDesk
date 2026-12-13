@@ -25,6 +25,7 @@ fn test_host<'a>(cli: &'a Cli) -> Host<'a> {
             fps: 60,
             bitrate_bps: 8_000_000,
             max_width: 1920,
+            fixed_canvas: false,
             max_height: 1200,
             codec: nyadesk_core::encode::h264::Codec::H264,
             screen: 0,

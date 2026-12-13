@@ -232,6 +232,7 @@ mod tests {
             fps: 30,
             bitrate_bps: 4_000_000,
             max_width: 1920,
+            fixed_canvas: false,
             max_height: 1080,
             codec: nyadesk_core::encode::h264::Codec::H264,
             screen: 0,

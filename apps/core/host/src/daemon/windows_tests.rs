@@ -43,6 +43,7 @@ async fn windows_pipe_view_session() {
                 fps: 30,
                 bitrate_bps: 4_000_000,
                 max_width: nyadesk_core::encode::h264::MAX_WIDTH,
+                fixed_canvas: false,
                 max_height: nyadesk_core::encode::h264::MAX_HEIGHT,
                 codec: nyadesk_core::encode::h264::Codec::H264,
                 screen: 0,

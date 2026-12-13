@@ -413,6 +413,19 @@ impl FrameMailbox {
     }
 }
 
+fn capture_frame(
+    capture: &mut DesktopCapture,
+    timeout: Duration,
+    opts: CaptureOptions,
+    target: CaptureTarget,
+) -> Result<Option<Frame>, nyadesk_core::capture::CaptureError> {
+    if opts.fixed_canvas {
+        capture.next_canvas_frame(timeout, opts.max_width, opts.max_height, target)
+    } else {
+        capture.next_capture_frame(timeout, opts.max_width, opts.max_height, target)
+    }
+}
+
 fn spawn_capture_thread(
     id: u64,
     initial_options: CaptureOptions,
@@ -523,12 +536,7 @@ fn spawn_capture_thread(
                 };
                 let target = decode_target(mailbox.target_mode.load(Ordering::Relaxed));
                 let cap_start = Instant::now();
-                let grabbed = capture.as_mut().unwrap().next_capture_frame(
-                    grab_timeout,
-                    opts.max_width,
-                    opts.max_height,
-                    target,
-                );
+                let grabbed = capture_frame(capture.as_mut().unwrap(), grab_timeout, opts, target);
                 match grabbed {
                     Ok(Some(mut frame)) => {
                         let cap_us = cap_start.elapsed().as_micros() as u64;
@@ -1149,10 +1157,8 @@ pub fn self_test(options: CaptureOptions) -> Result<()> {
                 }
             })
             .unwrap_or(CaptureTarget::D3d11Nv12);
-        if let Some(mut frame) =
-            capture
-                .next_capture_frame(period, options.max_width, options.max_height, target)
-                .context("capture desktop")?
+        if let Some(mut frame) = capture_frame(&mut capture, period, options, target)
+            .context("capture desktop")?
         {
             captures += 1;
             clock.stamp_pts(&mut frame);

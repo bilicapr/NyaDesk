@@ -101,9 +101,61 @@ pub struct InputState {
     keys: BTreeSet<u16>,
     buttons: BTreeSet<u8>,
     wheel_remainder: (f64, f64),
+    // Buttons and wheel events have no coordinates. Only a successful move
+    // inside the current screen's content establishes a valid click target.
+    #[cfg(windows)]
+    pointer_target: Option<(u8, crate::canvas::Canvas)>,
 }
 
 impl InputState {
+    #[cfg(windows)]
+    pub fn apply_fixed(
+        &mut self,
+        event: Event,
+        screen: u8,
+        w: u32,
+        h: u32,
+        inject: impl FnMut(Event) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let canvas = monitor_rect_for(screen)
+            .filter(|r| r.width > 0 && r.height > 0 && w >= 2 && h >= 2)
+            .map(|r| crate::canvas::Canvas::fit(r.width, r.height, w, h));
+        self.apply_on_canvas(event, screen, canvas, inject)
+    }
+
+    #[cfg(windows)]
+    fn apply_on_canvas(
+        &mut self,
+        event: Event,
+        screen: u8,
+        canvas: Option<crate::canvas::Canvas>,
+        inject: impl FnMut(Event) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let target = canvas.map(|c| (screen, c));
+        if self.pointer_target != target {
+            self.pointer_target = None;
+        }
+        match event {
+            Event::MouseMove { x, y, .. } => {
+                self.pointer_target = None;
+                if !event.valid() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pointer"));
+                }
+                let Some((x, y)) = canvas.and_then(|c| c.point(x, y)) else {
+                    return Ok(());
+                };
+                self.apply(Event::MouseMove { x, y, screen }, inject)?;
+                self.pointer_target = target;
+                Ok(())
+            }
+            Event::MouseButton { down: true, .. } | Event::Wheel { .. }
+                if self.pointer_target.is_none() => Ok(()),
+            // prepare() already suppresses unmatched releases. A held button
+            // must still be released at the last injected position in a bar.
+            _ => self.apply(event, inject),
+        }
+    }
+
     #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
     pub fn prepare(&mut self, event: Event) -> io::Result<Option<Event>> {
         if !event.valid() {
@@ -157,6 +209,10 @@ impl InputState {
         event: Event,
         mut inject: impl FnMut(Event) -> io::Result<()>,
     ) -> io::Result<()> {
+        #[cfg(windows)]
+        if matches!(event, Event::MouseMove { .. }) {
+            self.pointer_target = None;
+        }
         let previous_wheel = self.wheel_remainder;
         if let Some(event) = self.prepare(event)? {
             if let Err(error) = inject(event.clone()) {
@@ -187,6 +243,10 @@ impl InputState {
 
     #[cfg(any(not(any(target_os = "linux", target_os = "macos")), test))]
     pub fn release(&mut self, mut inject: impl FnMut(Event) -> io::Result<()>) {
+        #[cfg(windows)]
+        {
+            self.pointer_target = None;
+        }
         self.wheel_remainder = (0.0, 0.0);
         self.buttons.retain(|&button| {
             let error = inject(Event::MouseButton {
@@ -312,6 +372,70 @@ pub fn inject(_event: Event) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_canvas_maps_content_and_rejects_bars() {
+        use crate::canvas::Canvas;
+        for (w, h) in [(3840, 2160), (2560, 1440)] {
+            for (sw, sh) in [(2560, 1600), (3440, 1440)] {
+                let c = Canvas::fit(sw, sh, w, h);
+                let mut state = InputState::default();
+                let mut sent = Vec::new();
+                let motion = |x, y| Event::MouseMove { x, y, screen: 0 };
+                let down = Event::MouseButton { button: 1, down: true };
+                let up = Event::MouseButton { button: 1, down: false };
+                let wheel = Event::Wheel { dx: 0.0, dy: 1.0 };
+                let mut send = |event| {
+                    state.apply_on_canvas(event, 1, Some(c), |e| {
+                        sent.push(e);
+                        Ok(())
+                    }).unwrap();
+                };
+                let (near, far) = if c.x > 0 {
+                    (motion(0.0, 0.5), motion(1.0, 0.5))
+                } else {
+                    (motion(0.5, 0.0), motion(0.5, 1.0))
+                };
+                send(near);
+                send(down.clone());
+                send(up.clone());
+                send(wheel.clone());
+                send(motion(f64::from(c.x) / f64::from(w), f64::from(c.y) / f64::from(h)));
+                send(down.clone());
+                send(far);
+                send(wheel.clone());
+                send(up.clone());
+                send(up.clone());
+                send(motion(f64::from(c.x + c.cw - 1) / f64::from(w), f64::from(c.y + c.ch - 1) / f64::from(h)));
+                send(wheel.clone());
+                assert_eq!(sent, [
+                    Event::MouseMove { x: 0.0, y: 0.0, screen: 1 }, down, up,
+                    Event::MouseMove { x: 1.0, y: 1.0, screen: 1 }, wheel,
+                ]);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixed_canvas_invalidates_old_targets_and_preserves_keyboard() {
+        let mut state = InputState::default();
+        let canvas = Some(crate::canvas::Canvas::fit(2560, 1600, 3840, 2160));
+        let motion = Event::MouseMove { x: 0.5, y: 0.5, screen: 0 };
+        let wheel = Event::Wheel { dx: 1.0, dy: 0.0 };
+        let key = Event::Key { code: 4, down: true };
+        let mut sent = Vec::new();
+        let mut inject = |e| { sent.push(e); Ok(()) };
+        state.apply_on_canvas(motion.clone(), 0, canvas, &mut inject).unwrap();
+        state.apply_on_canvas(wheel.clone(), 1, canvas, &mut inject).unwrap();
+        state.apply_on_canvas(motion.clone(), 1, None, &mut inject).unwrap();
+        state.apply_on_canvas(key.clone(), 1, None, &mut inject).unwrap();
+        state.apply_on_canvas(wheel.clone(), 1, None, &mut inject).unwrap();
+        state.apply(motion.clone(), &mut inject).unwrap();
+        state.apply(wheel.clone(), &mut inject).unwrap();
+        assert_eq!(&sent[1..], &[key, motion, wheel]);
+    }
 
     #[test]
     fn parses_hid_and_rejects_invalid_inputs() {

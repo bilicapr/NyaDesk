@@ -9,6 +9,7 @@ use ::windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_ROTATION,
@@ -39,6 +40,7 @@ use ::windows::Win32::Graphics::Gdi::{
 };
 use ::windows::core::{Error as WinError, Interface, Result as WinResult};
 
+use super::Canvas;
 use crate::convert::{bgra_to_i420_scaled_into, bgra_to_nv12_scaled_into};
 use crate::frame::{ColorRange, ColorSpace, D3d11Texture, Frame, FrameData};
 
@@ -355,7 +357,7 @@ impl DesktopCapture {
         max_width: u32,
         max_height: u32,
     ) -> Result<Option<Frame>> {
-        self.next_inner(timeout, Some((max_width, max_height, CaptureTarget::CpuNv12)))
+        self.next_capture_frame(timeout, max_width, max_height, CaptureTarget::CpuNv12)
     }
 
     /// Captures directly into the requested [`CaptureTarget`], enabling zero-copy
@@ -368,13 +370,24 @@ impl DesktopCapture {
         max_height: u32,
         target: CaptureTarget,
     ) -> Result<Option<Frame>> {
-        self.next_inner(timeout, Some((max_width, max_height, target)))
+        self.next_inner(timeout, Some((max_width, max_height, target, false)))
+    }
+
+    /// Scale to a fixed 4:2:0 canvas rather than merely capping the source.
+    pub fn next_canvas_frame(
+        &mut self,
+        timeout: Duration,
+        width: u32,
+        height: u32,
+        target: CaptureTarget,
+    ) -> Result<Option<Frame>> {
+        self.next_inner(timeout, Some((width, height, target, true)))
     }
 
     fn next_inner(
         &mut self,
         timeout: Duration,
-        cap_target: Option<(u32, u32, CaptureTarget)>,
+        cap_target: Option<(u32, u32, CaptureTarget, bool)>,
     ) -> Result<Option<Frame>> {
         if let Some(gdi) = &mut self.gdi_fallback {
             let pts_us = self.start.elapsed().as_micros() as u64;
@@ -556,7 +569,7 @@ impl GdiFallback {
         screen: u8,
         pts_us: u64,
         seq: u64,
-        cap_target: Option<(u32, u32, CaptureTarget)>,
+        cap_target: Option<(u32, u32, CaptureTarget, bool)>,
         scratch: &mut ScratchPool,
     ) -> Result<Frame> {
         let (left, top) = (self.left, self.top);
@@ -617,73 +630,11 @@ impl GdiFallback {
                 pixels: std::mem::take(&mut scratch.bgra),
             },
         };
-        let Some((max_w, max_h, target)) = cap_target else {
+        let Some((max_w, max_h, target, fixed)) = cap_target else {
             return Ok(bgra_frame);
         };
-        let (dst_w, dst_h) = fit_even_size(bgra_frame.width, bgra_frame.height, max_w, max_h);
-        let cs = ColorSpace::for_dimensions(dst_w, dst_h);
-        let result = match target {
-            CaptureTarget::CpuI420 => {
-                bgra_to_i420_scaled_into(
-                    &bgra_frame,
-                    dst_w,
-                    dst_h,
-                    cs,
-                    &mut scratch.y,
-                    &mut scratch.u,
-                    &mut scratch.v,
-                )
-                .map_err(|_| CaptureError::message("BGRA to I420 conversion failed"))?;
-                let cw = dst_w as usize / 2;
-                Ok(Frame {
-                    width: dst_w,
-                    height: dst_h,
-                    screen,
-                    pts_us,
-                    seq,
-                    color_space: cs,
-                    color_range: ColorRange::Limited,
-                    data: FrameData::I420 {
-                        strides: [dst_w as usize, cw, cw],
-                        planes: [
-                            std::mem::take(&mut scratch.y),
-                            std::mem::take(&mut scratch.u),
-                            std::mem::take(&mut scratch.v),
-                        ],
-                    },
-                })
-            }
-            CaptureTarget::D3d11Nv12 | CaptureTarget::CpuNv12 => {
-                bgra_to_nv12_scaled_into(
-                    &bgra_frame,
-                    dst_w,
-                    dst_h,
-                    cs,
-                    &mut scratch.y,
-                    &mut scratch.uv,
-                )
-                .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))?;
-                Ok(Frame {
-                    width: dst_w,
-                    height: dst_h,
-                    screen,
-                    pts_us,
-                    seq,
-                    color_space: cs,
-                    color_range: ColorRange::Limited,
-                    data: FrameData::Nv12 {
-                        y_stride: dst_w as usize,
-                        uv_stride: dst_w as usize,
-                        y: std::mem::take(&mut scratch.y),
-                        uv: std::mem::take(&mut scratch.uv),
-                    },
-                })
-            }
-        };
-        if let FrameData::Bgra { pixels, .. } = bgra_frame.data {
-            scratch.bgra = pixels;
-        }
-        result
+        let canvas = frame_layout(width, height, max_w, max_h, fixed);
+        convert_bgra(bgra_frame, canvas, target, scratch)
     }
 }
 
@@ -700,7 +651,7 @@ struct GpuNv12Converter {
     next_slot: usize,
     staging_slot: usize,
     src_size: (u32, u32),
-    dst_size: (u32, u32),
+    canvas: Canvas,
     rotation: DXGI_MODE_ROTATION,
     color_space: ColorSpace,
 }
@@ -712,11 +663,11 @@ impl GpuNv12Converter {
         context: &ID3D11DeviceContext,
         src_w: u32,
         src_h: u32,
-        dst_w: u32,
-        dst_h: u32,
+        canvas: Canvas,
         rotation: DXGI_MODE_ROTATION,
         color_space: ColorSpace,
     ) -> Option<Self> {
+        let (dst_w, dst_h) = (canvas.w, canvas.h);
         let video_device: ID3D11VideoDevice = device.cast().ok()?;
         let video_context: ID3D11VideoContext = context.cast().ok()?;
         let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -805,6 +756,12 @@ impl GpuNv12Converter {
             right: src_w as i32,
             bottom: src_h as i32,
         };
+        let content = RECT {
+            left: canvas.x as i32,
+            top: canvas.y as i32,
+            right: (canvas.x + canvas.cw) as i32,
+            bottom: (canvas.y + canvas.ch) as i32,
+        };
         let dst_rect = RECT {
             left: 0,
             top: 0,
@@ -829,7 +786,16 @@ impl GpuNv12Converter {
         };
         unsafe {
             video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            // Paint the entire output (including reused slots); only inset the stream.
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&content));
+            if canvas.cw != dst_w || canvas.ch != dst_h {
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA { R: 0., G: 0., B: 0., A: 1. },
+                    },
+                };
+                video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+            }
             video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
             video_context.VideoProcessorSetStreamRotation(
                 &processor,
@@ -852,7 +818,7 @@ impl GpuNv12Converter {
             next_slot: 0,
             staging_slot: 0,
             src_size: (src_w, src_h),
-            dst_size: (dst_w, dst_h),
+            canvas,
             rotation,
             color_space,
         })
@@ -929,8 +895,8 @@ impl GpuNv12Converter {
         self.blt_into_slot(slot, src_texture)?;
         unsafe { context.Flush() };
         Some(Frame {
-            width: self.dst_size.0,
-            height: self.dst_size.1,
+            width: self.canvas.w,
+            height: self.canvas.h,
             screen,
             pts_us,
             seq,
@@ -958,7 +924,7 @@ impl GpuNv12Converter {
         self.staging_slot = (self.staging_slot + 1) % self.staging_ring.len();
         let staging = &self.staging_ring[stg_idx];
 
-        let (dst_w, dst_h) = (self.dst_size.0 as usize, self.dst_size.1 as usize);
+        let (dst_w, dst_h) = (self.canvas.w as usize, self.canvas.h as usize);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
         unsafe {
             context.CopyResource(staging, &self.gpu_ring[slot].texture);
@@ -981,8 +947,8 @@ impl GpuNv12Converter {
         copy_nv12_planes_into(raw, pitch, dst_w, dst_h, &mut scratch.y, &mut scratch.uv)?;
 
         Some(Frame {
-            width: self.dst_size.0,
-            height: self.dst_size.1,
+            width: self.canvas.w,
+            height: self.canvas.h,
             screen,
             pts_us,
             seq,
@@ -1156,7 +1122,7 @@ impl Pipeline {
         start: Instant,
         seq: u64,
         screen: u8,
-        cap_target: Option<(u32, u32, CaptureTarget)>,
+        cap_target: Option<(u32, u32, CaptureTarget, bool)>,
         scratch: &mut ScratchPool,
     ) -> Result<Option<Frame>> {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1183,8 +1149,10 @@ impl Pipeline {
             let texture = resource
                 .cast::<ID3D11Texture2D>()
                 .at("query desktop texture")?;
-            if let Some((max_w, max_h, target)) = cap_target {
-                self.copy_texture_target(&texture, screen, pts_us, seq, max_w, max_h, target, scratch)
+            if let Some((max_w, max_h, target, fixed)) = cap_target {
+                self.copy_texture_target(
+                    &texture, screen, pts_us, seq, max_w, max_h, target, fixed, scratch,
+                )
             } else {
                 self.copy_texture(&texture, screen, pts_us, seq, scratch)
             }
@@ -1205,6 +1173,7 @@ impl Pipeline {
         max_w: u32,
         max_h: u32,
         target: CaptureTarget,
+        fixed: bool,
         scratch: &mut ScratchPool,
     ) -> Result<Frame> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -1227,11 +1196,11 @@ impl Pipeline {
         if use_gpu_nv12 {
             let (logical_w, logical_h) =
                 rotated_dimensions((desc.Width as usize, desc.Height as usize), self.rotation)?;
-            let (dst_w, dst_h) = fit_even_size(logical_w as u32, logical_h as u32, max_w, max_h);
-            let color_space = ColorSpace::for_dimensions(dst_w, dst_h);
+            let canvas = frame_layout(logical_w as u32, logical_h as u32, max_w, max_h, fixed);
+            let color_space = ColorSpace::for_dimensions(canvas.w, canvas.h);
             let need_rebuild = self.gpu_nv12.as_ref().is_none_or(|c| {
                 c.src_size != (desc.Width, desc.Height)
-                    || c.dst_size != (dst_w, dst_h)
+                    || c.canvas != canvas
                     || c.rotation != self.rotation
                     || c.color_space != color_space
             });
@@ -1241,8 +1210,7 @@ impl Pipeline {
                     &self.context,
                     desc.Width,
                     desc.Height,
-                    dst_w,
-                    dst_h,
+                    canvas,
                     self.rotation,
                     color_space,
                 );
@@ -1270,70 +1238,8 @@ impl Pipeline {
 
         // CPU fallback: copy BGRA staging texture and convert+scale on persistent pool.
         let bgra = self.copy_texture(texture, screen, pts_us, seq, scratch)?;
-        let (dst_w, dst_h) = fit_even_size(bgra.width, bgra.height, max_w, max_h);
-        let color_space = ColorSpace::for_dimensions(dst_w, dst_h);
-        let out = match target {
-            CaptureTarget::CpuI420 => {
-                bgra_to_i420_scaled_into(
-                    &bgra,
-                    dst_w,
-                    dst_h,
-                    color_space,
-                    &mut scratch.y,
-                    &mut scratch.u,
-                    &mut scratch.v,
-                )
-                .map_err(|_| CaptureError::message("BGRA to I420 conversion failed"))?;
-                let cw = dst_w as usize / 2;
-                Ok(Frame {
-                    width: dst_w,
-                    height: dst_h,
-                    screen,
-                    pts_us,
-                    seq,
-                    color_space,
-                    color_range: ColorRange::Limited,
-                    data: FrameData::I420 {
-                        strides: [dst_w as usize, cw, cw],
-                        planes: [
-                            std::mem::take(&mut scratch.y),
-                            std::mem::take(&mut scratch.u),
-                            std::mem::take(&mut scratch.v),
-                        ],
-                    },
-                })
-            }
-            CaptureTarget::D3d11Nv12 | CaptureTarget::CpuNv12 => {
-                bgra_to_nv12_scaled_into(
-                    &bgra,
-                    dst_w,
-                    dst_h,
-                    color_space,
-                    &mut scratch.y,
-                    &mut scratch.uv,
-                )
-                .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))?;
-                Ok(Frame {
-                    width: dst_w,
-                    height: dst_h,
-                    screen,
-                    pts_us,
-                    seq,
-                    color_space,
-                    color_range: ColorRange::Limited,
-                    data: FrameData::Nv12 {
-                        y_stride: dst_w as usize,
-                        uv_stride: dst_w as usize,
-                        y: std::mem::take(&mut scratch.y),
-                        uv: std::mem::take(&mut scratch.uv),
-                    },
-                })
-            }
-        };
-        if let FrameData::Bgra { pixels, .. } = bgra.data {
-            scratch.bgra = pixels;
-        }
-        out
+        let canvas = frame_layout(bgra.width, bgra.height, max_w, max_h, fixed);
+        convert_bgra(bgra, canvas, target, scratch)
     }
 
     fn copy_texture(
@@ -1438,6 +1344,73 @@ impl Pipeline {
             },
         })
     }
+}
+
+fn frame_layout(sw: u32, sh: u32, max_w: u32, max_h: u32, fixed: bool) -> Canvas {
+    if fixed {
+        return Canvas::fit(
+            sw,
+            sh,
+            max_w.min(crate::encode::h264::MAX_WIDTH),
+            max_h.min(crate::encode::h264::MAX_HEIGHT),
+        );
+    }
+    let (w, h) = fit_even_size(sw, sh, max_w, max_h);
+    Canvas { w, h, x: 0, y: 0, cw: w, ch: h }
+}
+
+// GDI and DXGI readback share the conversion and reusable plane buffers.
+fn convert_bgra(
+    bgra: Frame,
+    canvas: Canvas,
+    target: CaptureTarget,
+    scratch: &mut ScratchPool,
+) -> Result<Frame> {
+    let (w, h) = (canvas.cw, canvas.ch);
+    let stride = canvas.w as usize;
+    let cs = ColorSpace::for_dimensions(canvas.w, canvas.h);
+    let data = match target {
+        CaptureTarget::CpuI420 => {
+            bgra_to_i420_scaled_into(&bgra, w, h, cs, &mut scratch.y, &mut scratch.u, &mut scratch.v)
+                .map_err(|_| CaptureError::message("BGRA to I420 conversion failed"))?;
+            canvas.pad_plane(&mut scratch.y, false, false);
+            canvas.pad_plane(&mut scratch.u, true, false);
+            canvas.pad_plane(&mut scratch.v, true, false);
+            FrameData::I420 {
+                strides: [stride, stride / 2, stride / 2],
+                planes: [
+                    std::mem::take(&mut scratch.y),
+                    std::mem::take(&mut scratch.u),
+                    std::mem::take(&mut scratch.v),
+                ],
+            }
+        }
+        CaptureTarget::D3d11Nv12 | CaptureTarget::CpuNv12 => {
+            bgra_to_nv12_scaled_into(&bgra, w, h, cs, &mut scratch.y, &mut scratch.uv)
+                .map_err(|_| CaptureError::message("BGRA to NV12 conversion failed"))?;
+            canvas.pad_plane(&mut scratch.y, false, false);
+            canvas.pad_plane(&mut scratch.uv, true, true);
+            FrameData::Nv12 {
+                y_stride: stride,
+                uv_stride: stride,
+                y: std::mem::take(&mut scratch.y),
+                uv: std::mem::take(&mut scratch.uv),
+            }
+        }
+    };
+    if let FrameData::Bgra { pixels, .. } = bgra.data {
+        scratch.bgra = pixels;
+    }
+    Ok(Frame {
+        width: canvas.w,
+        height: canvas.h,
+        screen: bgra.screen,
+        pts_us: bgra.pts_us,
+        seq: bgra.seq,
+        color_space: cs,
+        color_range: ColorRange::Limited,
+        data,
+    })
 }
 
 fn fit_even_size(w: u32, h: u32, cap_w: u32, cap_h: u32) -> (u32, u32) {
@@ -1604,6 +1577,79 @@ fn copy_nv12_planes_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_canvas_h264_roundtrip() {
+        use crate::decode::h264::H264Decoder;
+        use crate::encode::h264::{Codec, H264Encoder};
+
+        for (w, h, margin) in [(3840, 2160, 192usize), (2560, 1440, 128)] {
+            for (sw, sh, target, bar) in [
+                (2560, 1600, CaptureTarget::CpuI420, margin),
+                (1920, 1080, CaptureTarget::CpuNv12, 0),
+            ] {
+                let source = Frame {
+                    width: sw,
+                    height: sh,
+                    screen: 0,
+                    pts_us: 0,
+                    seq: 0,
+                    color_space: ColorSpace::Bt709,
+                    color_range: ColorRange::Full,
+                    data: FrameData::Bgra {
+                        stride: sw as usize * 4,
+                        pixels: vec![255; (sw * sh * 4) as usize],
+                    },
+                };
+                let layout = frame_layout(sw, sh, w, h, true);
+                let mut frame = convert_bgra(source, layout, target, &mut ScratchPool::default()).unwrap();
+                assert_eq!((frame.width, frame.height), (w, h));
+                let mut enc = H264Encoder::new_with_size(12_000_000, 30, Codec::H264, Some((w, h))).unwrap();
+                let mut dec = H264Decoder::new().unwrap();
+                let mut decoded = None;
+                for seq in 0..12 {
+                    frame.seq = seq;
+                    frame.pts_us = seq * 33_333;
+                    if let Some(unit) = enc.encode(&frame).unwrap() {
+                        assert_eq!((unit.width, unit.height), (w, h));
+                        decoded = dec.decode_yuv(&unit.annex_b).unwrap();
+                        if decoded.is_some() { break; }
+                    }
+                }
+                let decoded = decoded.expect("no decoded H.264 frame");
+                assert_eq!((decoded.width, decoded.height), (w, h));
+                for row in 0..h as usize {
+                    let offset = row * decoded.y_stride as usize;
+                    let y = &decoded.data[offset..offset + w as usize];
+                    assert_eq!(y.iter().position(|&v| v > 100), Some(bar));
+                    assert_eq!(y.iter().rposition(|&v| v > 100), Some(y.len() - 1 - bar));
+                    assert!(y[..bar].iter().chain(&y[y.len()-bar..]).all(|&v| v <= 32));
+                    assert!(y[bar..y.len()-bar].iter().all(|&v| v >= 200));
+                }
+                eprintln!("{} {target:?} {sw}x{sh} -> {w}x{h}, black columns per side={bar}, Y edge={} center={}", enc.backend_name(), decoded.data[0], decoded.data[w as usize / 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_canvas_preserves_capped_size_and_pads_chroma() {
+        let capped = frame_layout(1920, 1080, 3840, 2160, false);
+        assert_eq!((capped.w, capped.h, capped.x, capped.y), (1920, 1080, 0, 0));
+        for layout in [Canvas::fit(4, 8, 16, 8), Canvas::fit(16, 4, 16, 8)] {
+            for interleaved in [false, true] {
+                let sx = if interleaved { 1 } else { 2 };
+                let mut plane = vec![40; (layout.cw * layout.ch / sx / 2) as usize];
+                layout.pad_plane(&mut plane, true, interleaved);
+                for (row, data) in plane.chunks_exact((layout.w / sx) as usize).enumerate() {
+                    for (col, &value) in data.iter().enumerate() {
+                        let inside = (layout.y..layout.y + layout.ch).contains(&(2 * row as u32))
+                            && (layout.x..layout.x + layout.cw).contains(&(sx * col as u32));
+                        assert_eq!(value, if inside { 40 } else { 128 });
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn copies_nv12_planes_tight_and_padded_without_zero_fill() {
