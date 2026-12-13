@@ -7,7 +7,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$flutterRoot = Join-Path $root 'flutter'
+# The Flutter app now lives in the shared project next to apps/android.
+$flutterRoot = (Resolve-Path (Join-Path $root '..\nyadesk_ui')).Path
 if (-not $FlutterPath) {
     $flutterCommand = Get-Command flutter -CommandType Application -ErrorAction SilentlyContinue
     if (-not $flutterCommand) { throw 'Set -FlutterPath or add flutter/bin to PATH.' }
@@ -29,10 +30,10 @@ try {
     if (-not $nameMatch.Success -or -not $codeMatch.Success) { throw 'Cannot read the app/build.gradle.kts version.' }
     $versionName = $nameMatch.Groups[1].Value
     $versionCode = $codeMatch.Groups[1].Value
-    $pubspec = Get-Content -Raw -LiteralPath 'flutter/pubspec.yaml'
+    $pubspec = Get-Content -Raw -LiteralPath (Join-Path $flutterRoot 'pubspec.yaml')
     $pubVersion = [regex]::Match($pubspec, '(?m)^version:[ \t]*(\S+)[ \t\r]*$').Groups[1].Value
     if ($pubVersion -ne "$versionName+$versionCode") {
-        throw "Set flutter/pubspec.yaml version to $versionName+$versionCode to match app/build.gradle.kts."
+        throw "Set apps/nyadesk_ui/pubspec.yaml version to $versionName+$versionCode to match app/build.gradle.kts."
     }
 
     $tasks = @(':app:testDebugUnitTest')
@@ -65,9 +66,9 @@ try {
         }
     } finally { Pop-Location }
 
-    $localProperties = Get-Content -Raw -LiteralPath 'flutter/android/local.properties'
+    $localProperties = Get-Content -Raw -LiteralPath (Join-Path $flutterRoot 'android/local.properties')
     $sdkDir = [regex]::Match($localProperties, '(?m)^sdk\.dir=(.+?)[\r]*$').Groups[1].Value -replace '\\([\\: =])', '$1'
-    if (-not $sdkDir) { throw 'Android SDK path missing from flutter/android/local.properties.' }
+    if (-not $sdkDir) { throw 'Android SDK path missing from apps/nyadesk_ui/android/local.properties.' }
     $buildTools = Get-ChildItem -LiteralPath (Join-Path $sdkDir 'build-tools') -Directory |
         Sort-Object Name -Descending |
         Where-Object {

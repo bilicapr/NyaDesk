@@ -35,9 +35,9 @@ flutter=${FLUTTER:-flutter}
 # The window layer is the Rust shell, not Flutter's C++ runner, so it must exist
 # before `flutter build linux` runs its install step.
 cargo build --locked --release --manifest-path shell/Cargo.toml
-(cd flutter && "$flutter" build linux --release)
+(cd ../nyadesk_ui && "$flutter" build linux --release)
 
-bundle=flutter/build/linux/x64/release/bundle
+bundle=../nyadesk_ui/build/linux/x64/release/bundle
 [[ -x $bundle/nyadesk ]] || {
   echo "[dist-linux] flutter did not produce $bundle/nyadesk" >&2
   exit 1

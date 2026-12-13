@@ -170,30 +170,33 @@ Flutter 客户端通过 C ABI 调用 Rust 媒体核心解码，把画面逐帧�
 
 ```
 apps/
-├── desktop/   Windows/Linux/macOS/macOS 桌面壳与打包脚本：Flutter UI（Rust core/host 在 apps/core，Go net 在 apps/network）
-├── server/    Cloudflare Worker 信令与中继服务（SQLite Durable Objects）
-└── android/   Android/iOS 客户端：Flutter 壳 + Kotlin + 嵌入式 Go 引擎（JNI 入口由 Go 直接导出）
+├── nyadesk_ui/  唯一的 Flutter 工程：桌面与移动共用一套页面，外加各自的平台宿主
+├── desktop/     桌面壳与打包脚本（Rust 窗口层在 shell/，媒体核心在 core，Go net 在 network）
+├── core/        Rust 媒体核心、C ABI 与被控端进程（core/ 与 host/ 两个 crate）
+├── network/     Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继
+├── server/      Cloudflare Worker 信令与中继服务（SQLite Durable Objects）
+└── android/     Android/iOS 原生宿主：Kotlin 模块 + 嵌入式 Go 引擎（JNI 入口由 Go 直接导出）
 ```
 
+- [`apps/nyadesk_ui/`](apps/nyadesk_ui/) 唯一的 Flutter 工程。`lib/` 根下是与平台无关的共享代码（`navigation.dart` 导航外壳与注册表、`design.dart` 主题与基础组件、`strings.dart` 四语文案、`devices.dart` 设备与协助、`session.dart` 会话框架、`settings.dart` 设置页骨架），`lib/desktop/` 与 `lib/mobile/` 是两端的平台适配层，`windows/` `linux/` `macos/` `android/` `ios/` 是各自的平台宿主。
 - [`apps/network/`](apps/network/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`mobile/capi` 同时是移动端的 Go 引擎（含 JNI 导出）。
-- [`apps/core/`](apps/core/) Rust 媒体核心、C ABI 与被控端进程（`core/` 与 `host/` 两个 crate）。
-- [`apps/desktop/flutter/`](apps/desktop/flutter/) Flutter 桌面程序（Windows / Linux / macOS 共用一套 UI）。
-- [`packages/nyadesk_ui/`](packages/nyadesk_ui/) 桌面与 Android 共用的 Flutter 界面包：导航外壳、设置页、设备列表、会话布局、主题与四语文案。
+- [`apps/core/`](apps/core/) Rust 媒体核心、C ABI 与被控端进程。
 - [`apps/server/src/`](apps/server/src/) Worker 路由、设备、配对与中继 DO。
-- [`apps/android/flutter/`](apps/android/flutter/) Android 与 iOS 共用的 Flutter 界面与会话导航。
 - [`apps/android/app/`](apps/android/app/) Android 原生模块：会话、持久化、共享、输入与解码。
 
-### 双端共用的界面
+### 一套界面，两个外壳
 
-桌面与 Android 的页面都来自 `packages/nyadesk_ui`：`navigation.dart` 提供 `SharedHome` 和页面注册表，`design.dart` 提供主题与基础组件，`strings.dart` 提供中英（简体/繁体）日四语文案，`settings.dart`、`devices.dart`、`session.dart` 分别是设置页、设备列表与会话布局。
+桌面与移动的页面只写一次，全部在 `apps/nyadesk_ui/lib`：两端的入口是 `lib/desktop/main.dart` 与 `lib/mobile/main.dart`，`lib/main.dart` 按平台分发，所以 `flutter build windows` 与 `flutter build apk` 用的是同一个工程。
 
-新增一个功能页面时，在共享包里写一次页面，再在 `apps/desktop/flutter/lib/app/shell.dart` 与 `apps/android/flutter/lib/src/screens/home_shell.dart` 里各传一个工厂函数即可：宽屏侧栏和窄屏底部导航的断点由 `SharedHome` 处理，页面自身的宽窄适配用 `Theme.of(context).size` 或 `PageFrame`。平台差异（分享、通知、窗口控制）通过构造参数注入，不复制页面。
+界面外观按 9c89511 的基线逐像素保留：桌面是 208px 深色侧栏 + 品牌字 + 分组标题 + 底部信令状态，移动是底部四页签。外壳与导航在 `navigation.dart` 的 `SharedHome`（`NavigationStyle.sidebar` / `NavigationStyle.tabs`），页面级组件在 `design.dart`。
+
+新增页面时，在 `lib/` 写一次共享实现，再在 `lib/desktop/app/shell.dart` 与 `lib/mobile/src/screens/home_shell.dart` 各传一个工厂函数。平台差异（分享、通知、窗口控制）通过构造参数注入，不复制页面。
 
 ## 从源码构建
 
 ### 桌面端（Windows / Linux / macOS）
 
-桌面 UI 是一份 Flutter 工程（`apps/desktop/flutter/`），三个平台共用同一套页面。构建前准备：
+桌面与移动共用一份 Flutter 工程（`apps/nyadesk_ui/`），三个桌面平台共用同一套页面。构建前准备：
 
 | 依赖 | 要求 |
 | --- | --- |
@@ -210,10 +213,10 @@ cd apps/desktop
 cargo build --manifest-path ../core/Cargo.toml -p nyadesk-core -p nyadesk-host
 (cd ../network && go build -o ../desktop/target/debug/nyadesk-net.exe ./cmd/nyadesk-net)
 cargo build --manifest-path shell/Cargo.toml        # 原生壳，先于 flutter build
-(cd flutter && flutter run -d windows)               # 起 Flutter 壳
+(cd ../nyadesk_ui && flutter run -d windows)         # 起 Flutter 壳
 ```
 
-窗口层是 `apps/desktop/shell` 里的 Rust 程序，不是 Flutter 的 C++ runner：它用 Flutter 的 embedding C API 自己创建窗口，`flutter/windows/runner` 与 `flutter/linux/runner` 都已删除。`flutter build windows` 因此不产出 exe，只产出 `data/`、`flutter_windows.dll` 等引擎文件，安装步骤把 `shell/target/release/nyadesk.exe` 放进去。壳在 exe 所在目录（或 `NYADESK_BIN_DIR` 指定的目录）里找 `nyadesk-net.exe` 与 `nyadesk-host.exe`；想得到可分发的完整目录，直接用 `bash scripts/dist.sh`。
+窗口层是 `apps/desktop/shell` 里的 Rust 程序，不是 Flutter 的 C++ runner：它用 Flutter 的 embedding C API 自己创建窗口，`apps/nyadesk_ui/windows` 下只有 `CMakeLists.txt` 与 `flutter/`，没有 `runner/`。`flutter build windows` 因此不产出 exe，只产出 `data/`、`flutter_windows.dll` 等引擎文件，安装步骤把 `shell/target/release/nyadesk.exe` 放进去。壳在 exe 所在目录（或 `NYADESK_BIN_DIR` 指定的目录）里找 `nyadesk-net.exe` 与 `nyadesk-host.exe`；想得到可分发的完整目录，直接用 `bash scripts/dist.sh`。
 
 FFmpeg 与 libclang 的 Windows 准备方式不变：
 
@@ -255,7 +258,7 @@ cd NyaDesk\apps\android
 .\scripts\package-debug.ps1    # 测试、打包 APK 及 SHA-256 到 dist/
 ```
 
-第一个脚本构建三个架构的 Go 网络库，第二个运行 Kotlin 单元测试、Flutter 分析和测试并生成带版本号的 APK。Linux 或 macOS 上对应使用 `bash scripts/build-go-net.sh` 与 `gradlew :app:testDebugUnitTest`，再在 `flutter/` 下 `flutter build apk --release --split-per-abi`。
+第一个脚本构建三个架构的 Go 网络库，第二个运行 Kotlin 单元测试、Flutter 分析和测试并生成带版本号的 APK；两个脚本都会去 `apps/nyadesk_ui` 取 Flutter 工程。Linux 或 macOS 上对应使用 `bash scripts/build-go-net.sh` 与 `gradlew :app:testDebugUnitTest`，再在 `apps/nyadesk_ui` 下 `flutter build apk --release --split-per-abi`。
 
 ### iOS
 
@@ -264,7 +267,7 @@ cd NyaDesk\apps\android
 ```bash
 cd apps/android
 GO_NET_DIR=../network bash scripts/build-ios-net.sh
-cd flutter
+cd ../nyadesk_ui
 flutter pub get --enforce-lockfile
 flutter build ios --simulator --debug --no-pub   # 模拟器产物
 flutter build ios --debug --no-codesign --no-pub # 未签名真机构建

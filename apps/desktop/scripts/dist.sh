@@ -3,7 +3,7 @@
 # Layout: the Flutter shell (nyadesk.exe, flutter_windows.dll, data\) lives at
 # the root; the helper executables ship under bin\ next to it.
 # Expects: ../core/target/<debug|release>/{nyadesk-net,nyadesk-host}.exe and a
-#          finished `flutter build windows` in flutter/build/windows/x64/runner/
+#          finished `flutter build windows` in apps/nyadesk_ui/build/windows/x64/runner/
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -14,7 +14,7 @@ if [ "$CONFIG" = "Release" ]; then
 else
   CARGO_OUT="../core/target/debug"
 fi
-SRC_UI="flutter/build/windows/x64/runner/$CONFIG"
+SRC_UI="../nyadesk_ui/build/windows/x64/runner/$CONFIG"
 OUT="dist/NyaDesk"
 VERSION=$(tr -d '[:space:]' < VERSION)
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

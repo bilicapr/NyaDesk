@@ -27,7 +27,7 @@ arch=$(uname -m)
 build_dir=${BUILD_DIR:-$root/build-macos}
 bundle="dist/NyaDesk.app"
 stage="dist/.macos-stage"
-app="flutter/build/macos/Build/Products/Release/NyaDesk.app"
+app="../nyadesk_ui/build/macos/Build/Products/Release/NyaDesk.app"
 
 echo "[dist-macos] NyaDesk $version ($arch)"
 
@@ -41,7 +41,7 @@ cargo build --locked --release -p nyadesk-core -p nyadesk-host --manifest-path .
 
 # Flutter shells out to CocoaPods for plugin pods; there are none today, but the
 # tool still refuses to build when the pod toolchain is missing.
-(cd flutter && flutter build macos --release)
+(cd ../nyadesk_ui && flutter build macos --release)
 
 [[ -d $app ]] || {
   echo "[dist-macos] flutter did not produce $app" >&2
