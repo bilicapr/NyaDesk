@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../native/nya_app.dart';
-import '../../strings.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 class SessionQuality {
   String? resolution;

@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 
+import 'package:nyadesk_ui/strings.dart';
+
 import '../app/app_state.dart';
 import '../app/theme.dart';
 
-/// 调试日志: the filter strip, the tail of the daemon log, and the actions the
+/// Diagnostics: the filter strip, the tail of the daemon log, and the actions the
 /// Qt diagnostics window offers.
 class DebugLogPage extends StatefulWidget {
   const DebugLogPage({super.key, required this.controller, this.onBack});
@@ -16,19 +18,31 @@ class DebugLogPage extends StatefulWidget {
 }
 
 class _DebugLogPageState extends State<DebugLogPage> {
-  static const _filters = [
-    '全部',
-    '性能诊断',
-    '警告 / 错误',
-    'IPC/媒体',
-    '窗口',
-    'UI',
-    'NET',
-    '本机 HOST',
-    '远端 HOST',
+  static const _filterIds = [
+    'all',
+    'perf',
+    'warn',
+    'ipc',
+    'window',
+    'ui',
+    'net',
+    'host',
+    'remote',
   ];
 
-  String _filter = '全部';
+  String _filter = 'all';
+
+  String _filterLabel(NyaStrings t, String id) => switch (id) {
+        'all' => t.pick('All', '全部', '全部', 'すべて'),
+        'perf' => t.pick('Performance', '性能诊断', '效能診斷', 'パフォーマンス'),
+        'warn' => t.pick('Warnings / errors', '警告 / 错误', '警告 / 錯誤', '警告 / エラー'),
+        'ipc' => t.pick('IPC / media', 'IPC/媒体', 'IPC/媒體', 'IPC / メディア'),
+        'window' => t.pick('Window', '窗口', '視窗', 'ウィンドウ'),
+        'ui' => 'UI',
+        'net' => 'NET',
+        'host' => t.pick('Local HOST', '本机 HOST', '本機 HOST', 'ローカル HOST'),
+        _ => t.pick('Remote HOST', '远端 HOST', '遠端 HOST', 'リモート HOST'),
+      };
   String _query = '';
   final _scroll = ScrollController();
   bool _autoScroll = true;
@@ -45,10 +59,10 @@ class _DebugLogPageState extends State<DebugLogPage> {
     return all.where((line) {
       if (query.isNotEmpty && !line.toLowerCase().contains(query)) return false;
       return switch (_filter) {
-        '全部' => true,
-        '警告 / 错误' => line.contains('WARN') || line.contains('ERROR'),
-        'NET' => line.contains('NET'),
-        'UI' => line.contains('UI'),
+        'all' => true,
+        'warn' => line.contains('WARN') || line.contains('ERROR'),
+        'net' => line.contains('NET'),
+        'ui' => line.contains('UI'),
         _ => true,
       };
     }).toList();
@@ -64,7 +78,10 @@ class _DebugLogPageState extends State<DebugLogPage> {
         children: [
           Row(
             children: [
-              Text('调试日志与性能诊断', style: context.nya.display),
+              Text(
+                context.l10n.pick('Diagnostics and logs', '调试日志与性能诊断', '偵錯記錄與效能診斷', 'ログとパフォーマンス診断'),
+                style: context.nya.display,
+              ),
               const Spacer(),
               Text('v${widget.controller.version}', style: context.nya.label),
             ],
@@ -75,22 +92,22 @@ class _DebugLogPageState extends State<DebugLogPage> {
             runSpacing: 8,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              for (final name in _filters)
+              for (final id in _filterIds)
                 _FilterChip(
-                  label: name,
-                  active: _filter == name,
-                  onTap: () => setState(() => _filter = name),
+                  label: _filterLabel(context.l10n, id),
+                  active: _filter == id,
+                  onTap: () => setState(() => _filter = id),
                 ),
               SizedBox(
                 width: 200,
                 height: 30,
                 child: TextField(
                   style: context.nya.body.copyWith(fontSize: 12.5),
-                  decoration: const InputDecoration(
-                    hintText: '过滤关键字',
+                  decoration: InputDecoration(
+                    hintText: context.l10n.pick('Filter keywords', '过滤关键字', '過濾關鍵字', 'キーワードで絞り込む'),
                     isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 10, vertical: 7),
                   ),
                   onChanged: (value) => setState(() => _query = value),
                 ),
@@ -104,7 +121,10 @@ class _DebugLogPageState extends State<DebugLogPage> {
                         setState(() => _autoScroll = value ?? true),
                     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   ),
-                  Text('自动滚动', style: context.nya.label),
+                  Text(
+                    context.l10n.pick('Auto scroll', '自动滚动', '自動捲動', '自動スクロール'),
+                    style: context.nya.label,
+                  ),
                 ],
               ),
             ],
@@ -145,17 +165,28 @@ class _DebugLogPageState extends State<DebugLogPage> {
           const SizedBox(height: 10),
           Row(
             children: [
-              Text('显示 ${lines.length} / 共 ${widget.controller.log.length} 条日志',
-                  style: context.nya.label),
+              Text(
+                context.l10n.pick(
+                  'Showing ${lines.length} of ${widget.controller.log.length} entries',
+                  '显示 ${lines.length} / 共 ${widget.controller.log.length} 条日志',
+                  '顯示 ${lines.length} / 共 ${widget.controller.log.length} 筆記錄',
+                  '${lines.length} / ${widget.controller.log.length} 件を表示',
+                ),
+                style: context.nya.label,
+              ),
               const Spacer(),
               TextButton(
                 onPressed: () => widget.controller.call('session.keyframe'),
-                child: const Text('强制刷新关键帧 (IDR)'),
+                child: Text(
+                  context.l10n.pick('Force keyframe (IDR)', '强制刷新关键帧 (IDR)', '強制重新整理關鍵影格 (IDR)', 'キーフレームを強制 (IDR)'),
+                ),
               ),
               const SizedBox(width: 6),
               OutlinedButton(
                 onPressed: () {},
-                child: const Text('导出 .log 文件'),
+                child: Text(
+                  context.l10n.pick('Export .log file', '导出 .log 文件', '匯出 .log 檔案', '.log ファイルを書き出す'),
+                ),
               ),
             ],
           ),

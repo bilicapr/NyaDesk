@@ -178,9 +178,16 @@ apps/
 - [`apps/network/`](apps/network/) Go 网络进程、IPC、信令、STUN、打洞、QUIC 与中继；`mobile/capi` 同时是移动端的 Go 引擎（含 JNI 导出）。
 - [`apps/core/`](apps/core/) Rust 媒体核心、C ABI 与被控端进程（`core/` 与 `host/` 两个 crate）。
 - [`apps/desktop/flutter/`](apps/desktop/flutter/) Flutter 桌面程序（Windows / Linux / macOS 共用一套 UI）。
+- [`packages/nyadesk_ui/`](packages/nyadesk_ui/) 桌面与 Android 共用的 Flutter 界面包：导航外壳、设置页、设备列表、会话布局、主题与四语文案。
 - [`apps/server/src/`](apps/server/src/) Worker 路由、设备、配对与中继 DO。
 - [`apps/android/flutter/`](apps/android/flutter/) Android 与 iOS 共用的 Flutter 界面与会话导航。
 - [`apps/android/app/`](apps/android/app/) Android 原生模块：会话、持久化、共享、输入与解码。
+
+### 双端共用的界面
+
+桌面与 Android 的页面都来自 `packages/nyadesk_ui`：`navigation.dart` 提供 `SharedHome` 和页面注册表，`design.dart` 提供主题与基础组件，`strings.dart` 提供中英（简体/繁体）日四语文案，`settings.dart`、`devices.dart`、`session.dart` 分别是设置页、设备列表与会话布局。
+
+新增一个功能页面时，在共享包里写一次页面，再在 `apps/desktop/flutter/lib/app/shell.dart` 与 `apps/android/flutter/lib/src/screens/home_shell.dart` 里各传一个工厂函数即可：宽屏侧栏和窄屏底部导航的断点由 `SharedHome` 处理，页面自身的宽窄适配用 `Theme.of(context).size` 或 `PageFrame`。平台差异（分享、通知、窗口控制）通过构造参数注入，不复制页面。
 
 ## 从源码构建
 

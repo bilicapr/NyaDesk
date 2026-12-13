@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/devices.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../app/app_state.dart';
 import '../app/theme.dart';
@@ -30,17 +31,14 @@ class DevicesPage extends StatelessWidget {
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text('设备', style: context.nya.display),
+                  Text(context.l10n.pick('Devices', '设备', '裝置', 'デバイス'), style: context.nya.display),
                   const SizedBox(height: 6),
-                  Text(
-                    '本机身份与信令状态，配对后可被其他设备发现。',
-                    style: context.nya.body,
-                  ),
+                  Text(context.l10n.pick('Local identity and signalling state. Pair to become discoverable.', '本机身份与信令状态，配对后可被其他设备发现。', '本機身分與信令狀態，配對後可供其他裝置探索。', '端末の識別情報とシグナリング状態。ペアリングすると検出可能になります。'), style: context.nya.body),
                 ],
               ),
               const Spacer(),
               GradientButton(
-                label: '连接其他设备',
+                label: context.l10n.pick('Connect another device', '连接其他设备', '連線其他裝置', '別のデバイスに接続'),
                 icon: Icons.link_rounded,
                 onPressed: onConnect,
               ),
@@ -52,7 +50,10 @@ class DevicesPage extends StatelessWidget {
             children: [
               Expanded(flex: 3, child: _IdentityCard(controller: controller)),
               const SizedBox(width: 16),
-              Expanded(flex: 2, child: _SignalCard(controller: controller, info: info)),
+              Expanded(
+                flex: 2,
+                child: _SignalCard(controller: controller, info: info),
+              ),
             ],
           ),
           const SizedBox(height: 16),
@@ -77,6 +78,7 @@ class _IdentityCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final strings = NyaStrings(Localizations.localeOf(context));
     final online = controller.online;
     return Panel(
       padding: const EdgeInsets.all(24),
@@ -95,8 +97,11 @@ class _IdentityCard extends StatelessWidget {
                   ),
                   border: Border.all(color: context.nya.borderStrong),
                 ),
-                child: Icon(Icons.computer_rounded,
-                    color: context.nya.primary, size: 22),
+                child: Icon(
+                  Icons.computer_rounded,
+                  color: context.nya.primary,
+                  size: 22,
+                ),
               ),
               const SizedBox(width: 14),
               Column(
@@ -104,62 +109,45 @@ class _IdentityCard extends StatelessWidget {
                 children: [
                   Text(controller.deviceName, style: context.nya.title),
                   const SizedBox(height: 2),
-                  Text('Windows · 桌面端',
-                      style: context.nya.label.copyWith(letterSpacing: 0)),
+                  Text(
+                    context.l10n.pick('Windows · desktop', 'Windows · 桌面端', 'Windows · 桌面版', 'Windows · デスクトップ'),
+                    style: context.nya.label.copyWith(letterSpacing: 0),
+                  ),
                 ],
               ),
               const Spacer(),
               StatusChip(
-                label: online ? '已就绪' : '未连接',
+                label: online ? context.l10n.pick('Ready', '已就绪', '已就緒', '準備完了') : context.l10n.pick('Offline', '未连接', '未連線', '未接続'),
                 color: online ? context.nya.accent : context.nya.danger,
                 pulse: online,
               ),
             ],
           ),
           const SizedBox(height: 22),
-          Text('设备 ID', style: context.nya.label),
+          Text(strings.text('deviceId'), style: context.nya.label),
           const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: context.nya.background.withValues(alpha: 0.6),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: context.nya.border),
-                  ),
-                  child: SelectableText(
-                    controller.deviceId,
-                    style: context.nya.mono.copyWith(fontSize: 17),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              _IconAction(
-                icon: Icons.copy_rounded,
-                tooltip: '复制设备 ID',
-                onTap: () {
-                  Clipboard.setData(ClipboardData(text: controller.deviceId));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('设备 ID 已复制'),
-                      duration: Duration(seconds: 2),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                },
-              ),
-            ],
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+            decoration: BoxDecoration(
+              color: context.nya.background.withValues(alpha: 0.6),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: context.nya.border),
+            ),
+            child: DeviceIdentity(
+              id: controller.deviceId,
+              strings: strings,
+              style: context.nya.mono.copyWith(fontSize: 17),
+            ),
           ),
           const SizedBox(height: 18),
-          Text(controller.lastError ?? '守护进程已就绪，等待对方发起连接。',
-              style: context.nya.body.copyWith(
-                color: controller.lastError != null
-                    ? context.nya.warning
-                    : context.nya.textMuted,
-              )),
+          Text(
+            controller.lastError ?? context.l10n.pick('Daemon ready, waiting for a peer to connect.', '守护进程已就绪，等待对方发起连接。', '常駐程序已就緒，等待對方發起連線。', 'デーモンの準備ができました。相手からの接続を待っています。'),
+            style: context.nya.body.copyWith(
+              color: controller.lastError != null
+                  ? context.nya.warning
+                  : context.nya.textMuted,
+            ),
+          ),
         ],
       ),
     );
@@ -182,33 +170,31 @@ class _SignalCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Icon(Icons.hub_rounded,
-                  size: 18,
-                  color: connected ? context.nya.accent : context.nya.textMuted),
+              Icon(
+                Icons.hub_rounded,
+                size: 18,
+                color: connected ? context.nya.accent : context.nya.textMuted,
+              ),
               const SizedBox(width: 8),
-              Text('信令服务', style: context.nya.title.copyWith(fontSize: 15)),
+              Text(context.l10n.pick('Signalling service', '信令服务', '信令服務', 'シグナリングサービス'), style: context.nya.title.copyWith(fontSize: 15)),
             ],
           ),
           const SizedBox(height: 16),
           _KeyValue(
-            label: '状态',
-            value: connected ? '已连接' : '未连接',
+            label: context.l10n.pick('Status', '状态', '狀態', '状態'),
+            value: connected ? context.l10n.pick('Connected', '已连接', '已連線', '接続済み') : context.l10n.pick('Offline', '未连接', '未連線', '未接続'),
             tone: connected ? context.nya.accent : context.nya.danger,
           ),
           _KeyValue(
-            label: '服务器',
+            label: context.l10n.pick('Server', '服务器', '伺服器', 'サーバー'),
             value: '${info['server_url'] ?? '—'}',
             mono: true,
           ),
-          _KeyValue(
-            label: 'STUN',
-            value: '${info['stun'] ?? '—'}',
-            mono: true,
-          ),
-          _KeyValue(label: '版本', value: controller.version),
+          _KeyValue(label: 'STUN', value: '${info['stun'] ?? '—'}', mono: true),
+          _KeyValue(label: context.l10n.pick('Version', '版本', '版本', 'バージョン'), value: controller.version),
           const SizedBox(height: 14),
           GhostButton(
-            label: '刷新状态',
+            label: context.l10n.pick('Refresh status', '刷新状态', '重新整理狀態', '状態を更新'),
             icon: Icons.refresh_rounded,
             onPressed: controller.refresh,
           ),
@@ -240,14 +226,22 @@ class _KeyValue extends StatelessWidget {
         children: [
           SizedBox(
             width: 58,
-            child: Text(label,
-                style: context.nya.label.copyWith(letterSpacing: 0, fontSize: 11.5)),
+            child: Text(
+              label,
+              style: context.nya.label.copyWith(
+                letterSpacing: 0,
+                fontSize: 11.5,
+              ),
+            ),
           ),
           Expanded(
             child: Text(
               value,
-              style: (mono ? context.nya.mono.copyWith(fontSize: 12) : context.nya.body)
-                  .copyWith(color: tone ?? context.nya.text),
+              style:
+                  (mono
+                          ? context.nya.mono.copyWith(fontSize: 12)
+                          : context.nya.body)
+                      .copyWith(color: tone ?? context.nya.text),
             ),
           ),
         ],
@@ -271,15 +265,22 @@ class _ActivityCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text('活动', style: context.nya.title.copyWith(fontSize: 15)),
+              Text(context.l10n.pick('Activity', '活动', '活動', 'アクティビティ'), style: context.nya.title.copyWith(fontSize: 15)),
               const Spacer(),
-              Text('${controller.log.length} 条',
-                  style: context.nya.label.copyWith(letterSpacing: 0)),
+              Text(
+                context.l10n.pick(
+                  '${controller.log.length} entries',
+                  '${controller.log.length} 条',
+                  '${controller.log.length} 筆',
+                  '${controller.log.length} 件',
+                ),
+                style: context.nya.label.copyWith(letterSpacing: 0),
+              ),
             ],
           ),
           const SizedBox(height: 14),
           if (entries.isEmpty)
-            Text('暂无活动记录。', style: context.nya.body)
+            Text(context.l10n.pick('No activity yet.', '暂无活动记录。', '尚無活動記錄。', 'アクティビティはまだありません。'), style: context.nya.body)
           else
             for (final entry in entries)
               Padding(
@@ -290,7 +291,9 @@ class _ActivityCard extends StatelessWidget {
                     Text(
                       _clock(entry['at'] as DateTime),
                       style: context.nya.label.copyWith(
-                          fontFamily: 'Consolas', letterSpacing: 0),
+                        fontFamily: 'Consolas',
+                        letterSpacing: 0,
+                      ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -327,27 +330,33 @@ class _QuickActions extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('快捷操作', style: context.nya.title.copyWith(fontSize: 15)),
+          Text(context.l10n.pick('Quick actions', '快捷操作', '快速操作', 'クイック操作'), style: context.nya.title.copyWith(fontSize: 15)),
           const SizedBox(height: 16),
           if (incoming != null) ...[
-            StatusChip(label: '有设备请求连接', color: context.nya.accent, pulse: true),
+            StatusChip(
+              label: context.l10n.pick('A device requests to connect', '有设备请求连接', '有裝置要求連線', 'デバイスが接続を要求しています'),
+              color: context.nya.accent,
+              pulse: true,
+            ),
             const SizedBox(height: 12),
-            Text('${incoming['name'] ?? incoming['device_id'] ?? '未知设备'}',
-                style: context.nya.title.copyWith(fontSize: 15)),
+            Text(
+              incoming['name'] ?? incoming['device_id'] ?? context.l10n.pick('Unknown device', '未知设备', '未知裝置', '不明なデバイス'),
+              style: context.nya.title.copyWith(fontSize: 15),
+            ),
             const SizedBox(height: 4),
             Text('${incoming['platform'] ?? ''}', style: context.nya.body),
             const SizedBox(height: 14),
             Row(
               children: [
                 GradientButton(
-                  label: '接受',
+                  label: context.l10n.pick('Accept', '接受', '接受', '承諾'),
                   icon: Icons.check_rounded,
                   onPressed: controller.accept,
                   tone: context.nya.accent,
                 ),
                 const SizedBox(width: 10),
                 GhostButton(
-                  label: '拒绝',
+                  label: context.l10n.pick('Decline', '拒绝', '拒絕', '拒否'),
                   icon: Icons.close_rounded,
                   onPressed: controller.reject,
                   tone: context.nya.danger,
@@ -355,61 +364,15 @@ class _QuickActions extends StatelessWidget {
               ],
             ),
           ] else ...[
-            Text('当前没有待处理的连接请求。', style: context.nya.body),
+            Text(context.l10n.pick('No pending connection requests.', '当前没有待处理的连接请求。', '目前沒有待處理的連線要求。', '保留中の接続要求はありません。'), style: context.nya.body),
             const SizedBox(height: 14),
             GhostButton(
-              label: '重新连接守护进程',
+              label: context.l10n.pick('Reconnect daemon', '重新连接守护进程', '重新連線常駐程序', 'デーモンに再接続'),
               icon: Icons.restart_alt_rounded,
               onPressed: controller.start,
             ),
           ],
         ],
-      ),
-    );
-  }
-}
-
-class _IconAction extends StatefulWidget {
-  const _IconAction({
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-
-  @override
-  State<_IconAction> createState() => _IconActionState();
-}
-
-class _IconActionState extends State<_IconAction> {
-  bool _hover = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Tooltip(
-      message: widget.tooltip,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hover = true),
-        onExit: (_) => setState(() => _hover = false),
-        child: GestureDetector(
-          onTap: widget.onTap,
-          child: Container(
-            width: 42,
-            height: 42,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              color: _hover ? context.nya.surfaceHover : context.nya.surfaceRaised,
-              border: Border.all(color: context.nya.borderStrong),
-            ),
-            child: Icon(widget.icon,
-                size: 17,
-                color: _hover ? context.nya.text : context.nya.textSoft),
-          ),
-        ),
       ),
     );
   }

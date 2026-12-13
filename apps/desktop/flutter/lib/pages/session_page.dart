@@ -5,6 +5,8 @@ import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/session.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../app/app_state.dart';
 import '../app/theme.dart';
@@ -216,63 +218,72 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     _syncStream();
+    final stats = controller.lastStats;
+    final connection = SessionConnectionState(
+      phase: controller.sessionState['state']?.toString() ?? 'idle',
+      connected: controller.sessionConnected,
+      videoReady: _image != null,
+      latency: sessionMetric(stats['rtt_ms']) ?? stats['latency_ms'],
+    );
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
-      child: Column(
-        children: [
-          _SessionBar(
-            controller: controller,
-            decoded: _decoded,
-            hardware: _hardware,
-            fps: _fps,
-            bitrate: _kbps,
-            onHangUp: () {
-              _releaseInput();
-              return controller.hangUp();
-            },
+      child: SessionLayout(
+        docked: true,
+        gap: 14,
+        toolbar: _SessionBar(
+          connection: connection,
+          decoded: _decoded,
+          hardware: _hardware,
+          fps: _fps,
+          bitrate: _kbps,
+          onHangUp: () {
+            _releaseInput();
+            return controller.hangUp();
+          },
+        ),
+        notice: _image == null
+            ? _EmptyStage(error: _error, stage: connection.stage)
+            : null,
+        viewport: Container(
+          decoration: BoxDecoration(
+            color: _image == null
+                ? context.nya.surface
+                : const Color(0xFF04070D),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: context.nya.border),
           ),
-          const SizedBox(height: 14),
-          Expanded(
-            child: Container(
-              decoration: BoxDecoration(
-                color: const Color(0xFF04070D),
-                borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: context.nya.border),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: _image == null
-                  ? _EmptyStage(error: _error, controller: controller)
-                  : LayoutBuilder(
-                      builder: (context, constraints) {
-                        _viewport = constraints.biggest;
-                        return _Surface(
-                          image: _image!,
-                          focus: _focus,
-                          onKey: _onKey,
-                          onMove: _sendMouseMove,
-                          onExit: _releaseInput,
-                          onDown: _down,
-                          onDrag: (e) {
-                            if (!_active) return;
-                            _input.pointerMove(e.pointer, e.buttons);
-                            _sendMouseMove(e.localPosition);
-                          },
-                          onUp: (e) {
-                            if (_active) _input.pointerUp(e.pointer);
-                          },
-                          onScroll: (e) {
-                            if (!_active || _normalise(e.localPosition) == null) {
-                              return;
-                            }
-                            _sendMouseMove(e.localPosition);
-                            _input.wheel(e.scrollDelta.dx, e.scrollDelta.dy);
-                          },
-                        );
+          clipBehavior: Clip.antiAlias,
+          child: _image == null
+              ? null
+              : LayoutBuilder(
+                  builder: (context, constraints) {
+                    _viewport = constraints.biggest;
+                    return _Surface(
+                      image: _image!,
+                      focus: _focus,
+                      onKey: _onKey,
+                      onMove: _sendMouseMove,
+                      onExit: _releaseInput,
+                      onDown: _down,
+                      onDrag: (e) {
+                        if (!_active) return;
+                        _input.pointerMove(e.pointer, e.buttons);
+                        _sendMouseMove(e.localPosition);
                       },
-                    ),
-            ),
-          ),
-        ],
+                      onUp: (e) {
+                        if (_active) _input.pointerUp(e.pointer);
+                      },
+                      onScroll: (e) {
+                        if (!_active || _normalise(e.localPosition) == null) {
+                          return;
+                        }
+                        _sendMouseMove(e.localPosition);
+                        _input.wheel(e.scrollDelta.dx, e.scrollDelta.dy);
+                      },
+                    );
+                  },
+                ),
+        ),
       ),
     );
   }
@@ -339,60 +350,63 @@ class _Surface extends StatelessWidget {
 }
 
 class _EmptyStage extends StatelessWidget {
-  const _EmptyStage({required this.error, required this.controller});
+  const _EmptyStage({required this.error, required this.stage});
 
   final String? error;
-  final AppController controller;
+  final SessionStage stage;
 
   @override
   Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final hint =
+        error ??
+        switch (stage) {
+          SessionStage.authorizing => t.text('pleaseApprove'),
+          SessionStage.closed => t.text('sessionClosedHint'),
+          _ => null,
+        };
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 72,
-            height: 72,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: context.nya.surfaceRaised,
-              border: Border.all(color: context.nya.borderStrong),
-            ),
-            child: Icon(
-              Icons.desktop_windows_rounded,
-              size: 30,
-              color: context.nya.textMuted,
-            ),
-          ),
-          const SizedBox(height: 18),
-          Text('还没有远程画面', style: context.nya.title),
-          const SizedBox(height: 8),
-          Text(
-            error ?? '在「远程协助」页输入对方设备 ID 发起连接，连接建立后画面会显示在这里。',
-            textAlign: TextAlign.center,
-            style: context.nya.body.copyWith(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              error == null ? stage.icon : Icons.error_outline,
+              size: 36,
               color: error == null ? context.nya.textMuted : context.nya.danger,
             ),
-          ),
-          const SizedBox(height: 18),
-          StatusChip(
-            label: _stateLabel(controller),
-            color: context.nya.textMuted,
-          ),
-        ],
+            const SizedBox(height: 16),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                t.text(stage.label),
+                textAlign: TextAlign.center,
+                style: context.nya.title,
+              ),
+            ),
+            if (hint != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                hint,
+                textAlign: TextAlign.center,
+                style: context.nya.body.copyWith(
+                  color: error == null
+                      ? context.nya.textMuted
+                      : context.nya.danger,
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
-  }
-
-  static String _stateLabel(AppController controller) {
-    final state = controller.sessionState['state'];
-    return state == null ? '等待会话' : '会话状态：$state';
   }
 }
 
 class _SessionBar extends StatelessWidget {
   const _SessionBar({
-    required this.controller,
+    required this.connection,
     required this.decoded,
     required this.fps,
     required this.bitrate,
@@ -400,7 +414,7 @@ class _SessionBar extends StatelessWidget {
     required this.onHangUp,
   });
 
-  final AppController controller;
+  final SessionConnectionState connection;
   final int decoded;
   final int? fps, bitrate;
   final bool hardware;
@@ -408,28 +422,40 @@ class _SessionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final state = '${controller.sessionState['state'] ?? 'idle'}';
-    final connected = controller.sessionConnected;
-    final stats = controller.lastStats;
-    final latency = stats['rtt_ms'] ?? stats['latency_ms'];
+    final t = NyaStrings(Localizations.localeOf(context));
+    final connected = connection.connected;
+    final latency = connection.measuredLatency;
     return Panel(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
-      child: Row(
-        children: [
-          StatusChip(
-            label: connected ? '已连接' : state,
-            color: connected ? context.nya.accent : context.nya.textMuted,
-            pulse: connected,
+      child: SessionToolbar(
+        status: StatusChip(
+          label: t.text(connected ? 'connected' : connection.stage.label),
+          color: connected ? context.nya.accent : context.nya.textMuted,
+          pulse: connected,
+        ),
+        metrics: [
+          _Metric(label: t.text('decoded'), value: '$decoded'),
+          _Metric(label: t.text('fps'), value: fps == null ? '—' : '$fps'),
+          _Metric(
+            label: t.text('bitrate'),
+            value: bitrate == null
+                ? '—'
+                : t.text('kbpsSuffix', {'count': bitrate!}),
           ),
-          const SizedBox(width: 16),
-          _Metric(label: '解码', value: '$decoded'),
-          _Metric(label: 'FPS', value: fps == null ? '—' : '$fps'),
-          _Metric(label: '码率', value: bitrate == null ? '—' : '${bitrate}kbps'),
-          _Metric(label: '延迟', value: latency == null ? '—' : '${latency}ms'),
-          _Metric(label: '解码器', value: hardware ? '硬件' : '软件'),
-          const Spacer(),
+          _Metric(
+            label: t.text('latency'),
+            value: latency == null ? '—' : '${latency.round()} ms',
+          ),
+          _Metric(
+            label: t.text('decoder'),
+            value: connection.videoReady
+                ? t.text(hardware ? 'hardware' : 'software')
+                : '—',
+          ),
+        ],
+        actions: [
           GhostButton(
-            label: '断开',
+            label: t.text('disconnect'),
             icon: Icons.call_end_rounded,
             tone: context.nya.danger,
             onPressed: () => onHangUp(),

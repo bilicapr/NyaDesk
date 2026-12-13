@@ -1,10 +1,43 @@
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/devices.dart';
 
 import '../domain/connect_error.dart';
 import '../domain/connection_target.dart';
+import '../domain/recent_time.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
 import '../widgets/components.dart';
+
+DeviceDirectory _deviceDirectory({
+  required NyaApp app,
+  required NyaStrings strings,
+  required ValueChanged<NyaRecent> onPick,
+}) {
+  return DeviceDirectory(
+    app.recents.map((recent) {
+      final lastUsed = formatLastUsed(strings, recent.lastUsed);
+      final details = [
+        if (recent.mode == 'view') strings.text('viewOnly'),
+        if (lastUsed.isNotEmpty) '${strings.text('lastUsed')} $lastUsed',
+      ].join(' · ');
+      return DeviceEntry(
+        id: recent.target,
+        label: recent.label,
+        alias: recent.alias,
+        favorite: recent.favorite,
+        lastUsed: recent.lastUsed,
+        details: details,
+        onPick: () => onPick(recent),
+        onStar: () async {
+          await app.toggleFavorite(recent.target);
+        },
+        onRemove: () {
+          app.removeRecent(recent.target);
+        },
+      );
+    }),
+  );
+}
 
 class AssistPage extends StatefulWidget {
   const AssistPage({super.key, required this.app, this.onSettings});
@@ -24,6 +57,11 @@ class _AssistPageState extends State<AssistPage> {
   void initState() {
     super.initState();
     app.addListener(_syncTarget);
+    target.addListener(_handleTargetChanged);
+  }
+
+  void _handleTargetChanged() {
+    if (mounted) setState(() {});
   }
 
   NyaRecent? _lastSelected;
@@ -39,6 +77,7 @@ class _AssistPageState extends State<AssistPage> {
   @override
   void dispose() {
     app.removeListener(_syncTarget);
+    target.removeListener(_handleTargetChanged);
     target.dispose();
     password.dispose();
     focus.dispose();
@@ -61,9 +100,11 @@ class _AssistPageState extends State<AssistPage> {
     return AnimatedBuilder(
       animation: app,
       builder: (context, _) {
-        final recents =
-            app.recents.where((r) => r.lastUsed > 0).toList()
-              ..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+        final directory = _deviceDirectory(
+          app: app,
+          strings: t,
+          onPick: app.selectRecent,
+        );
         final connectError = '${app.controller['error'] ?? ''}'.trim();
         return PageFrame(
           title: t.text('remoteAssist'),
@@ -124,166 +165,113 @@ class _AssistPageState extends State<AssistPage> {
                     t.text('peerHint'),
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
-                const SizedBox(height: 14),
-                TextField(
-                  controller: target,
-                  focusNode: focus,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  textCapitalization: TextCapitalization.none,
-                  maxLength: 64,
-                  decoration: InputDecoration(
-                    labelText: t.text('targetLabel'),
-                    hintText: t.text('peerExample'),
-                    counterText: '',
-                    suffixIcon: IconButton(
-                      tooltip: t.text('clearField'),
-                      onPressed: () => setState(target.clear),
-                      icon: const Icon(Icons.clear),
-                    ),
-                  ),
-                  onChanged: (_) => setState(() {}),
-                  onSubmitted: (_) => _connect(),
-                ),
-                if (ConnectionTarget.parse(target.text)?.isPairingCode == true)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Text(
-                      t.text('pairingCaseHint'),
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-                const SizedBox(height: 10),
-                SegmentedButton<bool>(
-                  segments: [
-                    ButtonSegment(
-                      value: false,
-                      label: Text(t.text('fullControl')),
-                      icon: const Icon(Icons.touch_app),
-                    ),
-                    ButtonSegment(
-                      value: true,
-                      label: Text(t.text('viewOnly')),
-                      icon: const Icon(Icons.visibility),
-                    ),
-                  ],
-                  selected: {viewOnly},
-                  onSelectionChanged: (v) => setState(() => viewOnly = v.first),
-                ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () => setState(() => advanced = !advanced),
-                    icon: Icon(advanced ? Icons.expand_less : Icons.tune),
-                    label: Text(t.text('connectOptions')),
-                  ),
-                ),
-                if (advanced)
-                  TextField(
-                    controller: password,
-                    obscureText: !showPassword,
-                    decoration: InputDecoration(
-                      labelText: t.text('password'),
-                      suffixIcon: IconButton(
-                        tooltip: t.text(showPassword ? 'hidden' : 'show'),
-                        onPressed: () =>
-                            setState(() => showPassword = !showPassword),
-                        icon: Icon(
-                          showPassword
-                              ? Icons.visibility_off
-                              : Icons.visibility,
-                        ),
-                      ),
-                    ),
-                  ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed:
-                        app.connecting ||
-                            app.serverNeedsSetup ||
-                            ConnectionTarget.parse(target.text) == null
-                        ? null
-                        : _connect,
-                    icon: const Icon(Icons.play_arrow),
-                    label: Text(
-                      app.connecting
-                          ? t.text('connecting')
-                          : (ConnectionTarget.parse(
-                                      target.text,
-                                    )?.isPairingCode ==
-                                    true
-                                ? t.text('joinCode')
-                                : t.text('connect')),
-                    ),
-                  ),
-                ),
-                if (app.connecting) ...[
-                  ConnectProgress(app: app),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: app.disconnect,
-                      child: Text(t.text('cancel')),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (recents.isNotEmpty)
-            NyaCard(
-              title: t.text('recent'),
-              icon: Icons.history,
-              child: Column(
-                children: recents
-                    .take(5)
-                    .map(
-                      (r) => DeviceRow(
-                        device: r,
-                        app: app,
-                        onTap: () {
-                          app.selectRecent(r);
-                        },
-                      ),
-                    )
-                    .toList(),
-              ),
-            ),
-          NyaCard(
-            title: t.text('favorites'),
-            icon: Icons.star,
-            child: Column(
-              children: [
-                ...app.recents
-                    .where((r) => r.favorite)
-                    .take(4)
-                    .map(
-                      (r) => DeviceRow(
-                        device: r,
-                        app: app,
-                        onTap: () {
-                          app.selectRecent(r);
-                        },
-                      ),
-                    ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () => showDialog<void>(
+                  const SizedBox(height: 14),
+                  AssistHome(
+                    strings: t,
+                    target: target,
+                    directory: directory,
+                    onConnect: _connect,
+                    busy: app.connecting,
+                    enabled:
+                        !app.serverNeedsSetup &&
+                        ConnectionTarget.parse(target.text) != null,
+                    label: t.text('targetLabel'),
+                    hint: t.text('peerExample'),
+                    focus: focus,
+                    isPairing:
+                        ConnectionTarget.parse(target.text)?.isPairingCode ==
+                        true,
+                    recentLimit: 5,
+                    onAdd: () => showDialog<void>(
                       context: context,
                       builder: (_) => AddFavoriteDialog(app: app),
                     ),
-                    icon: const Icon(Icons.add),
-                    label: Text(t.text('addFavorite')),
+                    options: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (ConnectionTarget.parse(
+                              target.text,
+                            )?.isPairingCode ==
+                            true)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: Text(
+                              t.text('pairingCaseHint'),
+                              style: Theme.of(context).textTheme.bodySmall,
+                            ),
+                          ),
+                        const SizedBox(height: 10),
+                        SegmentedButton<bool>(
+                          segments: [
+                            ButtonSegment(
+                              value: false,
+                              label: Text(t.text('fullControl')),
+                              icon: const Icon(Icons.touch_app),
+                            ),
+                            ButtonSegment(
+                              value: true,
+                              label: Text(t.text('viewOnly')),
+                              icon: const Icon(Icons.visibility),
+                            ),
+                          ],
+                          selected: {viewOnly},
+                          onSelectionChanged: (v) =>
+                              setState(() => viewOnly = v.first),
+                        ),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: TextButton.icon(
+                            onPressed: () =>
+                                setState(() => advanced = !advanced),
+                            icon: Icon(
+                              advanced ? Icons.expand_less : Icons.tune,
+                            ),
+                            label: Text(t.text('connectOptions')),
+                          ),
+                        ),
+                        if (advanced)
+                          TextField(
+                            controller: password,
+                            obscureText: !showPassword,
+                            decoration: InputDecoration(
+                              labelText: t.text('password'),
+                              suffixIcon: IconButton(
+                                tooltip: t.text(
+                                  showPassword ? 'hidden' : 'show',
+                                ),
+                                onPressed: () => setState(
+                                  () => showPassword = !showPassword,
+                                ),
+                                icon: Icon(
+                                  showPassword
+                                      ? Icons.visibility_off
+                                      : Icons.visibility,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    feedback: app.connecting
+                        ? Column(
+                            children: [
+                              ConnectProgress(app: app),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: TextButton(
+                                  onPressed: app.disconnect,
+                                  child: Text(t.text('cancel')),
+                                ),
+                              ),
+                            ],
+                          )
+                        : null,
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
-      );
+          ],
+        );
       },
     );
   }
@@ -359,17 +347,43 @@ class DevicesPage extends StatefulWidget {
 
 class _DevicesPageState extends State<DevicesPage> {
   bool favorites = false;
+
+  Future<void> _clearRecents(NyaStrings t) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(t.text('clearRecents')),
+        content: Text(t.text('clearRecentsDescription')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(t.text('cancel')),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(t.text('clearField')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) await widget.app.clearRecents();
+  }
+
   @override
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
     return AnimatedBuilder(
       animation: widget.app,
       builder: (context, _) {
-        final items =
-            widget.app.recents
-                .where((r) => favorites ? r.favorite : r.lastUsed > 0)
-                .toList()
-              ..sort((a, b) => b.lastUsed.compareTo(a.lastUsed));
+        final directory = _deviceDirectory(
+          app: widget.app,
+          strings: t,
+          onPick: (recent) {
+            widget.app.selectRecent(recent);
+            widget.onAssist();
+          },
+        );
+        final items = directory.visible(favorites: favorites);
         return PageFrame(
           title: t.text(favorites ? 'favorites' : 'devices'),
           actions: [
@@ -398,43 +412,14 @@ class _DevicesPageState extends State<DevicesPage> {
                 child: Text(
                   t.text(favorites ? 'emptyFavorites' : 'emptyRecent'),
                 ),
-              ),
-            ...items.map(
-              (r) => DeviceRow(
-                device: r,
-                app: widget.app,
-                onTap: () {
-                  widget.app.selectRecent(r);
-                  widget.onAssist();
-                },
-              ),
-            ),
+              )
+            else
+              DeviceList(items: items, strings: t),
             if (!favorites && items.isNotEmpty)
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton(
-                  onPressed: () async {
-                    final confirmed = await showDialog<bool>(
-                      context: context,
-                      builder: (dialogContext) => AlertDialog(
-                        title: Text(t.text('clearRecents')),
-                        content: Text(t.text('clearRecentsDescription')),
-                        actions: [
-                          TextButton(
-                            onPressed: () => Navigator.pop(dialogContext),
-                            child: Text(t.text('cancel')),
-                          ),
-                          FilledButton(
-                            onPressed: () => Navigator.pop(dialogContext, true),
-                            child: Text(t.text('clearField')),
-                          ),
-                        ],
-                      ),
-                    );
-                    if (confirmed == true && mounted) {
-                      await widget.app.clearRecents();
-                    }
-                  },
+                  onPressed: () => _clearRecents(t),
                   child: Text(t.text('clearRecents')),
                 ),
               ),

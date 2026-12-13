@@ -1,148 +1,21 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/session.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../../domain/connect_error.dart';
 import '../../native/nya_app.dart';
-import '../../strings.dart';
 import '../../widgets/components.dart';
 
-enum SessionStage {
-  connecting('connecting', Icons.sync),
-  authorizing('waitingApproval', Icons.lock_clock_outlined),
-  waitingPermission('waitingPermission', Icons.lock_outline),
-  waitingVideo('waitingVideo', Icons.monitor_outlined),
-  viewing('viewOnly', Icons.visibility_outlined),
-  controlling('fullControl', Icons.touch_app_outlined),
-  failed('sessionFailed', Icons.link_off),
-  closed('sessionEnded', Icons.link_off);
-
-  const SessionStage(this.label, this.icon);
-  final String label;
-  final IconData icon;
-
-  static SessionStage of(NyaApp app) => switch (app.phase) {
-    'authorizing' => authorizing,
-    'failed' => failed,
-    'closed' => closed,
-    'connected' when !app.canView => waitingPermission,
-    'connected' when !app.videoReady => waitingVideo,
-    'connected' when app.hasControl => controlling,
-    'connected' => viewing,
-    _ => connecting,
-  };
-
-  bool get showingVideo => this == viewing || this == controlling;
-  bool get terminal => this == closed || this == failed;
-}
-
-num? sessionMetric(Object? value) =>
-    value is num && value.isFinite && value > 0 ? value : null;
-
-class SessionStatusBar extends StatelessWidget {
-  const SessionStatusBar({
-    super.key,
-    required this.device,
-    required this.stage,
-    required this.latency,
-    required this.onExit,
-    required this.onDetails,
-    required this.onHide,
-  });
-
-  final String device;
-  final SessionStage stage;
-  final num? latency;
-  final VoidCallback onExit;
-  final VoidCallback onDetails;
-  final VoidCallback? onHide;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = NyaStrings(Localizations.localeOf(context));
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final status = t.text(stage.label);
-    return Material(
-      color: scheme.surface,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-        child: Row(
-          children: [
-            IconButton(
-              tooltip: t.text('back'),
-              icon: const BackButtonIcon(),
-              onPressed: onExit,
-            ),
-            const SizedBox(width: 2),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    device,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall,
-                  ),
-                  Row(
-                    children: [
-                      Icon(
-                        stage.icon,
-                        size: 15,
-                        color: stage.terminal ? scheme.error : scheme.secondary,
-                      ),
-                      const SizedBox(width: 5),
-                      Flexible(
-                        child: Text(
-                          status,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.bodySmall,
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            TextButton(
-              key: const ValueKey('remote-connection-details'),
-              onPressed: onDetails,
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                tapTargetSize: MaterialTapTargetSize.padded,
-              ),
-              child: Semantics(
-                label: t.text('connectionDetails'),
-                child: ExcludeSemantics(
-                  child: Column(
-                    children: [
-                      const Icon(Icons.network_check, size: 21),
-                      if (latency != null &&
-                          MediaQuery.textScalerOf(context).scale(12) <= 18)
-                        Text(
-                          '${latency!.round()} ms',
-                          style: theme.textTheme.labelSmall,
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            if (onHide != null)
-              IconButton(
-                tooltip: t.text('fullscreen'),
-                icon: const Icon(Icons.fullscreen),
-                onPressed: onHide,
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
+SessionConnectionState mobileSessionState(NyaApp app) => SessionConnectionState(
+  phase: app.phase,
+  connected: app.connected,
+  latency: app.controller['rtt'],
+  canView: app.canView,
+  videoReady: app.videoReady,
+  hasControl: app.hasControl,
+);
 
 class SessionConnectionNotice extends StatelessWidget {
   const SessionConnectionNotice({
@@ -253,7 +126,8 @@ class SessionConnectionDetails extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
     final controller = app.controller;
-    final rtt = sessionMetric(controller['rtt']);
+    final connection = mobileSessionState(app);
+    final rtt = connection.measuredLatency;
     final frames = sessionMetric(controller['decodeFps']);
     final receiveKbps = sessionMetric(controller['receiveKbps']);
     final width = sessionMetric(controller['width']);
@@ -264,19 +138,20 @@ class SessionConnectionDetails extends StatelessWidget {
       _ => null,
     };
     final details = <(String, String)>[
-      (t.text('connectionState'), t.text(SessionStage.of(app).label)),
+      (t.text('connectionState'), t.text(connection.stage.label)),
       if (app.peerPlatform.isNotEmpty)
         (t.text('peerPlatform'), app.peerPlatform),
-      if (app.connected && transport != null)
+      if (connection.connected && transport != null)
         (t.text('connectionType'), transport),
       if (rtt != null) (t.text('latency'), '${rtt.round()} ms'),
-      if (width != null && height != null)
+      if (connection.videoReady && width != null && height != null)
         (t.text('resolution'), '${width.toInt()} × ${height.toInt()}'),
-      if (controller['codec'] case final String codec when app.videoReady)
+      if (controller['codec'] case final String codec
+          when connection.videoReady)
         (t.text('codec'), codec),
-      if (frames != null)
+      if (connection.videoReady && frames != null)
         (t.text('fps'), t.text('fpsSuffix', {'count': frames.round()})),
-      if (receiveKbps != null)
+      if (connection.connected && receiveKbps != null)
         (
           t.text('receiveBitrate'),
           t.text('kbpsSuffix', {'count': receiveKbps.round()}),
@@ -286,7 +161,7 @@ class SessionConnectionDetails extends StatelessWidget {
       children: [
         for (final (name, value) in details)
           _DetailRow(name: name, value: value),
-        if (app.connected) _DurationRow(elapsed: elapsed),
+        if (connection.connected) _DurationRow(elapsed: elapsed),
       ],
     );
   }

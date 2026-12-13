@@ -5,8 +5,8 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'src/host/host_back_guard.dart';
 import 'src/native/nya_app.dart';
 import 'src/screens/home_shell.dart';
-import 'src/strings.dart';
-import 'src/theme/nya_theme.dart';
+import 'package:nyadesk_ui/strings.dart';
+import 'package:nyadesk_ui/design.dart' show NyaTheme;
 import 'src/ui/navigation/session_router.dart';
 
 void main() {

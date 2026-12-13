@@ -1,9 +1,8 @@
-import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/settings.dart';
+import 'package:nyadesk_ui/strings.dart';
 import '../domain/signaling_endpoint.dart';
 import '../native/nya_app.dart';
-import '../strings.dart';
-import '../widgets/components.dart';
 
 class SettingsPage extends StatelessWidget {
   const SettingsPage({super.key, required this.app});
@@ -15,221 +14,106 @@ class SettingsPage extends StatelessWidget {
       animation: app,
       builder: (context, _) {
         final s = app.settings;
-        return PageFrame(
-          title: t.text('settings'),
-          children: [
-            NyaCard(
-              title: t.text('appearance'),
-              icon: Icons.palette_outlined,
-              child: Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 5),
-                    child: InputDecorator(
-                      decoration: InputDecoration(labelText: t.text('theme')),
-                      child: DropdownButtonHideUnderline(
-                        child: AppearancePicker(
-                          value: app.theme,
-                          onChanged: app.setTheme,
-                        ),
-                      ),
-                    ),
-                  ),
-                  _select<String>(
-                    context,
-                    title: t.text('language'),
-                    value: app.language,
-                    items: {
-                      'system': t.text('system'),
-                      'zh-Hans': '简体中文',
-                      'zh-Hant': '繁體中文',
-                      'en': 'English',
-                      'ja': '日本語',
-                    },
-                    onChanged: app.setLanguage,
-                  ),
-                ],
-              ),
+        return SharedSettingsPage(
+          locale: t.locale,
+          theme: (value: app.theme, change: app.setTheme),
+          language: (value: app.language, change: app.setLanguage),
+          insecureHttp: (
+            value: s['allowInsecureHttp'] == true,
+            change: (v) => app.update('allowInsecureHttp', v),
+          ),
+          network: [
+            _LiveText(
+              label: t.text('serverUrl'),
+              hint: t.text('serverUrlHint'),
+              initial: '${s['serverUrl'] ?? ''}',
+              onChanged: (v) => app.update('serverUrl', v),
+              keyboard: TextInputType.url,
+              normalize: SignalingEndpoint.normalize,
             ),
-            NyaCard(
-              title: t.text('network'),
-              icon: Icons.cloud_outlined,
-              child: Column(
-                children: [
-                  _LiveText(
-                    label: t.text('serverUrl'),
-                    hint: t.text('serverUrlHint'),
-                    initial: '${s['serverUrl'] ?? ''}',
-                    onChanged: (v) => app.update('serverUrl', v),
-                    keyboard: TextInputType.url,
-                    normalize: SignalingEndpoint.normalize,
+            if (app.serverNeedsSetup)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  t.text('serverLoopbackWarning'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(context).colorScheme.error,
                   ),
-                  if (app.serverNeedsSetup)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Text(
-                        t.text('serverLoopbackWarning'),
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
-                      ),
-                    ),
-                  _LiveText(
-                    label: t.text('stun'),
-                    initial: '${s['stun'] ?? ''}',
-                    onChanged: (v) => app.update('stun', v),
-                    lines: 2,
-                  ),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(t.text('relay')),
-                    value: s['enableRelay'] == true,
-                    onChanged: (v) => app.update('enableRelay', v),
-                  ),
-                  if (s['enableRelay'] == true)
-                    _LiveText(
-                      label: t.text('relayUrl'),
-                      initial: '${s['relayUrl'] ?? ''}',
-                      onChanged: (v) => app.update('relayUrl', v),
-                      keyboard: TextInputType.url,
-                      normalize: SignalingEndpoint.normalize,
-                    ),
-                  SwitchListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text(t.text('insecureHttp')),
-                    value: s['allowInsecureHttp'] == true,
-                    onChanged: (v) => app.update('allowInsecureHttp', v),
-                  ),
-                ],
-              ),
-            ),
-            if (app.canShare)
-              NyaCard(
-                title: t.text('privacy'),
-                icon: Icons.security_outlined,
-                child: Column(
-                  children: [
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(t.text('autoAccept')),
-                      value: s['autoAccept'] == true,
-                      onChanged: (v) => app.update('autoAccept', v),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(t.text('allowInput')),
-                      value: s['allowControl'] == true,
-                      onChanged: (v) => app.update('allowControl', v),
-                    ),
-                    _select<String>(
-                      context,
-                      title: t.text('pairing'),
-                      value: '${s['pairingMode'] ?? 'temporary'}',
-                      items: {
-                        'temporary': t.text('temporaryCode'),
-                        'custom': t.text('customCode'),
-                      },
-                      onChanged: (v) => app.update('pairingMode', v),
-                    ),
-                    if (s['pairingMode'] == 'custom')
-                      _LiveText(
-                        label: t.text('customCode'),
-                        hint: t.text('customCodeHint'),
-                        initial: '${s['pairingCustomCode'] ?? ''}',
-                        onChanged: (v) => app.update('pairingCustomCode', v),
-                        secret: true,
-                      ),
-                  ],
                 ),
               ),
-            if (app.canShare)
-              NyaCard(
-                title: t.text('videoQuality'),
-                icon: Icons.tune,
-                child: Column(
-                  children: [
-                    _select<String>(
-                      context,
-                      title: t.text('resolution'),
-                      value: '${s['resolution'] ?? 'auto'}',
-                      items: {
-                        'auto': t.text('auto'),
-                        'native': t.text('native'),
-                        '1080p': '1080p',
-                        '720p': '720p',
-                        '540p': '540p',
-                      },
-                      onChanged: (v) => app.update('resolution', v),
-                    ),
-                    _select<String>(
-                      context,
-                      title: t.text('codec'),
-                      value: '${s['codec'] ?? 'h264'}',
-                      items: {'h264': 'H.264', 'hevc': 'H.265 (HEVC)'},
-                      onChanged: (v) => app.update('codec', v),
-                    ),
-                    _select<int>(
-                      context,
-                      title: t.text('fps'),
-                      value: (s['fps'] as num?)?.toInt() ?? 60,
-                      items: {
-                        30: '30 fps',
-                        60: '60 fps',
-                        90: '90 fps',
-                        120: '120 fps',
-                        144: '144 fps',
-                      },
-                      onChanged: (v) => app.update('fps', v),
-                    ),
-                    _select<int>(
-                      context,
-                      title: t.text('bitrate'),
-                      value: (s['bitrateKbps'] as num?)?.toInt() ?? 8000,
-                      items: {
-                        4000: '4 Mbps',
-                        8000: '8 Mbps',
-                        14000: '14 Mbps',
-                        20000: '20 Mbps',
-                        30000: '30 Mbps',
-                      },
-                      onChanged: (v) => app.update('bitrateKbps', v),
-                    ),
-                  ],
-                ),
+            _LiveText(
+              label: t.text('stun'),
+              initial: '${s['stun'] ?? ''}',
+              onChanged: (v) => app.update('stun', v),
+              lines: 2,
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(t.text('relay')),
+              value: s['enableRelay'] == true,
+              onChanged: (v) => app.update('enableRelay', v),
+            ),
+            if (s['enableRelay'] == true)
+              _LiveText(
+                label: t.text('relayUrl'),
+                initial: '${s['relayUrl'] ?? ''}',
+                onChanged: (v) => app.update('relayUrl', v),
+                keyboard: TextInputType.url,
+                normalize: SignalingEndpoint.normalize,
               ),
           ],
+          securityBefore: [
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: Text(t.text('autoAccept')),
+              value: s['autoAccept'] == true,
+              onChanged: (v) => app.update('autoAccept', v),
+            ),
+          ],
+          customCode: s['pairingMode'] == 'custom'
+              ? _LiveText(
+                  label: t.text('customCode'),
+                  hint: t.text('customCodeHint'),
+                  initial: '${s['pairingCustomCode'] ?? ''}',
+                  onChanged: (v) => app.update('pairingCustomCode', v),
+                  secret: true,
+                )
+              : null,
+          host: !app.canShare
+              ? null
+              : HostSettings(
+                  control: (
+                    value: s['allowControl'] == true,
+                    change: (v) => app.update('allowControl', v),
+                  ),
+                  pairing: (
+                    value: (s['pairingMode'] ?? 'temporary').toString(),
+                    change: (v) => app.update('pairingMode', v),
+                  ),
+                  resolution: (
+                    value: (s['resolution'] ?? 'auto').toString(),
+                    change: (v) => app.update('resolution', v),
+                  ),
+                  codec: (
+                    value: (s['codec'] ?? 'h264').toString(),
+                    change: (v) => app.update('codec', v),
+                  ),
+                  fps: (
+                    value: (s['fps'] as num?)?.toInt() ?? 60,
+                    change: (v) => app.update('fps', v),
+                  ),
+                  bitrateKbps: (
+                    value: (s['bitrateKbps'] as num?)?.toInt() ?? 8000,
+                    change: (v) => app.update('bitrateKbps', v),
+                  ),
+                  extraResolutions: const {'540p': '540p'},
+                  extraBitrates: const [20000, 30000],
+                ),
         );
       },
     );
   }
 }
-
-Widget _select<T>(
-  BuildContext context, {
-  required String title,
-  required T value,
-  required Map<T, String> items,
-  required ValueChanged<T> onChanged,
-}) => Padding(
-  padding: const EdgeInsets.symmetric(vertical: 5),
-  child: DropdownButtonFormField<T>(
-    key: ValueKey((title, value)),
-    initialValue: items.containsKey(value) ? value : items.keys.first,
-    isExpanded: true,
-    decoration: InputDecoration(labelText: title),
-    items: items.entries
-        .map(
-          (e) => DropdownMenuItem<T>(
-            value: e.key,
-            child: Text(e.value, overflow: TextOverflow.ellipsis),
-          ),
-        )
-        .toList(),
-    onChanged: (v) {
-      if (v != null) onChanged(v);
-    },
-  ),
-);
 
 class _LiveText extends StatefulWidget {
   const _LiveText({

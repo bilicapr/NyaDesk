@@ -1,3 +1,4 @@
+import 'package:nyadesk_ui/navigation.dart' show DisplayInfo;
 import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'dart:async';
 
@@ -90,6 +91,16 @@ Future<NyaApp> start(WidgetTester tester, FakeNativePort port) async {
 }
 
 void main() {
+  testWidgets('shared display from app shell', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(375, 800);
+    addTearDown(tester.view.reset);
+    await start(tester, FakeNativePort());
+    await tester.tap(find.byKey(const ValueKey('nav-display')));
+    await tester.pumpAndSettle();
+    expect(find.byType(DisplayInfo), findsOneWidget);
+    expect(find.text('375 × 800 dp'), findsOneWidget);
+  });
   test('theme saves serialize and failed last request rolls back', () async {
     final port = FakeNativePort();
     final app = NyaApp(port: port);

@@ -38,3 +38,5 @@ apps/desktop/tmp/
 # Flutter-generated platform scaffolding
 apps/desktop/flutter/linux/flutter/ephemeral/
 apps/desktop/flutter/macos/Flutter/ephemeral/
+
+test/

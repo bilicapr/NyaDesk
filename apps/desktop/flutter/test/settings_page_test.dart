@@ -1,8 +1,12 @@
+import 'package:nyadesk_ui/navigation.dart' show DisplayInfo;
+import 'package:nyadesk_desktop/main.dart' show NyaDeskApp;
+import 'package:nyadesk_desktop/win/shell_window.dart';
 import 'package:nyadesk_ui/nyadesk_ui.dart';
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nyadesk_desktop/app/app_state.dart';
 import 'package:nyadesk_desktop/app/theme.dart';
@@ -74,6 +78,9 @@ Future<(_Daemon, AppController, _MemoryStore)> _pumpPage(
   final store = _MemoryStore();
   await tester.pumpWidget(
     MaterialApp(
+      locale: const Locale('zh', 'CN'),
+      supportedLocales: const [Locale('zh', 'CN')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: NyaTheme.build(),
       home: Scaffold(
         body: SettingsPage(
@@ -110,6 +117,31 @@ class _DelayedStore extends _MemoryStore {
 }
 
 void main() {
+  testWidgets('shared display from app shell', (tester) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 900);
+    addTearDown(tester.view.reset);
+    final controller = AppController.forTesting(_Daemon().connect);
+    final prefs = await DesktopPreferences.load(_MemoryStore());
+    try {
+      await tester.pumpWidget(
+        NyaDeskApp(
+          controller: controller,
+          window: const NoopShellWindow(),
+          prefs: prefs,
+        ),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('nav-display')));
+      await tester.pumpAndSettle();
+      expect(find.byType(DisplayInfo), findsOneWidget);
+      expect(find.text('1280 × 900 dp'), findsOneWidget);
+    } finally {
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+      prefs.dispose();
+    }
+  });
   test(
     'failed appearance is not replayed; latest successful mode survives restart',
     () async {

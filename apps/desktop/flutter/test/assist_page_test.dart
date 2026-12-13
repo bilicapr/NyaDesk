@@ -157,9 +157,10 @@ void main() {
   ) async {
     final h = await _pump(tester);
 
-    await tester.tap(find.text('仅临时验证码'));
+    // The page localises its pairing modes; the test harness runs in English.
+    await tester.tap(find.text('Temporary code only'));
     await _settle(tester);
-    await tester.tap(find.text('仅固定验证码').last);
+    await tester.tap(find.text('Fixed code only').last);
     await _settle(tester);
 
     expect(h.openedSettings, isTrue);

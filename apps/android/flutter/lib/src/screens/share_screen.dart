@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/devices.dart';
 
 import '../native/nya_app.dart';
 import '../strings.dart';
@@ -48,23 +49,7 @@ class _SharePageState extends State<SharePage> {
             NyaCard(
               title: t.text('deviceId'),
               icon: Icons.phonelink,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: SelectableText(
-                      app.deviceId.isEmpty ? '—' : app.deviceId,
-                      style: Theme.of(context).textTheme.titleLarge,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: t.text('copy'),
-                    onPressed: app.deviceId.isEmpty
-                        ? null
-                        : () => _copy(app.deviceId, t),
-                    icon: const Icon(Icons.copy),
-                  ),
-                ],
-              ),
+              child: DeviceIdentity(id: app.deviceId, strings: t),
             ),
             if (app.canShare)
               NyaCard(

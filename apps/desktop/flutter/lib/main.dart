@@ -7,7 +7,9 @@ import 'package:flutter/material.dart';
 
 import 'app/app_state.dart';
 import 'app/shell.dart';
-import 'app/theme.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:nyadesk_ui/design.dart' show NyaTheme;
+import 'package:nyadesk_ui/strings.dart';
 import 'win/shell_window.dart';
 import 'win/win32.dart';
 
@@ -91,8 +93,12 @@ class NyaDeskApp extends StatelessWidget {
       builder: (context, ui, child) => MaterialApp(
         title: 'NyaDesk',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData.light(useMaterial3: true),
-        darkTheme: NyaTheme.build(),
+        locale: NyaStrings.localeFor(ui.language),
+        localeListResolutionCallback: NyaStrings.resolveLocales,
+        supportedLocales: NyaStrings.supported,
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        theme: NyaTheme.create(Brightness.light),
+        darkTheme: NyaTheme.create(Brightness.dark),
         themeMode: appearanceMode(ui.appearance),
         home: child,
       ),

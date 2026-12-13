@@ -1,8 +1,9 @@
-
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/devices.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../app/app_state.dart';
 import '../app/theme.dart';
@@ -31,10 +32,12 @@ class AssistPage extends StatefulWidget {
 }
 
 class _AssistPageState extends State<AssistPage> {
+  NyaStrings get _strings => context.l10n;
   final _partner = TextEditingController();
   late final FavoriteStore _favorites;
   late final RecentStore _recentStore;
   String _connectStatus = '';
+  bool _connectFailed = false;
   bool _busy = false;
   bool _refreshing = false;
   int _spinTurns = 0;
@@ -71,7 +74,7 @@ class _AssistPageState extends State<AssistPage> {
   Future<void> _connect() async {
     final target = _partner.text.trim().toUpperCase();
     if (target.isEmpty) {
-      setState(() => _connectStatus = '请输入对方的设备 ID');
+      setState(() => _connectStatus = _strings.pick('Enter the peer device ID', '请输入对方的设备 ID', '請輸入對方的裝置 ID', '相手のデバイス ID を入力してください'));
       return;
     }
     // A saved favourite carries its code, which is what lets a connect skip the
@@ -86,7 +89,9 @@ class _AssistPageState extends State<AssistPage> {
     if (!mounted) return;
     setState(() {
       _busy = true;
-      _connectStatus = savedCode.isEmpty ? '正在连接…' : '正在用验证码直接连接…';
+      _connectStatus = savedCode.isEmpty
+          ? _strings.pick('Connecting…', '正在连接…', '正在連線…', '接続しています…')
+          : _strings.pick('Connecting directly with the saved code…', '正在用验证码直接连接…', '正在以驗證碼直接連線…', '保存済みのコードで直接接続しています…');
     });
     try {
       await widget.controller.connectTo(
@@ -98,13 +103,18 @@ class _AssistPageState extends State<AssistPage> {
       final recent = await _recentStore.add(target);
       if (!mounted) return;
       setState(() {
-        _connectStatus =
-            savedCode.isEmpty ? '已发送连接请求，等待对方同意' : '已验证码发起，等待对方建立通道';
+        _connectStatus = savedCode.isEmpty
+            ? _strings.pick('Request sent, waiting for approval', '已发送连接请求，等待对方同意', '已送出連線要求，等待對方同意', '接続要求を送信しました。承認を待っています')
+            : _strings.pick('Started with the saved code, waiting for the peer', '已验证码发起，等待对方建立通道', '已用驗證碼發起，等待對方建立通道', 'コードで開始しました。相手の準備を待っています');
         _recent = recent;
       });
     } on Object catch (error) {
       if (!mounted) return;
-      setState(() => _connectStatus = '连接失败：${describeDaemonError(error)}');
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Connection failed: ', '连接失败：', '連線失敗：', '接続に失敗しました: ') +
+            describeDaemonError(error);
+      });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -125,7 +135,10 @@ class _AssistPageState extends State<AssistPage> {
     if (!mounted) return;
     setState(() {
       _starred = {for (final device in next) device.id};
-      _connectStatus = wasSaved ? '已取消收藏 $id' : '已收藏 $id';
+      _connectFailed = false;
+      _connectStatus = wasSaved
+          ? _strings.pick('Removed $id from favourites', '已取消收藏 $id', '已取消收藏 $id', 'お気に入りから $id を削除しました')
+          : _strings.pick('Saved $id to favourites', '已收藏 $id', '已收藏 $id', 'お気に入りに $id を追加しました');
     });
   }
 
@@ -142,7 +155,7 @@ class _AssistPageState extends State<AssistPage> {
     final custom =
         '${widget.controller.deviceInfo['pairing_custom_code'] ?? ''}'.trim();
     if (mode != 'temporary' && custom.isEmpty) {
-      setState(() => _connectStatus = '请先填写自定义验证码');
+      setState(() => _connectStatus = _strings.pick('Set a custom code first', '请先填写自定义验证码', '請先填寫自訂驗證碼', '先にカスタムコードを設定してください'));
       widget.onOpenSettings?.call();
       return;
     }
@@ -150,7 +163,11 @@ class _AssistPageState extends State<AssistPage> {
       await widget.controller.updateSettings({'pairing_mode': mode});
     } on Object catch (error) {
       if (!mounted) return;
-      setState(() => _connectStatus = '验证方式未生效：${describeDaemonError(error)}');
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Pairing mode was not applied: ', '验证方式未生效：', '驗證方式未生效：', 'ペアリング方式を適用できませんでした: ') +
+            describeDaemonError(error);
+      });
     }
   }
 
@@ -166,7 +183,13 @@ class _AssistPageState extends State<AssistPage> {
       await widget.controller.refreshPairing();
     } on Object catch (error) {
       if (mounted) {
-        setState(() => _connectStatus = '刷新验证码失败：${describeDaemonError(error)}');
+        setState(
+          () {
+            _connectFailed = true;
+            _connectStatus = _strings.pick('Refreshing the code failed: ', '刷新验证码失败：', '重新整理驗證碼失敗：', 'コードの更新に失敗しました: ') +
+                describeDaemonError(error);
+          },
+        );
       }
     } finally {
       if (mounted) setState(() => _refreshing = false);
@@ -176,12 +199,24 @@ class _AssistPageState extends State<AssistPage> {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    final strings = NyaStrings(Localizations.localeOf(context));
+    final directory = DeviceDirectory([
+      for (final (index, id) in _recent.indexed)
+        DeviceEntry(
+          id: id,
+          // RecentStore keeps newest-first IDs, not timestamps.
+          lastUsed: _recent.length - index,
+          favorite: _starred.contains(id),
+          onPick: () => _partner.text = id,
+          onStar: () => _star(id),
+        ),
+    ]);
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('远程协助', style: context.nya.display),
+          Text(strings.text('remoteAssist'), style: context.nya.display),
           const SizedBox(height: 20),
           _ThisDeviceCard(
             controller: controller,
@@ -192,16 +227,43 @@ class _AssistPageState extends State<AssistPage> {
             turns: _spinTurns.toDouble(),
           ),
           const SizedBox(height: 16),
-          _PartnerCard(
-            controller: controller,
-            partner: _partner,
-            busy: _busy,
-            status: _connectStatus,
-            recent: _recent,
-            starred: _starred,
-            onConnect: _connect,
-            onStar: _star,
-            onClearRecent: _clearRecent,
+          _Card(
+            header: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(_strings.pick('Remote partner', '远控伙伴设备', '遠端控制夥伴裝置', 'リモートパートナー'), style: context.nya.cardTitle),
+                const SizedBox(height: 6),
+                Text(
+                  context.l10n.pick('Start a remote session with another device’s ID and code', '通过其他设备的【设备ID】及【设备验证码】启动远程控制', '透過其他裝置的【裝置ID】與【裝置驗證碼】啟動遠端控制', '他のデバイスの【デバイス ID】と【検証コード】で遠隔操作を開始します'),
+                  style: context.nya.label,
+                ),
+              ],
+            ),
+            child: AssistHome(
+              strings: strings,
+              target: _partner,
+              directory: directory,
+              label: _strings.pick('Partner device ID', '伙伴的设备ID', '夥伴的裝置ID', '相手のデバイス ID'),
+              hint: _strings.pick('Enter the device ID', '请输入设备ID', '請輸入裝置ID', 'デバイス ID を入力'),
+              idOnly: true,
+              enabled: controller.online,
+              busy: _busy,
+              onConnect: _connect,
+              onClearRecent: _clearRecent,
+              feedback: _connectStatus.isEmpty
+                  ? null
+                  : Padding(
+                      padding: const EdgeInsets.only(top: 8),
+                      child: Text(
+                        _connectStatus,
+                        style: context.nya.label.copyWith(
+                          color: _connectFailed
+                              ? context.nya.danger
+                              : context.nya.textSoft,
+                        ),
+                      ),
+                    ),
+            ),
           ),
         ],
       ),
@@ -226,11 +288,6 @@ class _ThisDeviceCard extends StatelessWidget {
   final double turns;
   final VoidCallback? onOpenSettings;
 
-  static const List<(String, String)> _modes = [
-    ('temporary', '仅临时验证码'),
-    ('custom', '仅固定验证码'),
-    ('both', '临时 + 固定验证码'),
-  ];
 
   @override
   Widget build(BuildContext context) {
@@ -238,19 +295,29 @@ class _ThisDeviceCard extends StatelessWidget {
     final code = '${info['code'] ?? info['pairing_code'] ?? ''}'.trim();
     final allow = info['allow_connections'] != false;
     final rawMode = '${info['pairing_mode'] ?? ''}'.trim();
-    final mode =
-        _modes.any((item) => item.$1 == rawMode) ? rawMode : 'temporary';
+    final t = context.l10n;
+    final modes = <(String, String)>[
+      ('temporary', t.pick('Temporary code only', '仅临时验证码', '僅臨時驗證碼', '一時コードのみ')),
+      ('custom', t.pick('Fixed code only', '仅固定验证码', '僅固定驗證碼', '固定コードのみ')),
+      ('both', t.pick('Temporary and fixed', '临时 + 固定验证码', '臨時 + 固定驗證碼', '一時 + 固定')),
+    ];
+    final mode = modes.any((item) => item.$1 == rawMode)
+        ? rawMode
+        : 'temporary';
     final hint = switch (mode) {
-      'custom' => '固定验证码，可在设置中修改',
-      'both' => '临时验证码自动刷新，固定验证码在设置中管理',
-      _ => '连接信令服务器后自动生成验证码',
+      'custom' => t.pick('Fixed code, editable in settings', '固定验证码，可在设置中修改', '固定驗證碼，可在設定中修改', '固定コード。設定で変更できます'),
+      'both' => t.pick('The temporary code refreshes itself; the fixed code lives in settings', '临时验证码自动刷新，固定验证码在设置中管理', '臨時驗證碼會自動更新，固定驗證碼於設定中管理', '一時コードは自動更新、固定コードは設定で管理します'),
+      _ => t.pick('A code is generated once the signalling server is connected', '连接信令服务器后自动生成验证码', '連線信令伺服器後自動產生驗證碼', 'シグナリングサーバー接続後にコードを生成します'),
     };
     return _Card(
       header: Row(
         children: [
-          Text('本设备', style: context.nya.cardTitle),
+          Text(context.l10n.pick('This device', '本设备', '本裝置', 'このデバイス'), style: context.nya.cardTitle),
           const Spacer(),
-          Text('允许他人远程协助', style: context.nya.body.copyWith(fontSize: 12.5)),
+          Text(
+            context.l10n.pick('Allow others to assist remotely', '允许他人远程协助', '允許他人遠端協助', '他のユーザーの遠隔支援を許可'),
+            style: context.nya.body.copyWith(fontSize: 12.5),
+          ),
           const SizedBox(width: 8),
           Transform.scale(
             scale: 0.82,
@@ -274,7 +341,7 @@ class _ThisDeviceCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('本设备ID', style: context.nya.label),
+                    Text(context.l10n.pick('This device ID', '本设备ID', '本裝置ID', 'このデバイスの ID'), style: context.nya.label),
                     const SizedBox(height: 10),
                     SelectableText(
                       controller.deviceId,
@@ -288,13 +355,18 @@ class _ThisDeviceCard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        Text('验证方式：', style: context.nya.label),
-                        const SizedBox(width: 6),
+                        Text(
+                          context.l10n.pick('Pairing mode: ', '验证方式：', '驗證方式：', 'ペアリング方式: '),
+                          style: context.nya.label,
+                        ),
                         _InlineDropdown(
                           value: mode,
-                          items: _modes,
+                          items: modes,
                           onChanged: onModeChanged,
                         ),
                       ],
@@ -303,12 +375,12 @@ class _ThisDeviceCard extends StatelessWidget {
                     Row(
                       children: [
                         Text(
-                          code.isEmpty ? '获取中…' : code,
+                          code.isEmpty ? context.l10n.pick('Fetching…', '获取中…', '取得中…', '取得しています…') : code,
                           style: context.nya.code.copyWith(fontSize: 18),
                         ),
                         const SizedBox(width: 6),
                         Tooltip(
-                          message: '刷新验证码',
+                          message: context.l10n.pick('Refresh code', '刷新验证码', '重新整理驗證碼', 'コードを更新'),
                           child: IconButton(
                             onPressed: refreshing ? null : onRefresh,
                             iconSize: 16,
@@ -334,13 +406,13 @@ class _ThisDeviceCard extends StatelessWidget {
                 children: [
                   _IconAction(
                     icon: Icons.settings_outlined,
-                    tooltip: '连接设置',
+                    tooltip: context.l10n.pick('Connection settings', '连接设置', '連線設定', '接続設定'),
                     onTap: onOpenSettings,
                   ),
                   const SizedBox(height: 8),
                   OutlinedButton(
                     onPressed: () => _copyShare(context, controller.deviceId),
-                    child: const Text('复制并分享'),
+                    child: Text(context.l10n.pick('Copy and share', '复制并分享', '複製並分享', 'コピーして共有')),
                   ),
                 ],
               ),
@@ -354,188 +426,11 @@ class _ThisDeviceCard extends StatelessWidget {
   void _copyShare(BuildContext context, String deviceId) {
     Clipboard.setData(ClipboardData(text: deviceId));
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      const SnackBar(content: Text('设备 ID 已复制'), duration: Duration(seconds: 2)),
-    );
-  }
-}
-
-class _PartnerCard extends StatelessWidget {
-  const _PartnerCard({
-    required this.controller,
-    required this.partner,
-    required this.busy,
-    required this.status,
-    required this.recent,
-    required this.starred,
-    required this.onConnect,
-    required this.onStar,
-    required this.onClearRecent,
-  });
-
-  final AppController controller;
-  final TextEditingController partner;
-  final bool busy;
-  final String status;
-  final List<String> recent;
-  final Set<String> starred;
-  final Future<void> Function() onConnect;
-  final Future<void> Function(String id) onStar;
-  final Future<void> Function() onClearRecent;
-
-  @override
-  Widget build(BuildContext context) {
-    return _Card(
-      header: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('远控伙伴设备', style: context.nya.cardTitle),
-          const SizedBox(height: 6),
-          Text('通过其他设备的【设备ID】及【设备验证码】启动远程控制',
-              style: context.nya.label),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('伙伴的设备ID', style: context.nya.label),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              SizedBox(
-                width: 184,
-                height: 34,
-                child: TextField(
-                  controller: partner,
-                  textCapitalization: TextCapitalization.characters,
-                  style: context.nya.body.copyWith(fontSize: 13),
-                  decoration: const InputDecoration(
-                    hintText: '请输入设备ID',
-                    isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                  ),
-                  onSubmitted: (_) => onConnect(),
-                ),
-              ),
-              const SizedBox(width: 12),
-              SizedBox(
-                width: 130,
-                height: 34,
-                child: OutlinedButton(
-                  onPressed: busy || !controller.online ? null : onConnect,
-                  style: OutlinedButton.styleFrom(
-                    foregroundColor:
-                        controller.online ? context.nya.accent : context.nya.textMuted,
-                    side: BorderSide(
-                        color: controller.online
-                            ? context.nya.accent.withValues(alpha: 0.55)
-                            : context.nya.borderStrong),
-                    minimumSize: const Size(130, 34),
-                    padding: EdgeInsets.zero,
-                  ),
-                  child: Text(busy ? '取消' : '连接'),
-                ),
-              ),
-              const Spacer(),
-            ],
-          ),
-          if (status.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              status,
-              style: context.nya.label.copyWith(
-                color: status.startsWith('连接失败')
-                    ? context.nya.danger
-                    : context.nya.textSoft,
-              ),
-            ),
-          ],
-          const SizedBox(height: 18),
-          Divider(height: 1, color: context.nya.border),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Text('最近连接', style: context.nya.label),
-              const Spacer(),
-              TextButton(
-                onPressed: recent.isEmpty ? null : onClearRecent,
-                child: const Text('清除记录'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          if (recent.isEmpty)
-            Text('暂无最近连接', style: context.nya.label)
-          else
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final id in recent)
-                  _RecentChip(
-                    label: id,
-                    starred: starred.contains(id),
-                    onStar: () => onStar(id),
-                    onPick: () => partner.text = id,
-                  ),
-              ],
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _RecentChip extends StatelessWidget {
-  const _RecentChip({
-    required this.label,
-    required this.starred,
-    required this.onStar,
-    required this.onPick,
-  });
-
-  final String label;
-  final bool starred;
-  final VoidCallback onStar;
-  final VoidCallback onPick;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-      decoration: BoxDecoration(
-        color: context.nya.surfaceHover,
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: context.nya.border),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          InkWell(
-            onTap: onStar,
-            borderRadius: BorderRadius.circular(4),
-            child: Tooltip(
-              message: starred ? '取消收藏' : '收藏此设备',
-              child: Padding(
-                padding: const EdgeInsets.all(3),
-                child: Icon(
-                  starred ? Icons.star_rounded : Icons.star_border_rounded,
-                  size: 14,
-                  color: starred ? context.nya.warning : context.nya.textMuted,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 3),
-          InkWell(
-            onTap: onPick,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-              child: Text(label, style: context.nya.code.copyWith(fontSize: 12.5)),
-            ),
-          ),
-          const SizedBox(width: 6),
-        ],
+      SnackBar(
+        content: Text(
+          context.l10n.pick('Device ID copied', '设备 ID 已复制', '裝置 ID 已複製', 'デバイス ID をコピーしました'),
+        ),
+        duration: const Duration(seconds: 2),
       ),
     );
   }
@@ -593,8 +488,11 @@ class _InlineDropdown extends StatelessWidget {
         value: value,
         isDense: true,
         dropdownColor: context.nya.surface,
-        icon: Icon(Icons.keyboard_arrow_down_rounded,
-            size: 16, color: context.nya.textMuted),
+        icon: Icon(
+          Icons.keyboard_arrow_down_rounded,
+          size: 16,
+          color: context.nya.textMuted,
+        ),
         style: context.nya.body.copyWith(fontSize: 12.5),
         items: [
           for (final (key, label) in items)
@@ -609,11 +507,7 @@ class _InlineDropdown extends StatelessWidget {
 }
 
 class _IconAction extends StatelessWidget {
-  const _IconAction({
-    required this.icon,
-    required this.tooltip,
-    this.onTap,
-  });
+  const _IconAction({required this.icon, required this.tooltip, this.onTap});
 
   final IconData icon;
   final String tooltip;

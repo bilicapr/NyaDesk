@@ -2,9 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/session.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../native/nya_app.dart';
-import '../strings.dart';
 import 'session/remote_viewport.dart';
 import 'session/session_controls.dart';
 import 'session/session_display.dart';
@@ -351,7 +352,8 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     listenable: app,
     builder: (context, _) {
       final t = NyaStrings(Localizations.localeOf(context));
-      final stage = SessionStage.of(app);
+      final connection = mobileSessionState(app);
+      final stage = connection.stage;
       final controller = app.controller;
       final label = controller['label']?.toString().trim() ?? '';
       final deviceId = controller['deviceId']?.toString().trim() ?? '';
@@ -375,37 +377,32 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                 builder: (context, bounds) {
                   final showChrome = app.canView && !app.inPip;
                   final showStatus = !app.inPip && !_immersive;
-                  return Stack(
+                  return SessionLayout(
                     key: const ValueKey('remote-canvas'),
-                    fit: StackFit.expand,
-                    children: [
-                      if (app.canView)
-                        RemoteViewport(
-                          key: ValueKey(app.sessionId),
-                          isIOS: app.isIOS,
-                          sessionId: app.sessionId,
-                        ),
-                      if (!stage.showingVideo)
-                        SessionConnectionNotice(
-                          stage: stage,
-                          app: app,
-                          onExit: _exit,
-                        ),
-                      if (!app.inPip)
-                        Positioned(
-                          top: 0,
-                          left: 0,
-                          right: 0,
-                          child: Column(
+                    viewport: app.canView
+                        ? RemoteViewport(
+                            key: ValueKey(app.sessionId),
+                            isIOS: app.isIOS,
+                            sessionId: app.sessionId,
+                          )
+                        : null,
+                    notice: stage.showingVideo
+                        ? null
+                        : SessionConnectionNotice(
+                            stage: stage,
+                            app: app,
+                            onExit: _exit,
+                          ),
+                    toolbar: app.inPip
+                        ? null
+                        : Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               if (showStatus)
                                 SessionStatusBar(
                                   device: device,
                                   stage: stage,
-                                  latency: app.connected
-                                      ? sessionMetric(controller['rtt'])
-                                      : null,
+                                  latency: connection.measuredLatency,
                                   onExit: _exit,
                                   onDetails: () {
                                     _restartHideTimer();
@@ -422,7 +419,7 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                 ),
                             ],
                           ),
-                        ),
+                    overlays: [
                       if (showChrome && app.fileTransfer != null)
                         Positioned(
                           left: 12,

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/devices.dart';
+import 'package:nyadesk_ui/strings.dart';
 
 import '../app/app_state.dart';
 import '../app/theme.dart';
@@ -19,6 +21,8 @@ class _FavoritesPageState extends State<FavoritesPage> {
   final _store = FavoriteStore();
   List<FavoriteDevice> _devices = const [];
   String _status = '';
+  bool _failed = false;
+  NyaStrings get _strings => context.l10n;
   bool _busy = false;
 
   @override
@@ -61,7 +65,8 @@ class _FavoritesPageState extends State<FavoritesPage> {
   Future<void> _connect(FavoriteDevice device) async {
     setState(() {
       _busy = true;
-      _status = '正在连接 ${device.id}…';
+      _failed = false;
+      _status = _strings.pick('Connecting to ${device.id}…', '正在连接 ${device.id}…', '正在連線 ${device.id}…', '${device.id} に接続しています…');
     });
     try {
       await widget.controller.connectTo(
@@ -71,10 +76,14 @@ class _FavoritesPageState extends State<FavoritesPage> {
         pairingCode: device.code,
       );
       if (!mounted) return;
-      setState(() => _status = '已向 ${device.id} 发起连接');
+      setState(() => _status = _strings.pick('Connection requested for ${device.id}', '已向 ${device.id} 发起连接', '已向 ${device.id} 發起連線', '${device.id} に接続を要求しました'));
     } on Object catch (error) {
       if (!mounted) return;
-      setState(() => _status = '连接失败：${describeDaemonError(error)}');
+      setState(() {
+        _failed = true;
+        _status = _strings.pick('Connection failed: ', '连接失败：', '連線失敗：', '接続に失敗しました: ') +
+            describeDaemonError(error);
+      });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -82,6 +91,22 @@ class _FavoritesPageState extends State<FavoritesPage> {
 
   @override
   Widget build(BuildContext context) {
+    final strings = NyaStrings(Localizations.localeOf(context));
+    final directory = DeviceDirectory([
+      for (final device in _devices)
+        DeviceEntry(
+          id: device.id,
+          label: device.label,
+          favorite: true,
+          details: device.code.isEmpty
+              ? strings.pick('No code saved', '未保存验证码', '未儲存驗證碼', 'コード未保存')
+              : strings.pick('Code saved', '已保存验证码', '已儲存驗證碼', 'コード保存済み'),
+          connect: true,
+          onPick: _busy ? null : () => _connect(device),
+          onEdit: () => _edit(device),
+          onRemove: () => _remove(device),
+        ),
+    ]);
     return Padding(
       padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
       child: Column(
@@ -89,36 +114,29 @@ class _FavoritesPageState extends State<FavoritesPage> {
         children: [
           Row(
             children: [
-              Text('收藏设备', style: context.nya.display),
+              Text(strings.text('favorites'), style: context.nya.display),
               const Spacer(),
               OutlinedButton(
                 onPressed: () => _edit(),
-                child: const Text('添加收藏设备'),
+                child: Text(strings.text('addFavorite')),
               ),
             ],
           ),
           const SizedBox(height: 20),
           Expanded(
-            child: _devices.isEmpty
-                ? _EmptyState()
-                : ListView.separated(
-                    itemCount: _devices.length,
-                    separatorBuilder: (_, _) => const SizedBox(height: 10),
-                    itemBuilder: (_, index) => _FavoriteRow(
-                      device: _devices[index],
-                      busy: _busy,
-                      onConnect: () => _connect(_devices[index]),
-                      onEdit: () => _edit(_devices[index]),
-                      onRemove: () => _remove(_devices[index]),
-                    ),
-                  ),
+            child: DeviceList(
+              items: directory.visible(favorites: true, byTime: false),
+              strings: strings,
+              scrollable: true,
+              empty: _EmptyState(),
+            ),
           ),
           if (_status.isNotEmpty) ...[
             const SizedBox(height: 10),
             Text(
               _status,
               style: context.nya.label.copyWith(
-                color: _status.startsWith('连接失败')
+                color: _failed
                     ? context.nya.danger
                     : context.nya.textSoft,
               ),
@@ -145,80 +163,15 @@ class _EmptyState extends StatelessWidget {
         children: [
           Icon(Icons.star_border, size: 34, color: context.nya.textMuted),
           const SizedBox(height: 12),
-          Text('暂无收藏设备', style: context.nya.cardTitle),
+          Text(
+            context.l10n.pick('No favourite devices yet', '暂无收藏设备', '尚無收藏裝置', 'お気に入りのデバイスはまだありません'),
+            style: context.nya.cardTitle,
+          ),
           const SizedBox(height: 6),
           Text(
-            '点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏',
+            context.l10n.pick('Tap “Add favourite” in the top right, or star a recent connection under Assist', '点击右上角「添加收藏设备」，或在「开始协助」的最近连接中点亮星标收藏', '點擊右上角「新增收藏裝置」，或在「開始協助」的最近連線中點亮星號收藏', '右上の「お気に入りを追加」、またはアシストの最近の接続の星をタップします'),
             style: context.nya.label,
             textAlign: TextAlign.center,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _FavoriteRow extends StatelessWidget {
-  const _FavoriteRow({
-    required this.device,
-    required this.busy,
-    required this.onConnect,
-    required this.onEdit,
-    required this.onRemove,
-  });
-
-  final FavoriteDevice device;
-  final bool busy;
-  final VoidCallback onConnect;
-  final VoidCallback onEdit;
-  final VoidCallback onRemove;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-      decoration: BoxDecoration(
-        color: context.nya.surface,
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: context.nya.border),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(device.label, style: context.nya.body),
-                const SizedBox(height: 4),
-                Text(
-                  device.code.isEmpty
-                      ? '${device.id} · 未保存验证码'
-                      : '${device.id} · 已保存验证码',
-                  style: context.nya.label,
-                ),
-              ],
-            ),
-          ),
-          OutlinedButton(
-            onPressed: busy ? null : onConnect,
-            child: const Text('连接'),
-          ),
-          const SizedBox(width: 8),
-          PopupMenuButton<String>(
-            tooltip: '更多操作',
-            color: context.nya.surfaceRaised,
-            onSelected: (value) {
-              if (value == 'edit') onEdit();
-              if (value == 'remove') onRemove();
-            },
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'edit', child: Text('编辑收藏设备')),
-              PopupMenuItem(value: 'remove', child: Text('取消收藏')),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.all(6),
-              child: Icon(Icons.more_horiz, size: 18, color: context.nya.textMuted),
-            ),
           ),
         ],
       ),
@@ -253,16 +206,16 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
     final id = _id.text.trim().toUpperCase();
     final code = _code.text.trim();
     if (!isDeviceId(id)) {
-      setState(() => _error = '请输入 9 位设备ID');
+      setState(() => _error = context.l10n.pick('Enter the 9-character device ID', '请输入 9 位设备ID', '請輸入 9 位裝置ID', '9 桁のデバイス ID を入力してください'));
       return;
     }
     if (code.isNotEmpty && !isPairingCode(code)) {
-      setState(() => _error = '设备验证码需要 6 位字母或数字');
+      setState(() => _error = context.l10n.pick('The code must be 6 letters or digits', '设备验证码需要 6 位字母或数字', '裝置驗證碼需為 6 位英數字', 'コードは英数字 6 桁です'));
       return;
     }
-    Navigator.of(context).pop(
-      FavoriteDevice(id: id, alias: _alias.text.trim(), code: code),
-    );
+    Navigator.of(
+      context,
+    ).pop(FavoriteDevice(id: id, alias: _alias.text.trim(), code: code));
   }
 
   @override
@@ -270,38 +223,57 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
     final editing = widget.device != null;
     return AlertDialog(
       backgroundColor: context.nya.surfaceRaised,
-      title: Text(editing ? '编辑收藏设备' : '添加收藏设备', style: context.nya.cardTitle),
+      title: Text(
+        editing
+            ? context.l10n.pick('Edit favourite', '编辑收藏设备', '編輯收藏裝置', 'お気に入りを編集')
+            : context.l10n.pick('Add favourite', '添加收藏设备', '新增收藏裝置', 'お気に入りを追加'),
+        style: context.nya.cardTitle,
+      ),
       content: SizedBox(
         width: 380,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Text('设备ID', style: context.nya.label),
+            Text(context.l10n.pick('Device ID', '设备ID', '裝置ID', 'デバイス ID'), style: context.nya.label),
             const SizedBox(height: 6),
             TextField(
               controller: _id,
-              decoration: const InputDecoration(hintText: '请输入 9 位设备ID'),
+              decoration: InputDecoration(
+                hintText: context.l10n.pick('Enter the 9-character device ID', '请输入 9 位设备ID', '請輸入 9 位裝置ID', '9 桁のデバイス ID を入力'),
+              ),
               textCapitalization: TextCapitalization.characters,
             ),
             const SizedBox(height: 14),
-            Text('备注名称（选填）', style: context.nya.label),
+            Text(
+              context.l10n.pick('Note name (optional)', '备注名称（选填）', '備註名稱（選填）', 'メモ名（任意）'),
+              style: context.nya.label,
+            ),
             const SizedBox(height: 6),
             TextField(
               controller: _alias,
-              decoration: const InputDecoration(hintText: '留空则直接显示设备ID'),
+              decoration: InputDecoration(
+                hintText: context.l10n.pick('Leave empty to show the device ID', '留空则直接显示设备ID', '留空則直接顯示裝置ID', '空欄ならデバイス ID を表示'),
+              ),
             ),
             const SizedBox(height: 14),
-            Text('设备验证码（选填，填写后可一键免确认直连）', style: context.nya.label),
+            Text(
+              context.l10n.pick('Device code (optional, enables one-tap connect)', '设备验证码（选填，填写后可一键免确认直连）', '裝置驗證碼（選填，填寫後可一鍵免確認直連）', 'デバイスコード（任意・入力すると 1 タップ接続）'),
+              style: context.nya.label,
+            ),
             const SizedBox(height: 6),
             TextField(
               controller: _code,
-              decoration: const InputDecoration(hintText: '6 位设备验证码（选填）'),
+              decoration: InputDecoration(
+                hintText: context.l10n.pick('6-character device code (optional)', '6 位设备验证码（选填）', '6 位裝置驗證碼（選填）', 'デバイスコード 6 桁（任意）'),
+              ),
             ),
             if (_error != null) ...[
               const SizedBox(height: 10),
-              Text(_error!,
-                  style: context.nya.label.copyWith(color: context.nya.danger)),
+              Text(
+                _error!,
+                style: context.nya.label.copyWith(color: context.nya.danger),
+              ),
             ],
           ],
         ),
@@ -309,9 +281,12 @@ class _FavoriteDialogState extends State<_FavoriteDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
+          child: Text(context.l10n.pick('Cancel', '取消', '取消', 'キャンセル')),
         ),
-        FilledButton(onPressed: _submit, child: const Text('保存')),
+        FilledButton(
+          onPressed: _submit,
+          child: Text(context.l10n.pick('Save', '保存', '儲存', '保存')),
+        ),
       ],
     );
   }

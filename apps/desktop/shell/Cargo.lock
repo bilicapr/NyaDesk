@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "nyadesk-shell"
-version = "0.2.94"
+version = "0.2.96"
 dependencies = [
  "glib",
  "gtk",

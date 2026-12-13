@@ -1,8 +1,8 @@
-import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-
+import 'package:nyadesk_ui/settings.dart';
+import 'package:nyadesk_ui/strings.dart';
 import '../app/app_state.dart';
 import '../app/theme.dart';
 import '../data/favorites.dart' show isPairingCode;
@@ -14,7 +14,11 @@ import '../data/ui_settings.dart';
 /// settings.update (then are re-read from device.info), client-only values go
 /// to [UiSettingsStore]. There is no save button to forget to press.
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.controller, required this.prefs});
+  const SettingsPage({
+    super.key,
+    required this.controller,
+    required this.prefs,
+  });
 
   final AppController controller;
 
@@ -25,55 +29,15 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
-  static const _tabs = ['常规', '安全', '画质', '网络'];
-
-  static const List<(String, String)> _resolutions = [
-    ('auto', '智能（自动）'),
-    ('native', '跟随屏幕'),
-    ('2160p', '4K · 3840×2160'),
-    ('1440p', '2K · 2560×1440'),
-    ('1080p', '1080P'),
-    ('720p', '720P'),
-  ];
-
-  static const List<(String, String)> _codecs = [
-    ('h264', 'H.264'),
-    ('hevc', 'H.265'),
-  ];
-
-  static const List<(String, String)> _fpsRates = [
-    ('240', '240 fps'),
-    ('180', '180 fps'),
-    ('165', '165 fps'),
-    ('144', '144 fps'),
-    ('120', '120 fps'),
-    ('90', '90 fps'),
-    ('60', '60 fps'),
-    ('30', '30 fps'),
-  ];
-
-  static const List<(String, String)> _bitrates = [
-    ('4', '4 Mbps'),
-    ('8', '8 Mbps'),
-    ('14', '14 Mbps'),
-    ('24', '24 Mbps'),
-  ];
-
-  static const List<(String, String)> _pairingModes = [
-    ('temporary', '仅临时验证码'),
-    ('custom', '仅固定验证码'),
-    ('both', '临时 + 固定验证码'),
-  ];
-
-  int _tab = 0;
+  NyaStrings get _strings => NyaStrings(Localizations.localeOf(context));
   UiSettings get _ui => widget.prefs.value;
   void _onUi() => setState(() {});
 
   // Daemon-owned mirrors, kept in step with device.info.
   String _resolution = 'auto';
   String _codec = 'h264';
-  String _fps = '60';
-  String _bitrate = '8';
+  int _fps = 60;
+  int _bitrateKbps = 8000;
   bool _allowRemote = true;
   bool _allowControl = true;
   bool _allowInsecureHttp = false;
@@ -96,7 +60,6 @@ class _SettingsPageState extends State<SettingsPage> {
     _stun = TextEditingController(text: _stunText(info['stun']));
     _syncFromDaemon(info);
     widget.controller.addListener(_onController);
-
   }
 
   @override
@@ -131,9 +94,9 @@ class _SettingsPageState extends State<SettingsPage> {
     final codec = info['codec'];
     if (codec is String && codec.isNotEmpty) _codec = codec;
     final fps = info['fps'];
-    if (fps is num) _fps = '${fps.round()}';
+    if (fps is num) _fps = fps.round();
     final bitrate = info['bitrate_kbps'];
-    if (bitrate is num) _bitrate = '${(bitrate / 1000).round()}';
+    if (bitrate is num) _bitrateKbps = bitrate.round();
     _allowRemote = info['allow_connections'] != false;
     _allowControl = info['allow_control'] != false;
     _allowInsecureHttp = info['allow_insecure_http'] == true;
@@ -160,7 +123,11 @@ class _SettingsPageState extends State<SettingsPage> {
     } on Object catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(content: Text('设置未生效：${describeDaemonError(error)}')),
+        SnackBar(
+          content: Text(
+            '${_strings.settingsText("Settings not applied: ", "设置未生效：", "設定未生效：", "設定を適用できませんでした：")}${describeDaemonError(error)}',
+          ),
+        ),
       );
     }
   }
@@ -171,7 +138,16 @@ class _SettingsPageState extends State<SettingsPage> {
     } on Object {
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        const SnackBar(content: Text('本地设置未能写入磁盘')),
+        SnackBar(
+          content: Text(
+            _strings.settingsText(
+              'Could not save local settings to disk',
+              '本地设置未能写入磁盘',
+              '無法將本機設定寫入磁碟',
+              'ローカル設定を保存できませんでした',
+            ),
+          ),
+        ),
       );
     }
   }
@@ -188,326 +164,327 @@ class _SettingsPageState extends State<SettingsPage> {
     final value = await showDialog<String>(
       context: context,
       builder: (_) => _TextPromptDialog(
-        title: '修改自定义验证码',
-        hint: '6 位字母或数字，区分大小写',
+        title: _strings.settingsText(
+          'Edit custom pairing code',
+          '修改自定义验证码',
+          '修改自訂驗證碼',
+          'カスタムコードを変更',
+        ),
+        hint: _strings.text('customCodeHint'),
         initial: _customCode,
         maxLength: 6,
         validator: isPairingCode,
-        invalidMessage: '需要 6 位字母或数字',
+        invalidMessage: _strings.settingsText(
+          'Enter six letters or digits',
+          '需要 6 位字母或数字',
+          '請輸入 6 位英文字母或數字',
+          '半角英数字6桁で入力してください',
+        ),
       ),
     );
     if (value == null || !mounted) return;
-    await _apply({
-      'pairing_custom_code': value,
-      'pairing_mode': ?mode,
-    });
+    await _apply({'pairing_custom_code': value, 'pairing_mode': ?mode});
   }
 
   Future<void> _editCaptureDir() async {
     final value = await showDialog<String>(
       context: context,
       builder: (_) => _TextPromptDialog(
-        title: '截图与文件存储路径',
-        hint: '例如 C:\\Users\\Public\\Pictures',
+        title: _strings.settingsText(
+          'Screenshot and file folder',
+          '截图与文件存储路径',
+          '螢幕擷取與檔案儲存路徑',
+          'スクリーンショットとファイルの保存先',
+        ),
+        hint: r'C:\Users\Public\Pictures',
         initial: _ui.captureDir,
         maxLength: 240,
         validator: (text) => text.trim().isNotEmpty,
-        invalidMessage: '路径不能为空',
+        invalidMessage: _strings.settingsText(
+          'Enter a folder path',
+          '路径不能为空',
+          '路徑不可留空',
+          '保存先を入力してください',
+        ),
       ),
     );
     if (value == null || !mounted) return;
-    await _applyUi((ui)=>ui.copyWith(captureDir: value));
+    await _applyUi((ui) => ui.copyWith(captureDir: value));
   }
 
   void _queueNetworkWrite() {
     _networkTimer?.cancel();
     _networkTimer = Timer(const Duration(milliseconds: 700), () {
       if (!mounted) return;
-      unawaited(_apply({
-        'server_url': _server.text.trim(),
-        'stun': splitStunServers(_stun.text),
-      }));
+      unawaited(
+        _apply({
+          'server_url': _server.text.trim(),
+          'stun': splitStunServers(_stun.text),
+        }),
+      );
     });
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(28, 22, 28, 26),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text('设置', style: context.nya.display),
-          const SizedBox(height: 16),
-          _TabStrip(
-            tabs: _tabs,
-            index: _tab,
-            onSelect: (index) => setState(() => _tab = index),
-          ),
-          const SizedBox(height: 18),
-          Expanded(
-            child: SingleChildScrollView(
-              key: ValueKey(_tab),
-              child: switch (_tab) {
-                0 => _generalTab(),
-                1 => _securityTab(),
-                2 => _qualityTab(),
-                _ => _networkTab(),
-              },
+  Widget build(BuildContext context) => SharedSettingsPage(
+    embedded: true,
+    locale: _strings.locale,
+    language: (
+      value: _ui.language,
+      change: (v) => _applyUi((ui) => ui.copyWith(language: v)),
+    ),
+    theme: (
+      value: _ui.appearance,
+      change: (v) => _applyUi((ui) => ui.copyWith(appearance: v)),
+    ),
+    insecureHttp: (
+      value: _allowInsecureHttp,
+      change: (v) {
+        setState(() => _allowInsecureHttp = v);
+        unawaited(_apply({'allow_insecure_http': v}));
+      },
+    ),
+    host: HostSettings(
+      control: (
+        value: _allowControl,
+        change: (v) {
+          setState(() => _allowControl = v);
+          unawaited(_apply({'allow_control': v}));
+        },
+      ),
+      pairing: (value: _pairingMode, change: _setPairingMode),
+      bothCodes: true,
+      resolution: (
+        value: _resolution,
+        change: (v) {
+          setState(() => _resolution = v);
+          unawaited(_apply({'resolution': v}));
+        },
+      ),
+      codec: (
+        value: _codec,
+        change: (v) {
+          setState(() => _codec = v);
+          unawaited(_apply({'codec': v}));
+        },
+      ),
+      fps: (
+        value: _fps,
+        change: (v) {
+          setState(() => _fps = v);
+          unawaited(_apply({'fps': v}));
+        },
+      ),
+      bitrateKbps: (
+        value: _bitrateKbps,
+        change: (v) {
+          setState(() => _bitrateKbps = v);
+          unawaited(_apply({'bitrate_kbps': v}));
+        },
+      ),
+      extraResolutions: const {
+        '2160p': '4K · 3840×2160',
+        '1440p': '2K · 2560×1440',
+      },
+      extraRates: const [165, 180, 240],
+      extraBitrates: const [24000],
+    ),
+    generalExtras: [
+      const SizedBox(height: 14),
+      _SettingsGroup(
+        rows: [
+          _SettingRow(
+            icon: Icons.monitor_outlined,
+            title: _strings.settingsText(
+              'Start at login',
+              '开机自动启动',
+              '開機自動啟動',
+              'ログイン時に起動',
+            ),
+            trailing: _switch(
+              value: _ui.autoStart,
+              onChanged: (value) =>
+                  _applyUi((ui) => ui.copyWith(autoStart: value)),
             ),
           ),
         ],
       ),
-    );
-  }
-
-  Widget _generalTab() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.language_rounded,
-            title: '界面语言',
-            trailing: _dropdown(
-              value: const [
-                ('system', '跟随系统'),
-                ('zh', '简体中文'),
-                ('en', 'English'),
-              ],
-              actual: _ui.language,
-              onChanged: (value) => _applyUi((ui) => ui.copyWith(language: value)),
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.brightness_6_outlined,
-            title: '外观',
-            trailing: AppearancePicker(
-              locale: const Locale('zh', 'CN'),
-              value: _ui.appearance,
-              onChanged: (value) => _applyUi((ui) => ui.copyWith(appearance: value)),
-            ),
-          ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.monitor_outlined,
-            title: '开机自动启动',
-            trailing: _switch(
-              value: _ui.autoStart,
-              onChanged: (value) => _applyUi((ui)=>ui.copyWith(autoStart: value)),
-            ),
-          ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
+      const SizedBox(height: 14),
+      _SettingsGroup(
+        rows: [
           _SettingRow(
             icon: Icons.desktop_windows_outlined,
-            title: '防止电脑休眠',
-            subtitle: '休眠将导致电脑无法远程控制（强烈推荐开启）',
+            title: _strings.settingsText(
+              'Prevent sleep',
+              '防止电脑休眠',
+              '防止電腦休眠',
+              'スリープを防ぐ',
+            ),
+            subtitle: _strings.settingsText(
+              'Sleeping computers cannot be controlled remotely. We recommend keeping this on.',
+              '休眠将导致电脑无法远程控制（强烈推荐开启）',
+              '電腦休眠時無法遠端控制，建議開啟。',
+              'スリープ中は遠隔操作できないため、オンをお勧めします。',
+            ),
             trailing: _switch(
               value: _ui.preventSleep,
-              onChanged: (value) => _applyUi((ui)=>ui.copyWith(preventSleep: value)),
+              onChanged: (value) =>
+                  _applyUi((ui) => ui.copyWith(preventSleep: value)),
             ),
           ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SettingsGroup(
+        rows: [
           _SettingRow(
             icon: Icons.content_paste_rounded,
-            title: '远程协助剪贴板识别',
-            subtitle: '开启后，可检测剪贴板中邀请协助的信息，快速发起远控',
+            title: _strings.settingsText(
+              'Detect invitations on the clipboard',
+              '远程协助剪贴板识别',
+              '偵測剪貼簿中的遠端協助邀請',
+              'クリップボードの招待を検出',
+            ),
+            subtitle: _strings.settingsText(
+              'Detect copied invitations to start remote assistance quickly.',
+              '开启后，可检测剪贴板中邀请协助的信息，快速发起远控',
+              '偵測複製的邀請，快速啟動遠端協助。',
+              'コピーした招待からリモートサポートをすぐに開始できます。',
+            ),
             trailing: _switch(
               value: _ui.clipboardWatch,
               onChanged: (value) =>
-                  _applyUi((ui)=>ui.copyWith(clipboardWatch: value)),
+                  _applyUi((ui) => ui.copyWith(clipboardWatch: value)),
             ),
           ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SettingsGroup(
+        rows: [
           _SettingRow(
             icon: Icons.folder_open_rounded,
-            title: '截图与文件存储路径',
-            subtitle: _ui.captureDir.isEmpty ? '未设置' : _ui.captureDir,
+            title: _strings.settingsText(
+              'Screenshot and file folder',
+              '截图与文件存储路径',
+              '螢幕擷取與檔案儲存路徑',
+              'スクリーンショットとファイルの保存先',
+            ),
+            subtitle: _ui.captureDir.isEmpty
+                ? _strings.settingsText('Not set', '未设置', '未設定', '未設定')
+                : _ui.captureDir,
             trailing: OutlinedButton(
               onPressed: _editCaptureDir,
-              child: const Text('修改'),
+              child: Text(_strings.settingsText('Edit', '修改', '修改', '変更')),
             ),
           ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
+        ],
+      ),
+      const SizedBox(height: 14),
+      _SettingsGroup(
+        rows: [
           _SettingRow(
             icon: Icons.logout_rounded,
-            title: '关闭窗口时',
+            title: _strings.settingsText(
+              'When closing the window',
+              '关闭窗口时',
+              '關閉視窗時',
+              'ウィンドウを閉じるとき',
+            ),
             trailing: _dropdown(
-              value: const [
-                ('tray', '隐藏至系统托盘'),
-                ('quit', '退出程序'),
+              value: [
+                (
+                  'tray',
+                  _strings.settingsText(
+                    'Hide in system tray',
+                    '隐藏至系统托盘',
+                    '隱藏至系統匣',
+                    'トレイに格納',
+                  ),
+                ),
+                ('quit', _strings.settingsText('Quit', '退出程序', '結束程式', '終了')),
               ],
               actual: _ui.closeAction,
-              onChanged: (value) => _applyUi((ui)=>ui.copyWith(closeAction: value)),
+              onChanged: (value) =>
+                  _applyUi((ui) => ui.copyWith(closeAction: value)),
             ),
           ),
-        ]),
-      ],
-    );
-  }
-
-  Widget _securityTab() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.shield_outlined,
-            title: '允许他人远程协助',
-            trailing: _switch(
-              value: _allowRemote,
-              onChanged: (value) {
-                setState(() => _allowRemote = value);
-                widget.controller.setLocalFlag('allow_connections', value);
-              },
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.keyboard_outlined,
-            title: '允许远程控制（键鼠）',
-            subtitle: '关闭后，其他设备连接本机时默认仅能观看屏幕，无法使用键盘和鼠标',
-            trailing: _switch(
-              value: _allowControl,
-              onChanged: (value) {
-                setState(() => _allowControl = value);
-                unawaited(_apply({'allow_control': value}));
-              },
-            ),
-          ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.lock_outline_rounded,
-            title: '验证方式',
-            subtitle: '通过本机【设备 ID】和【设备验证码】即可发起远程协助',
-            trailing: _dropdown(
-              value: _pairingModes,
-              actual: _pairingMode,
-              onChanged: (value) => unawaited(_setPairingMode(value)),
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.badge_outlined,
-            title: '自定义验证码',
-            subtitle: _customCode.isEmpty ? '未设置' : _customCode,
-            trailing: OutlinedButton(
-              onPressed: _editCustomCode,
-              child: const Text('修改'),
-            ),
-          ),
-        ]),
-        const SizedBox(height: 14),
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.warning_amber_rounded,
-            title: '允许不安全 HTTP 信令',
-            subtitle: '仅测试环境使用：明文传输设备令牌（http 默认仅允许回环地址）',
-            trailing: _switch(
-              value: _allowInsecureHttp,
-              onChanged: (value) {
-                setState(() => _allowInsecureHttp = value);
-                unawaited(_apply({'allow_insecure_http': value}));
-              },
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.lock_clock_outlined,
-            title: '客户端锁定',
-            subtitle: '防止客户端设置被修改，保障数据与使用安全',
-            trailing: _switch(
-              value: _ui.clientLock,
-              onChanged: (value) => _applyUi((ui)=>ui.copyWith(clientLock: value)),
-            ),
-          ),
-        ]),
-      ],
-    );
-  }
-
-  Widget _qualityTab() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _SettingsGroup(rows: [
-          _SettingRow(
-            icon: Icons.desktop_windows_outlined,
-            title: '分辨率',
-            subtitle: '画质在对方接受连接时生效（本机作为被控端）',
-            trailing: _dropdown(
-              value: _withCurrent(_resolutions, _resolution, (v) => v),
-              actual: _resolution,
-              onChanged: (value) {
-                setState(() => _resolution = value);
-                unawaited(_apply({'resolution': value}));
-              },
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.graphic_eq_rounded,
-            title: '视频编码',
-            subtitle: '优先使用硬件编码器，兼容性最佳推荐 H.264',
-            trailing: _dropdown(
-              value: _withCurrent(_codecs, _codec, (v) => v.toUpperCase()),
-              actual: _codec,
-              onChanged: (value) {
-                setState(() => _codec = value);
-                unawaited(_apply({'codec': value}));
-              },
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.speed_rounded,
-            title: '目标帧率',
-            subtitle: '高帧率建议配合 720p 与硬件解码使用',
-            trailing: _dropdown(
-              value: _withCurrent(_fpsRates, _fps, (v) => '$v fps'),
-              actual: _fps,
-              onChanged: (value) {
-                setState(() => _fps = value);
-                unawaited(_apply({'fps': int.tryParse(value) ?? 60}));
-              },
-            ),
-          ),
-          _SettingRow(
-            icon: Icons.tune_rounded,
-            title: '目标码率',
-            subtitle: '弱网环境下会自动触发动态码率平滑降档',
-            trailing: _dropdown(
-              value: _withCurrent(_bitrates, _bitrate, (v) => '$v Mbps'),
-              actual: _bitrate,
-              onChanged: (value) {
-                setState(() => _bitrate = value);
-                final mbps = int.tryParse(value) ?? 8;
-                unawaited(_apply({'bitrate_kbps': mbps * 1000}));
-              },
-            ),
-          ),
-        ]),
-      ],
-    );
-  }
-
+        ],
+      ),
+    ],
+    securityBefore: [
+      _SettingRow(
+        icon: Icons.shield_outlined,
+        title: _strings.text('allowShare'),
+        trailing: _switch(
+          value: _allowRemote,
+          onChanged: (value) {
+            setState(() => _allowRemote = value);
+            widget.controller.setLocalFlag('allow_connections', value);
+          },
+        ),
+      ),
+    ],
+    customCode: _SettingRow(
+      icon: Icons.badge_outlined,
+      title: _strings.settingsText(
+        'Custom pairing code',
+        '自定义验证码',
+        '自訂驗證碼',
+        'カスタムコード',
+      ),
+      subtitle: _customCode.isEmpty
+          ? _strings.settingsText('Not set', '未设置', '未設定', '未設定')
+          : _customCode,
+      trailing: OutlinedButton(
+        onPressed: _editCustomCode,
+        child: Text(_strings.settingsText('Edit', '修改', '修改', '変更')),
+      ),
+    ),
+    securityAfter: [
+      _SettingRow(
+        icon: Icons.lock_clock_outlined,
+        title: _strings.settingsText(
+          'Lock client',
+          '客户端锁定',
+          '鎖定用戶端',
+          'クライアントをロック',
+        ),
+        subtitle: _strings.settingsText(
+          'Protect client settings from changes.',
+          '防止客户端设置被修改，保障数据与使用安全',
+          '防止用戶端設定遭到修改。',
+          'クライアント設定の変更を防ぎます。',
+        ),
+        trailing: _switch(
+          value: _ui.clientLock,
+          onChanged: (value) =>
+              _applyUi((ui) => ui.copyWith(clientLock: value)),
+        ),
+      ),
+    ],
+    network: [_networkTab()],
+  );
   Widget _networkTab() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         _SettingsGroup(
-          title: '连接与打洞设置',
+          title: _strings.settingsText(
+            'Connection and NAT traversal',
+            '连接与打洞设置',
+            '連線與 NAT 穿透設定',
+            '接続と NAT 越え',
+          ),
           rows: [
             _SettingRow(
               icon: Icons.cloud_outlined,
-              title: '信令服务器',
+              title: _strings.settingsText(
+                'Signaling server',
+                '信令服务器',
+                '信令伺服器',
+                'シグナリングサーバー',
+              ),
               trailing: SizedBox(
                 width: 300,
                 height: 32,
@@ -517,8 +494,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   style: context.nya.body.copyWith(fontSize: 12.5),
                   decoration: const InputDecoration(
                     isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
                   ),
                   onChanged: (_) => _queueNetworkWrite(),
                   onSubmitted: (_) => _queueNetworkWrite(),
@@ -527,7 +506,12 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             _SettingRow(
               icon: Icons.router_outlined,
-              title: 'STUN 服务器',
+              title: _strings.settingsText(
+                'STUN servers',
+                'STUN 服务器',
+                'STUN 伺服器',
+                'STUN サーバー',
+              ),
               trailing: SizedBox(
                 width: 300,
                 height: 68,
@@ -538,8 +522,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   style: context.nya.body.copyWith(fontSize: 12),
                   decoration: const InputDecoration(
                     isDense: true,
-                    contentPadding:
-                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
                   ),
                   onChanged: (_) => _queueNetworkWrite(),
                 ),
@@ -547,7 +533,12 @@ class _SettingsPageState extends State<SettingsPage> {
             ),
             _SettingRow(
               icon: Icons.lan_outlined,
-              title: 'P2P 优先使用实体网卡',
+              title: _strings.settingsText(
+                'Prefer physical network adapters for P2P',
+                'P2P 优先使用实体网卡',
+                'P2P 優先使用實體網路卡',
+                'P2P では物理ネットワークアダプターを優先',
+              ),
               trailing: _switch(
                 value: _preferPhysicalUdp,
                 onChanged: (value) {
@@ -560,17 +551,6 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ],
     );
-  }
-
-  /// Keeps a dropdown from asserting when the daemon holds a value the fixed
-  /// list does not cover (a CLI-set fps, an older 540p resolution, ...).
-  List<(String, String)> _withCurrent(
-    List<(String, String)> items,
-    String value,
-    String Function(String) label,
-  ) {
-    if (items.any((item) => item.$1 == value)) return items;
-    return [...items, (value, label(value))];
   }
 
   Widget _switch({required bool value, required ValueChanged<bool> onChanged}) {
@@ -594,12 +574,20 @@ class _SettingsPageState extends State<SettingsPage> {
         value: actual,
         isDense: true,
         dropdownColor: context.nya.surfaceRaised,
-        icon: Icon(Icons.keyboard_arrow_down_rounded,
-            size: 16, color: context.nya.textMuted),
-        style: context.nya.body.copyWith(fontSize: 12.5, color: context.nya.text),
+        icon: Icon(
+          Icons.keyboard_arrow_down_rounded,
+          size: 16,
+          color: context.nya.textMuted,
+        ),
+        style: context.nya.body.copyWith(
+          fontSize: 12.5,
+          color: context.nya.text,
+        ),
         items: [
           for (final (key, label) in value)
             DropdownMenuItem(value: key, child: Text(label)),
+          if (!value.any((entry) => entry.$1 == actual))
+            DropdownMenuItem(value: actual, child: Text(actual)),
         ],
         onChanged: (next) {
           if (next != null) onChanged(next);
@@ -641,8 +629,9 @@ class _TextPromptDialog extends StatefulWidget {
 }
 
 class _TextPromptDialogState extends State<_TextPromptDialog> {
-  late final TextEditingController _text =
-      TextEditingController(text: widget.initial);
+  late final TextEditingController _text = TextEditingController(
+    text: widget.initial,
+  );
   String? _error;
 
   @override
@@ -666,7 +655,10 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
       backgroundColor: context.nya.surfaceRaised,
       title: Text(
         widget.title,
-        style: context.nya.body.copyWith(fontSize: 15, fontWeight: FontWeight.w600),
+        style: context.nya.body.copyWith(
+          fontSize: 15,
+          fontWeight: FontWeight.w600,
+        ),
       ),
       content: SizedBox(
         width: 320,
@@ -685,56 +677,14 @@ class _TextPromptDialogState extends State<_TextPromptDialog> {
       actions: [
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
-          child: const Text('取消'),
-        ),
-        FilledButton(onPressed: _submit, child: const Text('保存')),
-      ],
-    );
-  }
-}
-
-class _TabStrip extends StatelessWidget {
-  const _TabStrip({
-    required this.tabs,
-    required this.index,
-    required this.onSelect,
-  });
-
-  final List<String> tabs;
-  final int index;
-  final ValueChanged<int> onSelect;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      children: [
-        for (var i = 0; i < tabs.length; i += 1)
-          Padding(
-            padding: const EdgeInsets.only(right: 30),
-            child: InkWell(
-              onTap: () => onSelect(i),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    tabs[i],
-                    style: context.nya.body.copyWith(
-                      fontSize: 14,
-                      color: i == index ? context.nya.text : context.nya.textMuted,
-                      fontWeight:
-                          i == index ? FontWeight.w600 : FontWeight.w400,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  Container(
-                    height: 2,
-                    width: 26,
-                    color: i == index ? context.nya.primary : Colors.transparent,
-                  ),
-                ],
-              ),
-            ),
+          child: Text(
+            NyaStrings(Localizations.localeOf(context)).text('cancel'),
           ),
+        ),
+        FilledButton(
+          onPressed: _submit,
+          child: Text(NyaStrings(Localizations.localeOf(context)).text('save')),
+        ),
       ],
     );
   }
@@ -755,9 +705,13 @@ class _SettingsGroup extends StatelessWidget {
         if (heading != null) ...[
           Padding(
             padding: const EdgeInsets.only(left: 4, bottom: 8),
-            child: Text(heading,
-                style: context.nya.body.copyWith(
-                    fontSize: 13, fontWeight: FontWeight.w600)),
+            child: Text(
+              heading,
+              style: context.nya.body.copyWith(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
           ),
         ],
         Container(
@@ -806,9 +760,13 @@ class _SettingRow extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title,
-                    style: context.nya.body.copyWith(
-                        fontSize: 13.5, color: context.nya.text)),
+                Text(
+                  title,
+                  style: context.nya.body.copyWith(
+                    fontSize: 13.5,
+                    color: context.nya.text,
+                  ),
+                ),
                 if (detail != null) ...[
                   const SizedBox(height: 4),
                   Text(detail, style: context.nya.label),
@@ -823,4 +781,3 @@ class _SettingRow extends StatelessWidget {
     );
   }
 }
-
