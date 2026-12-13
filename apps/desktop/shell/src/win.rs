@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{
     FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
 };
-use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -202,6 +204,18 @@ unsafe fn update_theme(hwnd: HWND) {
                 std::mem::size_of::<i32>() as u32,
             );
         }
+        // Windows 11 paints a one-pixel accent border around the active window
+        // and keeps a dimmer one while it is inactive. The column and the pages
+        // already end at the window edge, so that border reads as a white line
+        // that appears and disappears with focus; DWMWA_COLOR_NONE turns it off
+        // for both states. Windows 10 ignores the attribute.
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            &no_border as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 

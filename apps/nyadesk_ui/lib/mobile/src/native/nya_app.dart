@@ -3,9 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-import '../domain/connect_error.dart';
-import '../domain/connection_target.dart';
-import '../domain/signaling_endpoint.dart';
+import 'package:nyadesk_ui/domain/connect_error.dart';
+import 'package:nyadesk_ui/domain/connection_target.dart';
+import 'package:nyadesk_ui/domain/signaling_endpoint.dart';
 import 'channel_port.dart';
 
 class NyaRecent {

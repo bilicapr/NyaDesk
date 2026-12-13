@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:nyadesk_ui/session.dart';
 import 'package:nyadesk_ui/strings.dart';
 
-import '../../domain/connect_error.dart';
+import 'package:nyadesk_ui/domain/connect_error.dart';
 import '../../native/nya_app.dart';
 import '../../widgets/components.dart';
 

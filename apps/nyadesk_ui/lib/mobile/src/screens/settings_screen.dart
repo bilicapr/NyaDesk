@@ -1,6 +1,6 @@
 import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'package:flutter/material.dart';
-import '../domain/signaling_endpoint.dart';
+import 'package:nyadesk_ui/domain/signaling_endpoint.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
 import '../widgets/components.dart';

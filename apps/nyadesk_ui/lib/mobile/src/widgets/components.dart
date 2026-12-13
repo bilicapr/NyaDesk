@@ -1,8 +1,8 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import '../domain/connection_target.dart';
-import '../domain/recent_time.dart';
+import 'package:nyadesk_ui/domain/connection_target.dart';
+import 'package:nyadesk_ui/domain/recent_time.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
 

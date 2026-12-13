@@ -1,9 +1,9 @@
 import 'dart:ui' show Locale;
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:nyadesk_ui/mobile/src/domain/connect_error.dart';
-import 'package:nyadesk_ui/mobile/src/domain/recent_time.dart';
-import 'package:nyadesk_ui/mobile/src/domain/signaling_endpoint.dart';
+import 'package:nyadesk_ui/domain/connect_error.dart';
+import 'package:nyadesk_ui/domain/recent_time.dart';
+import 'package:nyadesk_ui/domain/signaling_endpoint.dart';
 import 'package:nyadesk_ui/mobile/src/strings.dart';
 
 void main() {

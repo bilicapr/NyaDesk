@@ -6,7 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nyadesk_ui/mobile/main.dart';
-import 'package:nyadesk_ui/mobile/src/domain/connection_target.dart';
+import 'package:nyadesk_ui/domain/connection_target.dart';
 import 'package:nyadesk_ui/mobile/src/native/channel_port.dart';
 import 'package:nyadesk_ui/mobile/src/native/nya_app.dart';
 import 'package:nyadesk_ui/mobile/src/screens/remote_session.dart';

@@ -1,6 +1,12 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:nyadesk_ui/domain/device_ids.dart';
+
+// The shape rules are pure domain logic and live in the shared layer; the
+// desktop pages import them through this file, where they always came from.
+export 'package:nyadesk_ui/domain/device_ids.dart' show isDeviceId, isPairingCode;
+
 /// A saved peer, mirroring the Qt build's `favorites/items` record: the device
 /// id, an optional alias shown instead of the id, and an optional six-character
 /// code that lets a connect skip the remote approval prompt.
@@ -32,23 +38,6 @@ class FavoriteDevice {
     );
   }
 }
-
-/// A nine-character device id: letters and digits, no separators.
-bool isDeviceId(String value) {
-  final trimmed = value.trim().toUpperCase();
-  return trimmed.length == 9 && trimmed.codeUnits.every(_isIdChar);
-}
-
-/// A six-character pairing code, case-sensitive like the daemon's.
-bool isPairingCode(String value) {
-  final trimmed = value.trim();
-  return trimmed.length == 6 && trimmed.codeUnits.every(_isIdChar);
-}
-
-bool _isIdChar(int unit) =>
-    (unit >= 0x30 && unit <= 0x39) ||
-    (unit >= 0x41 && unit <= 0x5A) ||
-    (unit >= 0x61 && unit <= 0x7A);
 
 /// Reads and writes the favourites list next to the daemon's settings.
 class FavoriteStore {
