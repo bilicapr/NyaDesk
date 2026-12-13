@@ -361,11 +361,7 @@ class _SharedHomeState extends State<SharedHome> {
         ),
       ...widget.extra,
     ];
-    final index = pages.indexWhere((p) => p.id == current);
-    final active = index < 0
-        ? pages.indexWhere((p) => p.id == 'assist')
-        : index;
-    final selected = pages[active.clamp(0, pages.length - 1)];
+    final active = pages.indexWhere((p) => p.id == current);
 
     if (widget.style == NavigationStyle.sidebar) {
       // The desktop keeps the trailing group (debug log, settings) below the
@@ -389,6 +385,13 @@ class _SharedHomeState extends State<SharedHome> {
           build: widget.settings,
         ),
       ];
+      // The column renders two groups, so the lookup has to span both of them:
+      // the trailing entries are real pages, not decoration.
+      final entries = [...leading, ...trailing];
+      final index = entries.indexWhere((p) => p.id == current);
+      final selected = entries[index < 0
+          ? entries.indexWhere((p) => p.id == 'assist')
+          : index];
       return Row(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -412,7 +415,7 @@ class _SharedHomeState extends State<SharedHome> {
 
     return Scaffold(
       body: IndexedStack(
-        index: active,
+        index: active < 0 ? pages.indexWhere((p) => p.id == 'assist') : active,
         children: [
           for (final page in pages)
             KeyedSubtree(

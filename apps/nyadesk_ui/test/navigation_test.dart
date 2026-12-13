@@ -5,6 +5,9 @@ import 'package:nyadesk_ui/navigation.dart';
 
 Widget blank(bool visible, ValueChanged<String> open) => const SizedBox.shrink();
 
+Widget marked(bool visible, ValueChanged<String> open, String id) =>
+    Text('page:$id');
+
 Widget host({
   required NavigationStyle style,
   bool pushSettings = false,
@@ -18,13 +21,13 @@ Widget host({
       style: style,
       pushSettings: pushSettings,
       assist: (_, _) => const TextField(),
-      settings: blank,
+      settings: (v, o) => marked(v, o, 'settings'),
       devices: style == NavigationStyle.tabs ? blank : null,
       share: style == NavigationStyle.tabs ? blank : null,
       me: style == NavigationStyle.tabs ? blank : null,
-      favorites: style == NavigationStyle.sidebar ? blank : null,
+      favorites: (_, _) => marked(true, (_) {}, 'favorites'),
       session: withSession ? blank : null,
-      logs: style == NavigationStyle.sidebar ? blank : null,
+      logs: (_, _) => marked(true, (_) {}, 'logs'),
       footer: style == NavigationStyle.sidebar
           ? const SignalStatus(connected: true)
           : null,
@@ -83,6 +86,38 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('nav-session')));
     await tester.pumpAndSettle();
     expect(find.byType(TextField), findsNothing);
+  });
+
+  testWidgets('every column entry renders its own page, including the tail', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1280, 800);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(host(style: NavigationStyle.sidebar));
+    await tester.pumpAndSettle();
+    expect(find.text('page:settings'), findsNothing);
+    expect(find.text('page:logs'), findsNothing);
+
+    // The debug log and settings sit below the signalling line but are real
+    // pages: selecting them must swap the body, not fall back to assist.
+    await tester.tap(find.byKey(const ValueKey('nav-logs')));
+    await tester.pumpAndSettle();
+    expect(find.text('page:logs'), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('nav-settings')));
+    await tester.pumpAndSettle();
+    expect(find.text('page:settings'), findsOneWidget);
+    expect(find.text('page:logs'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('nav-favorites')));
+    await tester.pumpAndSettle();
+    expect(find.text('page:favorites'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('nav-assist')));
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField), findsOneWidget);
   });
 
   testWidgets('the phone keeps its four tabs', (tester) async {
