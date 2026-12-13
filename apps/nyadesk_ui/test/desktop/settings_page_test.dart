@@ -184,27 +184,74 @@ void main() {
     try {
       expect(find.text('界面语言'), findsOneWidget);
       expect(find.text('外观'), findsOneWidget);
-      final picker = find.byType(AppearancePicker);
-      expect(picker, findsOneWidget);
+      final language = find.byKey(const ValueKey('language-dropdown'));
+      final appearance = find.byKey(const ValueKey('appearance-dropdown'));
+      expect(language, findsOneWidget);
+      expect(appearance, findsOneWidget);
       expect(
-        tester.getCenter(picker).dy,
+        tester.getCenter(appearance).dy,
         greaterThan(tester.getCenter(find.text('界面语言')).dy),
       );
-      await tester.tap(find.text('跟随系统').first);
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('English').last);
-      await tester.pumpAndSettle();
-      expect(store.saved!.language, 'en');
-      expect(store.saved!.appearance, 'system');
-      await tester.tap(picker);
+      await tester.tap(appearance);
       await tester.pumpAndSettle();
       await tester.tap(find.text('浅色').last);
+      await tester.pumpAndSettle();
+      expect(store.saved!.appearance, 'light');
+      await tester.tap(language);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('English').last);
       await tester.pumpAndSettle();
       final restored = await DesktopPreferences.load(store);
       addTearDown(restored.dispose);
       expect(restored.value.appearance, 'light');
       expect(restored.value.language, 'en');
       expect(daemon.patches, isEmpty);
+    } finally {
+      controller.dispose();
+    }
+  });
+  testWidgets('appearance uses the same dropdown as the other rows', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1440, 1200);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final (daemon, controller, _) = await _pumpPage(tester);
+    try {
+      // The desktop column draws its own compact chevron dropdown; the shared
+      // bare Material picker stays with the phone settings screen.
+      expect(find.byType(AppearancePicker), findsNothing);
+      final language = tester.widget<DropdownButton<String>>(
+        find.byKey(const ValueKey('language-dropdown')),
+      );
+      final appearance = tester.widget<DropdownButton<String>>(
+        find.byKey(const ValueKey('appearance-dropdown')),
+      );
+      for (final row in [language, appearance]) {
+        expect(row.isDense, isTrue);
+        expect(row.style?.fontSize, 12.5);
+        final icon = row.icon! as Icon;
+        expect(icon.size, 16);
+        expect(icon.icon, Icons.keyboard_arrow_down_rounded);
+        expect(row.dropdownColor, language.dropdownColor);
+      }
+      expect(appearance.dropdownColor, language.dropdownColor);
+      expect(appearance.style?.color, language.style?.color);
+      // Both rows sit under the same underline-less wrapper.
+      expect(
+        find.ancestor(
+          of: find.byKey(const ValueKey('appearance-dropdown')),
+          matching: find.byType(DropdownButtonHideUnderline),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.ancestor(
+          of: find.byKey(const ValueKey('language-dropdown')),
+          matching: find.byType(DropdownButtonHideUnderline),
+        ),
+        findsOneWidget,
+      );
     } finally {
       controller.dispose();
     }

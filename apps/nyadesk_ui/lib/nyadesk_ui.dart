@@ -35,6 +35,15 @@ Map<ThemeMode, String> _labels(Locale locale) {
   };
 }
 
+/// The three appearance choices in the order the settings pages show them,
+/// as (stored value, label) pairs for the calling page's own dropdown.
+List<(String, String)> appearanceOptions(Locale locale) {
+  final labels = _labels(locale);
+  return [
+    for (final mode in ThemeMode.values) (mode.name, labels[mode]!),
+  ];
+}
+
 class AppearancePicker extends StatelessWidget {
   const AppearancePicker({
     super.key,

@@ -1,7 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:nyadesk_ui/nyadesk_ui.dart' show AppearancePicker;
+import 'package:nyadesk_ui/nyadesk_ui.dart' show appearanceOptions;
 import 'package:nyadesk_ui/settings.dart';
 import 'package:nyadesk_ui/strings.dart';
 import '../app/app_state.dart';
@@ -319,6 +319,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 'アプリの言語',
               ),
               trailing: _dropdown(
+                key: const ValueKey('language-dropdown'),
                 value: [
                   ('system', _strings.settingsText('Follow system', '跟随系统', '跟隨系統', 'システム設定に従う')),
                   ('zh-Hans', '简体中文'),
@@ -334,9 +335,13 @@ class _SettingsPageState extends State<SettingsPage> {
             _SettingRow(
               icon: Icons.brightness_6_outlined,
               title: _strings.settingsText('Appearance', '外观', '外觀', '外観'),
-              trailing: AppearancePicker(
-                locale: _strings.locale,
-                value: _ui.appearance,
+              // Same control as the language row above: the shared picker is a
+              // bare Material dropdown, while the settings page has always drawn
+              // its own underlined-free one with the small chevron.
+              trailing: _dropdown(
+                key: const ValueKey('appearance-dropdown'),
+                value: appearanceOptions(_strings.locale),
+                actual: _ui.appearance,
                 onChanged: (value) =>
                     _applyUi((ui) => ui.copyWith(appearance: value)),
               ),
@@ -812,6 +817,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Widget _dropdown({
+    Key? key,
     required List<(String, String)> value,
     required String actual,
     required ValueChanged<String> onChanged,
@@ -822,6 +828,7 @@ class _SettingsPageState extends State<SettingsPage> {
         : [...value, (actual, (label ?? (v) => v).call(actual))];
     return DropdownButtonHideUnderline(
       child: DropdownButton<String>(
+        key: key,
         value: actual,
         isDense: true,
         dropdownColor: context.nya.surfaceRaised,
