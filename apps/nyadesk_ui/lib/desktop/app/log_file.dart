@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:nyadesk_ui/domain/clock_text.dart';
+
 /// Append-only log file with rotation.
 ///
 /// One file covers [window] (three days), and the directory keeps at most
@@ -91,9 +93,7 @@ final class LogFile {
   static String _basename(String path) =>
       path.split(Platform.pathSeparator).last;
 
-  static String _date(DateTime time) => '${time.year.toString().padLeft(4, '0')}'
-      '${time.month.toString().padLeft(2, '0')}'
-      '${time.day.toString().padLeft(2, '0')}';
+  static String _date(DateTime time) => dayStamp(time);
 
   static DateTime? _stamp(File file) {
     final name = _basename(file.path);

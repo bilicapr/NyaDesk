@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:nyadesk_ui/session.dart';
 import 'package:nyadesk_ui/strings.dart';
 
+import 'package:nyadesk_ui/domain/clock_text.dart';
 import 'package:nyadesk_ui/domain/connect_error.dart';
 import '../../native/nya_app.dart';
 import '../../widgets/components.dart';
@@ -220,11 +221,9 @@ class _DurationRowState extends State<_DurationRow> {
   @override
   Widget build(BuildContext context) {
     final t = NyaStrings(Localizations.localeOf(context));
-    final seconds = widget.elapsed.elapsed.inSeconds;
-    final values = [seconds ~/ 3600, seconds ~/ 60 % 60, seconds % 60];
     return _DetailRow(
       name: t.text('connectionTime'),
-      value: values.map((value) => value.toString().padLeft(2, '0')).join(':'),
+      value: elapsedText(widget.elapsed.elapsed.inSeconds),
     );
   }
 }

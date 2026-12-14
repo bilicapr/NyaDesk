@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'package:nyadesk_ui/domain/connect_error.dart';
+import 'package:nyadesk_ui/domain/language_choice.dart';
 import 'package:nyadesk_ui/domain/connection_target.dart';
 import 'package:nyadesk_ui/domain/signaling_endpoint.dart';
 import 'channel_port.dart';
@@ -80,13 +81,7 @@ class NyaApp extends ChangeNotifier {
     'light' => 'light',
     _ => 'system',
   };
-  String get language {
-    final value = _languageDraft ?? _state['language'];
-    return switch (value) {
-      'en' || 'ja' || 'zh-Hans' || 'zh-Hant' => value as String,
-      _ => 'system',
-    };
-  }
+  String get language => languageTag(_languageDraft ?? _state['language']);
 
   String get sessionId => '${controller['sessionId'] ?? ''}';
   String get phase => '${controller['state'] ?? 'idle'}';

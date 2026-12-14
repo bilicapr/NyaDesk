@@ -1,5 +1,6 @@
 import 'package:nyadesk_ui/nyadesk_ui.dart';
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/domain/language_choice.dart';
 import 'package:nyadesk_ui/domain/signaling_endpoint.dart';
 import '../native/nya_app.dart';
 import '../strings.dart';
@@ -40,11 +41,8 @@ class SettingsPage extends StatelessWidget {
                     title: t.text('language'),
                     value: app.language,
                     items: {
-                      'system': t.text('system'),
-                      'zh-Hans': '简体中文',
-                      'zh-Hant': '繁體中文',
-                      'en': 'English',
-                      'ja': '日本語',
+                      for (final (tag, label) in languageOptions(t))
+                        tag: label,
                     },
                     onChanged: app.setLanguage,
                   ),

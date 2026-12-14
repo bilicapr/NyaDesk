@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:nyadesk_ui/domain/language_choice.dart';
 import 'package:nyadesk_ui/nyadesk_ui.dart' show appearanceOptions;
 import 'package:nyadesk_ui/settings.dart';
 import 'package:nyadesk_ui/strings.dart';
@@ -320,14 +321,8 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
               trailing: _dropdown(
                 key: const ValueKey('language-dropdown'),
-                value: [
-                  ('system', _strings.settingsText('Follow system', '跟随系统', '跟隨系統', 'システム設定に従う')),
-                  ('zh-Hans', '简体中文'),
-                  ('zh-Hant', '繁體中文'),
-                  ('en', 'English'),
-                  ('ja', '日本語'),
-                ],
-                actual: _languageTag,
+                value: languageOptions(_strings),
+                actual: languageTag(_ui.language),
                 onChanged: (value) =>
                     _applyUi((ui) => ui.copyWith(language: value)),
               ),
@@ -472,14 +467,6 @@ class _SettingsPageState extends State<SettingsPage> {
       ],
     );
   }
-
-  String get _languageTag => switch (_ui.language) {
-    'zh' || 'zh-Hans' => 'zh-Hans',
-    'zh-Hant' => 'zh-Hant',
-    'ja' => 'ja',
-    'en' => 'en',
-    _ => 'system',
-  };
 
   Widget _securityTab() {
     return Column(

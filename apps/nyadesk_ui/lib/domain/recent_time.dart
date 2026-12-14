@@ -1,4 +1,5 @@
 import '../strings.dart';
+import 'clock_text.dart';
 
 /// Compact localized label for a recent connection's last use time.
 ///
@@ -17,9 +18,7 @@ String formatLastUsed(NyaStrings t, int lastUsedMs, {DateTime? now}) {
   final today = DateTime(current.year, current.month, current.day);
   final day = DateTime(at.year, at.month, at.day);
   final days = today.difference(day).inDays;
-  final time =
-      '${at.hour.toString().padLeft(2, '0')}:'
-      '${at.minute.toString().padLeft(2, '0')}';
+  final time = clockText(at);
   if (days <= 0) return t.text('lastUsedToday', {'time': time});
   if (days == 1) return t.text('lastUsedYesterday', {'time': time});
   if (days < 7) return t.text('lastUsedDaysAgo', {'count': days});

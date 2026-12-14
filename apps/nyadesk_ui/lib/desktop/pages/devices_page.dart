@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:nyadesk_ui/domain/clock_text.dart';
 import 'package:nyadesk_ui/strings.dart';
 
 import '../app/app_state.dart';
@@ -409,8 +410,7 @@ class _ActivityCard extends StatelessWidget {
     );
   }
 
-  static String _clock(DateTime at) =>
-      '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}:${at.second.toString().padLeft(2, '0')}';
+  static String _clock(DateTime at) => clockText(at, seconds: true);
 }
 
 class _QuickActions extends StatelessWidget {
