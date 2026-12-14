@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'package:nyadesk_ui/session_control.dart';
+
 import '../ipc/net_client.dart';
 import '../ipc/pipe_factory.dart';
 import '../ipc/pipe.dart';
@@ -79,6 +81,12 @@ final class AppController extends ChangeNotifier {
   Map<String, dynamic>? _incoming;
   Map<String, dynamic> _sessionState = const {};
   Map<String, dynamic> _lastStats = const {};
+  List<SessionMonitor> _monitors = const [];
+  int _currentMonitor = 0;
+  int? _requestedFps;
+  int? _requestedBitrate;
+  String? _requestedResolution;
+  String? _requestedCodec;
   final List<Map<String, dynamic>> _log = [];
 
   DaemonState get state => _state;
@@ -92,6 +100,18 @@ final class AppController extends ChangeNotifier {
   Map<String, dynamic> get sessionState => _sessionState;
   Map<String, dynamic> get lastStats => _lastStats;
   List<Map<String, dynamic>> get log => List.unmodifiable(_log);
+
+  /// Displays reported by the host after a `list_monitors` request.
+  List<SessionMonitor> get monitors => _monitors;
+
+  /// Index of the display the host is currently capturing.
+  int get currentMonitor => _currentMonitor;
+
+  /// Encoder settings last requested in this session, or null while unknown.
+  int? get requestedFps => _requestedFps;
+  int? get requestedBitrate => _requestedBitrate;
+  String? get requestedResolution => _requestedResolution;
+  String? get requestedCodec => _requestedCodec;
   bool get online => _state == DaemonState.online;
 
   /// Video packets from the daemon, or null while offline.
@@ -323,6 +343,8 @@ final class AppController extends ChangeNotifier {
     if (!identical(client, _client) || id != sessionId) return;
     _sessionState = const {};
     _lastStats = const {};
+    _monitors = const [];
+    _currentMonitor = 0;
     notifyListeners();
   }
 
@@ -348,6 +370,8 @@ final class AppController extends ChangeNotifier {
       case 'session.stats':
         if (!sessionConnected || id != sessionId) return;
         _lastStats = data;
+      case 'session.control':
+        _onControl(data);
       case 'session.permission':
         _note('permission: ${event.asMap}');
       case 'pairing.updated':
@@ -356,6 +380,53 @@ final class AppController extends ChangeNotifier {
         _note('${event.name} ${event.data}');
     }
     if (!_disposed) notifyListeners();
+  }
+
+  /// Control bodies the host pushes back, such as its display list.
+  void _onControl(Map<String, dynamic> data) {
+    if (data['action'] != 'monitors') {
+      _note('control: ${data['action']}');
+      return;
+    }
+    final raw = data['monitors'];
+    if (raw is! List) return;
+    final monitors = [
+      for (final item in raw)
+        if (item is Map)
+          SessionMonitor.fromJson(Map<String, dynamic>.from(item)),
+    ];
+    _monitors = monitors;
+    final current = sessionInt(data['current']);
+    if (current != null) _currentMonitor = current;
+    _note('host reported ${monitors.length} display(s)');
+  }
+
+  /// Asks the host for its display list; the answer arrives as a control event.
+  Future<void> refreshMonitors() async {
+    final id = sessionId;
+    if (!sessionConnected || id == null) return;
+    try {
+      await call('session.control', {
+        'session_id': id,
+        'action': 'list_monitors',
+      });
+    } on Object catch (error) {
+      _note('list_monitors failed: $error');
+    }
+  }
+
+  /// Remembers the encoder settings the user picked so the menu can show them.
+  void noteQuality({
+    int? fps,
+    int? bitrateKbps,
+    String? resolution,
+    String? codec,
+  }) {
+    _requestedFps = fps ?? _requestedFps;
+    _requestedBitrate = bitrateKbps ?? _requestedBitrate;
+    _requestedResolution = resolution ?? _requestedResolution;
+    _requestedCodec = codec ?? _requestedCodec;
+    notifyListeners();
   }
 
   void _note(String message) {

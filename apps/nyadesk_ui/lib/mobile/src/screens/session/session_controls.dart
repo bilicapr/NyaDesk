@@ -3,21 +3,23 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../../native/nya_app.dart';
+import 'package:nyadesk_ui/session_control.dart';
 import 'package:nyadesk_ui/strings.dart';
+
+import 'control_centre_sheet.dart';
 
 enum SessionPanel {
   details('connectionDetails'),
   keyboard('keyboard'),
   shortcuts('shortcuts'),
-  navigation('navigation'),
-  display('sessionDisplay');
+  navigation('navigation');
 
   const SessionPanel(this.label);
   final String label;
 
   bool get needsInput => switch (this) {
     keyboard || shortcuts || navigation => true,
-    details || display => false,
+    details => false,
   };
 }
 
@@ -84,8 +86,11 @@ class SessionToolsPanel extends StatelessWidget {
     required this.onDismiss,
     required this.onModeSelected,
     required this.onDisconnect,
-    required this.onHide,
     this.onInteraction,
+    this.groups = const [],
+    this.onCommand,
+    this.onToggle,
+    this.rotate,
   });
 
   final NyaApp app;
@@ -105,8 +110,18 @@ class SessionToolsPanel extends StatelessWidget {
 
   /// Runs the same confirmation flow as the status-bar back button.
   final VoidCallback onDisconnect;
-  final VoidCallback onHide;
   final VoidCallback? onInteraction;
+
+  /// The shared control-centre groups, built by `buildSessionGroups`.
+  ///
+  /// The phone renders the same specs as the desktop menu, so a capability the
+  /// host cannot serve disappears from both shells at once.
+  final List<SessionGroupSpec> groups;
+  final ValueChanged<SessionCommand>? onCommand;
+  final void Function(SessionToggle toggle, bool value)? onToggle;
+
+  /// Landscape/portrait switch; absent on iOS, which stays portrait.
+  final VoidCallback? rotate;
 
   /// An action that opens a sheet, launches a picker or enters an input mode
   /// must not leave this panel covering the video.
@@ -122,6 +137,9 @@ class SessionToolsPanel extends StatelessWidget {
     final scheme = theme.colorScheme;
     final inputEnabled = app.videoReady && app.hasControl;
     final trackpad = app.controller['touchMode'] == 'trackpad';
+    // Input routing stays here: it is about the phone's own gestures and has no
+    // counterpart in the shared desktop menu. Everything else comes from the
+    // shared groups, so the two shells cannot drift apart.
     final actions = <Widget>[
       if (inputEnabled) ...[
         if (!app.isIOS)
@@ -152,60 +170,30 @@ class SessionToolsPanel extends StatelessWidget {
             label: t.text('navigation'),
             onTap: () => _dismissThen(() => openPanel(SessionPanel.navigation)),
           ),
-      ],
-      if (app.hasControl)
-        _ControlButton(
-          icon: Icons.upload_file_outlined,
-          label: t.text('sendFile'),
-          onTap: () => _dismissThen(() => unawaited(app.pickAndSendFile())),
-        ),
-      if (app.hasControl)
-        _ControlButton(
-          icon: app.privacyScreenOn
-              ? Icons.desktop_access_disabled
-              : Icons.desktop_access_disabled_outlined,
-          label: t.text('privacyScreen'),
-          onTap: () => unawaited(app.monitorPower(!app.privacyScreenOn)),
-        ),
-      if (app.hasControl && !app.isIOS)
-        _ControlButton(
-          icon: app.clipboardSync
-              ? Icons.content_paste
-              : Icons.content_paste_off_outlined,
-          label: t.text(
-            app.clipboardSync ? 'clipboardSyncOn' : 'clipboardSyncOff',
+        if (rotate != null)
+          _ControlButton(
+            icon: Icons.screen_rotation_outlined,
+            label: t.text(
+              MediaQuery.orientationOf(context) == Orientation.portrait
+                  ? 'switchLandscape'
+                  : 'switchPortrait',
+            ),
+            onTap: () => _dismissThen(rotate!),
           ),
-          onTap: () => unawaited(app.setClipboardSync(!app.clipboardSync)),
-        ),
+        if (!app.isIOS && app.canView)
+          _ControlButton(
+            icon: Icons.fit_screen_outlined,
+            label: t.text('resetZoom'),
+            onTap: () => unawaited(app.resetZoom()),
+          ),
+      ],
       if (app.canView)
         _ControlButton(
-          icon: app.audioMuted
-              ? Icons.volume_off_outlined
-              : Icons.volume_up_outlined,
-          label: t.text(app.audioMuted ? 'unmuteAudio' : 'muteAudio'),
-          onTap: () => unawaited(app.setAudioMuted(!app.audioMuted)),
+          icon: Icons.link_off,
+          label: t.text('disconnect'),
+          danger: true,
+          onTap: () => _dismissThen(onDisconnect),
         ),
-      _ControlButton(
-        icon: Icons.tune,
-        label: t.text('sessionDisplay'),
-        onTap: () => _dismissThen(() => openPanel(SessionPanel.display)),
-      ),
-      _ControlButton(
-        icon: Icons.network_check,
-        label: t.text('connectionDetails'),
-        onTap: () => _dismissThen(() => openPanel(SessionPanel.details)),
-      ),
-      _ControlButton(
-        icon: Icons.fullscreen_exit,
-        label: t.text('fullscreen'),
-        onTap: onHide,
-      ),
-      _ControlButton(
-        icon: Icons.link_off,
-        label: t.text('disconnect'),
-        danger: true,
-        onTap: () => _dismissThen(onDisconnect),
-      ),
     ];
     return Listener(
       onPointerDown: (_) => onInteraction?.call(),
@@ -255,6 +243,14 @@ class SessionToolsPanel extends StatelessWidget {
                       SizedBox(width: 70, child: action),
                   ],
                 ),
+                if (groups.isNotEmpty && onCommand != null && onToggle != null)
+                  // The rest of the control centre is shared with the desktop
+                  // window menu: one spec, two presentations.
+                  SessionControlSheet(
+                    groups: groups,
+                    onCommand: onCommand!,
+                    onToggle: onToggle!,
+                  ),
               ],
             ),
           ),

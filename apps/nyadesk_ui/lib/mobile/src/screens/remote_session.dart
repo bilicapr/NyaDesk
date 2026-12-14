@@ -3,13 +3,21 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:nyadesk_ui/session.dart';
+import 'package:nyadesk_ui/session_control.dart';
 import 'package:nyadesk_ui/strings.dart';
 
 import '../native/nya_app.dart';
 import 'session/remote_viewport.dart';
 import 'session/session_controls.dart';
-import 'session/session_display.dart';
 import 'session/session_status.dart';
+
+/// The encoder picks this page last applied; null means "host default".
+class SessionQuality {
+  String? resolution;
+  String? codec;
+  int? fps;
+  int? bitrate;
+}
 
 class RemoteSessionPage extends StatefulWidget {
   const RemoteSessionPage({super.key, required this.app});
@@ -254,6 +262,88 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
     }
   }
 
+  /// What this shell can actually do, so the shared control centre hides the
+  /// rest. The phone has no display switching, no window layout and no host
+  /// lock; iOS additionally lacks the Android-only control actions.
+  SessionCapabilities get _capabilities => SessionCapabilities(
+    quality: true,
+    // Muting is owned by the native player; only Android exposes that channel.
+    audio: !app.isIOS,
+    privacyScreen: !app.isIOS,
+    clipboardSync: !app.isIOS,
+    files: !app.isIOS,
+    keyboard: true,
+    touchMode: !app.isIOS,
+    refreshVideo: true,
+    // The grid keeps the red disconnect button, which must never scroll out
+    // of reach, so the shared menu leaves the row to the grid.
+    endSession: false,
+  );
+
+  SessionSnapshot get _snapshot => SessionSnapshot(
+    fps: _quality.fps,
+    bitrateKbps: _quality.bitrate,
+    resolution: _quality.resolution,
+    codec: _quality.codec,
+    privacyScreen: app.privacyScreenOn,
+    clipboardSync: app.clipboardSync,
+    touchMode: app.controller['touchMode'] == 'trackpad',
+    audioMuted: app.audioMuted,
+    canControl: app.hasControl,
+  );
+
+  /// Runs one shared control-centre command through the native bridge.
+  Future<void> _runCommand(SessionCommand command) async {
+    switch (command.kind) {
+      case 'quality':
+        final value = Map<String, dynamic>.from(command.value! as Map);
+        final fps = sessionInt(value['fps']);
+        final bitrate = sessionInt(value['bitrate_kbps']);
+        final resolution = value['resolution'] as String?;
+        final codec = value['codec'] as String?;
+        final applied = await app.quality(
+          fps: fps,
+          bitrateKbps: bitrate,
+          resolution: resolution,
+          codec: codec,
+        );
+        if (!applied || !mounted) return;
+        _quality
+          ..fps = fps ?? _quality.fps
+          ..bitrate = bitrate ?? _quality.bitrate
+          ..resolution = resolution ?? _quality.resolution
+          ..codec = codec ?? _quality.codec;
+        setState(() {});
+      case 'video.keyframe':
+        await app.keyframe();
+      case 'input.keyboard':
+        _openPanel(SessionPanel.keyboard);
+      case 'file.send':
+        _closeTools();
+        await app.pickAndSendFile();
+      case 'session.end':
+        await _exit();
+    }
+  }
+
+  /// Applies a switch locally and on the host where the bridge supports it.
+  Future<void> _runToggle(SessionToggle toggle, bool value) async {
+    switch (toggle) {
+      case SessionToggle.privacyScreen:
+        await app.monitorPower(value);
+      case SessionToggle.clipboardSync:
+        await app.setClipboardSync(value);
+      case SessionToggle.touchMode:
+        await app.setTouchMode(value);
+      case SessionToggle.audioMuted:
+        await app.setAudioMuted(value);
+      case SessionToggle.lockOnDisconnect:
+      case SessionToggle.networkOverlay:
+      case SessionToggle.floatingBall:
+        break;
+    }
+  }
+
   void _openPanel(SessionPanel panel) {
     if (_sheet?.isActive == true) return;
     _hideTimer?.cancel();
@@ -287,11 +377,6 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
             SessionPanel.keyboard => SessionKeyboard(app: app),
             SessionPanel.shortcuts => SessionShortcuts(app: app),
             SessionPanel.navigation => SessionNavigationKeys(app: app),
-            SessionPanel.display => SessionDisplayControls(
-              app: app,
-              quality: _quality,
-              onRotate: app.isIOS ? null : _rotate,
-            ),
           },
         ),
       ),
@@ -454,8 +539,19 @@ class _RemoteSessionPageState extends State<RemoteSessionPage> {
                                   onModeSelected: () =>
                                       _closeTools(keepPointer: true),
                                   onDisconnect: () => unawaited(_exit()),
-                                  onHide: _hideControls,
                                   onInteraction: _restartHideTimer,
+                                  groups: buildSessionGroups(
+                                    capabilities: _capabilities,
+                                    snapshot: _snapshot,
+                                    t: t,
+                                  ),
+                                  onCommand: (command) =>
+                                      unawaited(_runCommand(command)),
+                                  onToggle: (toggle, value) =>
+                                      unawaited(_runToggle(toggle, value)),
+                                  rotate: app.isIOS
+                                      ? null
+                                      : () => unawaited(_rotate()),
                                 ),
                               ),
                             ),

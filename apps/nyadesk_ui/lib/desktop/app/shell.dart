@@ -60,6 +60,7 @@ class _DesktopShellState extends State<DesktopShell> {
                     ? (_, _) => SessionPage(
                         key: ValueKey(controller.sessionId),
                         controller: controller,
+                        window: widget.window,
                       )
                     : null,
                 settings: (_, _) =>

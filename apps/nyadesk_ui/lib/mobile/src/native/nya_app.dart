@@ -348,7 +348,7 @@ class NyaApp extends ChangeNotifier {
       'sessionId': sessionId,
     });
     if (applied && !_disposed) {
-      _privacyScreenOn = !off;
+      _privacyScreenOn = off;
       notifyListeners();
     }
     return applied;

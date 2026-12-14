@@ -31,6 +31,9 @@ abstract interface class ShellWindow {
   /// Unlike closing the window this keeps the process, the engine and the
   /// daemon connection alive, so the next click on the tray icon is instant.
   void hideToTray();
+
+  /// Enters or leaves full screen, covering the taskbar.
+  void setFullScreen(bool on);
 }
 
 /// Stand-in used on platforms without the Win32 layer.
@@ -54,4 +57,7 @@ final class NoopShellWindow implements ShellWindow {
 
   @override
   void hideToTray() {}
+
+  @override
+  void setFullScreen(bool on) {}
 }

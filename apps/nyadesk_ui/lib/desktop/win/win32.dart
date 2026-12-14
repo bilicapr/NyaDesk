@@ -11,28 +11,35 @@ import 'shell_window.dart';
 /// window still works, so failures are reported instead of thrown.
 final class Win32Window implements ShellWindow {
   Win32Window._(this._hwnd)
-      : _user32 = DynamicLibrary.open('user32.dll'),
-        _dwm = DynamicLibrary.open('dwmapi.dll') {
+    : _user32 = DynamicLibrary.open('user32.dll'),
+      _dwm = DynamicLibrary.open('dwmapi.dll') {
     _setTitleBar = _user32.lookupFunction<_SetLongNative, _SetLongDart>(
-        'SetWindowLongPtrW');
+      'SetWindowLongPtrW',
+    );
     _getLong = _user32.lookupFunction<_GetLongNative, _GetLongDart>(
-        'GetWindowLongPtrW');
+      'GetWindowLongPtrW',
+    );
     _setPos = _user32.lookupFunction<_SetPosNative, _SetPosDart>(
-        'SetWindowPos');
+      'SetWindowPos',
+    );
     _sendMessage = _user32.lookupFunction<_SendMessageNative, _SendMessageDart>(
-        'SendMessageW');
-    _releaseCapture =
-        _user32.lookupFunction<_VoidFn, _VoidFnDart>('ReleaseCapture');
+      'SendMessageW',
+    );
+    _releaseCapture = _user32.lookupFunction<_VoidFn, _VoidFnDart>(
+      'ReleaseCapture',
+    );
     _dwmSet = _dwm.lookupFunction<_DwmSetNative, _DwmSetDart>(
-        'DwmSetWindowAttribute');
+      'DwmSetWindowAttribute',
+    );
     _callWindowProc = _user32.lookupFunction<_CallProcNative, _CallProcDart>(
-        'CallWindowProcW');
+      'CallWindowProcW',
+    );
   }
 
   factory Win32Window.attach({String title = 'NyaDesk'}) {
     final user32 = DynamicLibrary.open('user32.dll');
-    final findWindow =
-        user32.lookupFunction<_FindWindowNative, _FindWindowDart>('FindWindowW');
+    final findWindow = user32
+        .lookupFunction<_FindWindowNative, _FindWindowDart>('FindWindowW');
     final className = 'NYADESK_SHELL_WINDOW'.toNativeUtf16();
     final windowName = title.toNativeUtf16();
     try {
@@ -83,11 +90,23 @@ final class Win32Window implements ShellWindow {
   void makeBorderless() {
     if (!isValid) return;
     final style = _getLong(_hwnd, _gwlStyle);
-    final stripped = style &
-        ~(_wsCaption | _wsThickFrame | _wsSysMenu | _wsMinimizeBox | _wsMaximizeBox);
+    final stripped =
+        style &
+        ~(_wsCaption |
+            _wsThickFrame |
+            _wsSysMenu |
+            _wsMinimizeBox |
+            _wsMaximizeBox);
     _setTitleBar(_hwnd, _gwlStyle, stripped);
-    _setPos(_hwnd, 0, 0, 0, 0, 0,
-        _swpNoMove | _swpNoSize | _swpNoZOrder | _swpFrameChanged);
+    _setPos(
+      _hwnd,
+      0,
+      0,
+      0,
+      0,
+      0,
+      _swpNoMove | _swpNoSize | _swpNoZOrder | _swpFrameChanged,
+    );
   }
 
   /// Hooks WM_CLOSE so the shell can release the daemon pipe while the window is
@@ -108,8 +127,11 @@ final class Win32Window implements ShellWindow {
       _shellWindowProc,
       exceptionalReturn: 0,
     );
-    _previousProc =
-        _setTitleBar(_hwnd, _gwlWndProc, _shellProc!.nativeFunction.address);
+    _previousProc = _setTitleBar(
+      _hwnd,
+      _gwlWndProc,
+      _shellProc!.nativeFunction.address,
+    );
   }
 
   /// Windows 11 rounded corners (DWMWCP_ROUND).
@@ -172,8 +194,9 @@ final class Win32Window implements ShellWindow {
   /// The window's outer origin in physical pixels.
   ({int left, int top})? get origin {
     if (!isValid) return null;
-    final getRect =
-        _user32.lookupFunction<_GetRectNative, _GetRectDart>('GetWindowRect');
+    final getRect = _user32.lookupFunction<_GetRectNative, _GetRectDart>(
+      'GetWindowRect',
+    );
     final box = calloc<_Rect>();
     try {
       if (getRect(_hwnd, box) == 0) return null;
@@ -207,9 +230,108 @@ final class Win32Window implements ShellWindow {
     _postMessage(_wmAppHide);
   }
 
-  void toggleMaximize() =>
-      _showWindow(_isZoomed ? _swRestore : _swMaximize);
+  void toggleMaximize() => _showWindow(_isZoomed ? _swRestore : _swMaximize);
   void close() => _postMessage(_wmClose);
+
+  /// Covers the monitor with the window, hiding the taskbar while it is on.
+  ///
+  /// The borderless shell has no caption to lose, so full screen is only a
+  /// style change plus the monitor rect: `WS_POPUP` keeps
+  /// `SetWindowPos` from clamping the window to the work area, which is what
+  /// otherwise leaves the taskbar visible along the bottom edge.
+  bool _fullScreen = false;
+
+  bool get fullScreen => _fullScreen;
+
+  @override
+  void setFullScreen(bool on) {
+    if (!isValid || on == _fullScreen) return;
+    final user32 = DynamicLibrary.open('user32.dll');
+    final monitor = user32
+        .lookupFunction<_MonitorFromHandleNative, _MonitorFromHandleDart>(
+          'MonitorFromWindow',
+        );
+    final monitorInfo = user32
+        .lookupFunction<_GetMonitorInfoNative, _GetMonitorInfoDart>(
+          'GetMonitorInfoW',
+        );
+    if (on) {
+      _savedStyle = _getLong(_hwnd, _gwlStyle);
+      _savedPlacement = _windowRect();
+    }
+    final style = on
+        ? (_getLong(_hwnd, _gwlStyle) & ~_wsThickFrame) | _wsPopup
+        : (_savedStyle ?? _getLong(_hwnd, _gwlStyle));
+    _setTitleBar(_hwnd, _gwlStyle, style);
+    final info = calloc<_MonitorInfo>();
+    try {
+      info.ref.cbSize = sizeOf<_MonitorInfo>();
+      final mon = monitor(_hwnd, _monitorDefaultToNearest);
+      if (on && mon != 0 && monitorInfo(mon, info) != 0) {
+        _setPos(
+          _hwnd,
+          0,
+          info.ref.monitorLeft,
+          info.ref.monitorTop,
+          info.ref.monitorRight - info.ref.monitorLeft,
+          info.ref.monitorBottom - info.ref.monitorTop,
+          _swpNoZOrder | _swpFrameChanged,
+        );
+      } else if (!on) {
+        final saved = _savedPlacement;
+        if (saved != null) {
+          _setPos(
+            _hwnd,
+            0,
+            saved.left,
+            saved.top,
+            saved.right - saved.left,
+            saved.bottom - saved.top,
+            _swpNoZOrder | _swpFrameChanged,
+          );
+        }
+      }
+    } finally {
+      calloc.free(info);
+    }
+    _setPos(
+      _hwnd,
+      0,
+      0,
+      0,
+      0,
+      0,
+      _swpNoMove | _swpNoSize | _swpNoZOrder | _swpFrameChanged,
+    );
+    _fullScreen = on;
+    if (!on) {
+      _savedStyle = null;
+      _savedPlacement = null;
+    }
+  }
+
+  static const int _wsPopup = 0x80000000;
+  int? _savedStyle;
+  ({int left, int top, int right, int bottom})? _savedPlacement;
+
+  ({int left, int top, int right, int bottom})? _windowRect() {
+    if (!isValid) return null;
+    final getRect = _user32.lookupFunction<_GetRectNative, _GetRectDart>(
+      'GetWindowRect',
+    );
+    final box = calloc<_Rect>();
+    try {
+      if (getRect(_hwnd, box) == 0) return null;
+      return (
+        left: box.ref.left,
+        top: box.ref.top,
+        right: box.ref.right,
+        bottom: box.ref.bottom,
+      );
+    } finally {
+      calloc.free(box);
+    }
+  }
 
   /// Resizes and centres the window in the work area of its monitor.
   ///
@@ -221,14 +343,20 @@ final class Win32Window implements ShellWindow {
   void centreAndResize(int width, int height, {double? devicePixelRatio}) {
     if (!isValid) return;
     final user32 = DynamicLibrary.open('user32.dll');
-    final getRect =
-        user32.lookupFunction<_GetRectNative, _GetRectDart>('GetWindowRect');
-    final monitor = user32.lookupFunction<_MonitorFromHandleNative,
-        _MonitorFromHandleDart>('MonitorFromWindow');
-    final monitorInfo = user32.lookupFunction<_GetMonitorInfoNative,
-        _GetMonitorInfoDart>('GetMonitorInfoW');
+    final getRect = user32.lookupFunction<_GetRectNative, _GetRectDart>(
+      'GetWindowRect',
+    );
+    final monitor = user32
+        .lookupFunction<_MonitorFromHandleNative, _MonitorFromHandleDart>(
+          'MonitorFromWindow',
+        );
+    final monitorInfo = user32
+        .lookupFunction<_GetMonitorInfoNative, _GetMonitorInfoDart>(
+          'GetMonitorInfoW',
+        );
     final getDpi = user32.lookupFunction<_DpiNative, _DpiDart>(
-        'GetDpiForWindow');
+      'GetDpiForWindow',
+    );
     final rect = calloc<_Rect>();
     final info = calloc<_MonitorInfo>();
     try {
@@ -262,7 +390,8 @@ final class Win32Window implements ShellWindow {
       var frameH = wantH;
       try {
         final adjust = user32.lookupFunction<_AdjustNative, _AdjustDart>(
-            'AdjustWindowRectExForDpi');
+          'AdjustWindowRectExForDpi',
+        );
         final box = calloc<_Rect>();
         try {
           box.ref.left = 0;
@@ -308,18 +437,19 @@ final class Win32Window implements ShellWindow {
   static const int _monitorDefaultToNearest = 2;
   static const int _swpNoActivate = 0x0010;
 
-  bool get _isZoomed {    if (!isValid) return false;
+  bool get _isZoomed {
+    if (!isValid) return false;
     final user32 = DynamicLibrary.open('user32.dll');
-    final isZoomed = user32.lookupFunction<_IntFromHandleNative,
-        _IntFromHandleDart>('IsZoomed');
+    final isZoomed = user32
+        .lookupFunction<_IntFromHandleNative, _IntFromHandleDart>('IsZoomed');
     return isZoomed(_hwnd) != 0;
   }
 
   void _showWindow(int command) {
     if (!isValid) return;
     final user32 = DynamicLibrary.open('user32.dll');
-    final showWindow = user32.lookupFunction<_ShowWindowNative,
-        _ShowWindowDart>('ShowWindow');
+    final showWindow = user32
+        .lookupFunction<_ShowWindowNative, _ShowWindowDart>('ShowWindow');
     showWindow(_hwnd, command);
   }
 
@@ -327,7 +457,8 @@ final class Win32Window implements ShellWindow {
     if (!isValid) return;
     final user32 = DynamicLibrary.open('user32.dll');
     final post = user32.lookupFunction<_SendMessageNative, _SendMessageDart>(
-        'PostMessageW');
+      'PostMessageW',
+    );
     post(_hwnd, message, 0, 0);
   }
 }
@@ -353,8 +484,8 @@ int _shellWindowProc(int hwnd, int message, int wParam, int lParam) {
 }
 
 typedef _WndProcNative = IntPtr Function(IntPtr, Uint32, UintPtr, IntPtr);
-typedef _CallProcNative = IntPtr Function(
-    IntPtr, IntPtr, Uint32, UintPtr, IntPtr);
+typedef _CallProcNative =
+    IntPtr Function(IntPtr, IntPtr, Uint32, UintPtr, IntPtr);
 typedef _CallProcDart = int Function(int, int, int, int, int);
 
 typedef _SetLongNative = IntPtr Function(IntPtr, Int32, IntPtr);
@@ -363,12 +494,11 @@ typedef _SetLongDart = int Function(int, int, int);
 typedef _GetLongNative = IntPtr Function(IntPtr, Int32);
 typedef _GetLongDart = int Function(int, int);
 
-typedef _SetPosNative = Int32 Function(
-    IntPtr, IntPtr, Int32, Int32, Int32, Int32, Uint32);
+typedef _SetPosNative =
+    Int32 Function(IntPtr, IntPtr, Int32, Int32, Int32, Int32, Uint32);
 typedef _SetPosDart = int Function(int, int, int, int, int, int, int);
 
-typedef _SendMessageNative = IntPtr Function(
-    IntPtr, Uint32, UintPtr, IntPtr);
+typedef _SendMessageNative = IntPtr Function(IntPtr, Uint32, UintPtr, IntPtr);
 typedef _SendMessageDart = int Function(int, int, int, int);
 
 typedef _VoidFn = Int32 Function();
@@ -398,10 +528,9 @@ typedef _GetMonitorInfoDart = int Function(int, Pointer<_MonitorInfo>);
 typedef _DpiNative = Uint32 Function(IntPtr);
 typedef _DpiDart = int Function(int);
 
-typedef _AdjustNative = Int32 Function(
-    Pointer<_Rect>, Uint32, Int32, Uint32, Uint32);
-typedef _AdjustDart = int Function(
-    Pointer<_Rect>, int, int, int, int);
+typedef _AdjustNative =
+    Int32 Function(Pointer<_Rect>, Uint32, Int32, Uint32, Uint32);
+typedef _AdjustDart = int Function(Pointer<_Rect>, int, int, int, int);
 
 final class _Rect extends Struct {
   @Int32()
