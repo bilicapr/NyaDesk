@@ -23,15 +23,27 @@ Future<void> main() async {
   final window = await _attachWindow();
   debugLog('window ${window.runtimeType} valid=${window.isValid}');
   final controller = AppController(profile: _profileFromEnvironment());
+  unawaited(controller.start());
+  final prefs = await DesktopPreferences.load(UiSettingsStore());
   // Closing the window has to release the control pipe: the engine joins the
   // isolate that is blocked reading from it, so an open pipe keeps the process
   // alive for seconds after the window is gone.
-  window.onClosing(() {
+  //
+  // The close button only hides the window when the settings ask for the tray
+  // and no session is running; a live session would be destroyed with the
+  // hidden window, so it keeps the close semantics it always had.
+  window.onClosing((forced) {
+    if (!forced &&
+        prefs.value.closeAction == 'tray' &&
+        !controller.hasSession) {
+      debugLog('window closing: hiding into the tray');
+      window.hideToTray();
+      return true;
+    }
     debugLog('window closing: releasing daemon pipe');
     controller.releaseTransport();
+    return false;
   });
-  unawaited(controller.start());
-  final prefs = await DesktopPreferences.load(UiSettingsStore());
   runApp(NyaDeskApp(prefs: prefs, controller: controller, window: window));
   // The window exists before the engine reports its monitor DPI, so the size is
   // applied again once Flutter knows the real device pixel ratio.

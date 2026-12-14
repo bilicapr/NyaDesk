@@ -62,6 +62,7 @@ final class Win32Window implements ShellWindow {
   static const int _dwmaSystemBackdropType = 38;
   static const int _dwmaBorderColor = 34;
   static const int _wmClose = 0x0010;
+  static const int _wmAppHide = 0x0400 + 5;
   static const int _gwlWndProc = -4;
 
   final int _hwnd;
@@ -93,8 +94,13 @@ final class Win32Window implements ShellWindow {
   /// still alive. The engine joins the pipe reader isolate on exit, and that
   /// isolate waits inside a blocking ReadFile, so a closed pipe is the only way
   /// the process leaves promptly.
+  ///
+  /// Returning true cancels the close: the window is hidden into the tray and
+  /// the process keeps running. The tray menu's Quit sends WM_CLOSE with a
+  /// non-zero wParam, which never cancels, so the pipe is still released on a
+  /// real exit.
   @override
-  void onClosing(void Function() callback) {
+  void onClosing(bool Function(bool forced) callback) {
     if (!isValid) return;
     _closeRequested = callback;
     _chainedProc = _callWindowProc;
@@ -188,6 +194,19 @@ final class Win32Window implements ShellWindow {
   static const int _swRestore = 9;
 
   void minimize() => _showWindow(_swMinimize);
+
+  /// Hides the window into the tray without closing it.
+  ///
+  /// The hide has to happen on the shell's message loop, so this posts the
+  /// shell's own message rather than calling ShowWindow from the Dart thread:
+  /// hiding a window that still owns the focused child leaves the engine
+  /// drawing into an invisible surface until it is shown again.
+  @override
+  void hideToTray() {
+    if (!isValid) return;
+    _postMessage(_wmAppHide);
+  }
+
   void toggleMaximize() =>
       _showWindow(_isZoomed ? _swRestore : _swMaximize);
   void close() => _postMessage(_wmClose);
@@ -317,11 +336,19 @@ final class Win32Window implements ShellWindow {
 /// native callback must stay reachable (and therefore alive) for its lifetime.
 NativeCallable<_WndProcNative>? _shellProc;
 int _previousProc = 0;
-void Function()? _closeRequested;
+bool Function(bool forced)? _closeRequested;
 late final _CallProcDart _chainedProc;
 
 int _shellWindowProc(int hwnd, int message, int wParam, int lParam) {
-  if (message == Win32Window._wmClose) _closeRequested?.call();
+  if (message == Win32Window._wmClose) {
+    // The tray menu's Quit posts WM_CLOSE with a non-zero wParam, so that path
+    // can never be turned into a hide; a plain WM_CLOSE is the close button,
+    // which the settings may configure to hide the window instead.
+    final forced = wParam != 0;
+    final hook = _closeRequested;
+    if (hook != null && hook(forced)) return 0;
+    return _chainedProc(_previousProc, hwnd, message, wParam, lParam);
+  }
   return _chainedProc(_previousProc, hwnd, message, wParam, lParam);
 }
 

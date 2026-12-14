@@ -12,9 +12,16 @@ import '../win/win32.dart';
 /// Flutter side fights the feedback the embedding reports once the window has
 /// moved, so the window jitters under the cursor.
 class TitleBar extends StatelessWidget {
-  const TitleBar({super.key, required this.window});
+  const TitleBar({
+    super.key,
+    required this.window,
+    this.closeAction = 'quit',
+  });
 
   final ShellWindow window;
+
+  /// What the caption buttons do: 'tray' hides the window, anything else quits.
+  final String closeAction;
 
   static const double height = 36;
 
@@ -53,7 +60,12 @@ class TitleBar extends StatelessWidget {
               const Spacer(),
               _WindowButton(
                 icon: Icons.remove,
-                onTap: () => native?.minimize(),
+                // A window that lives in the tray is expected to shrink there
+                // rather than into the taskbar, which is where the restore
+                // click already goes.
+                onTap: () => closeAction == 'tray'
+                    ? native?.hideToTray()
+                    : native?.minimize(),
               ),
               _WindowButton(
                 icon: Icons.crop_square_rounded,

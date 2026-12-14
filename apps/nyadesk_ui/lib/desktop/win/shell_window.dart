@@ -20,7 +20,17 @@ abstract interface class ShellWindow {
   ///
   /// The shell uses it to release the daemon pipe before the engine joins the
   /// isolate that is blocked reading from it.
-  void onClosing(void Function() callback);
+  ///
+  /// Returning true from [callback] cancels the close: the shell stays in the
+  /// tray instead of the window being destroyed. [forced] is true when the
+  /// close came from the tray menu's Quit, which may never be cancelled.
+  void onClosing(bool Function(bool forced) callback);
+
+  /// Hides the window into the system tray, where the platform has one.
+  ///
+  /// Unlike closing the window this keeps the process, the engine and the
+  /// daemon connection alive, so the next click on the tray icon is instant.
+  void hideToTray();
 }
 
 /// Stand-in used on platforms without the Win32 layer.
@@ -40,5 +50,8 @@ final class NoopShellWindow implements ShellWindow {
   void centreAndResize(int width, int height, {double devicePixelRatio = 1.0}) {}
 
   @override
-  void onClosing(void Function() callback) {}
+  void onClosing(bool Function(bool forced) callback) {}
+
+  @override
+  void hideToTray() {}
 }

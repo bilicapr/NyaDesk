@@ -35,7 +35,24 @@ flutter=${FLUTTER:-flutter}
 # The window layer is the Rust shell, not Flutter's C++ runner, so it must exist
 # before `flutter build linux` runs its install step.
 cargo build --locked --release --manifest-path shell/Cargo.toml
-(cd ../nyadesk_ui && "$flutter" build linux --release)
+# A WSL Flutter whose SDK pins older transitive packages rewrites
+# pubspec.lock during resolution. The lock belongs to the repository, not to
+# this build tree, so restore it once the Linux bundle is out: otherwise a
+# Linux packaging run silently downgrades dependencies the other platforms ship.
+lock=../nyadesk_ui/pubspec.lock
+lock_backup=$(mktemp)
+cp "$lock" "$lock_backup"
+(cd ../nyadesk_ui && "$flutter" build linux --release) || {
+  cp "$lock_backup" "$lock"
+  rm -f "$lock_backup"
+  echo "[dist-linux] flutter build linux failed" >&2
+  exit 1
+}
+if ! cmp -s "$lock_backup" "$lock"; then
+  echo "[dist-linux] restoring pubspec.lock (the Linux SDK re-resolved it)" >&2
+  cp "$lock_backup" "$lock"
+fi
+rm -f "$lock_backup"
 
 bundle=../nyadesk_ui/build/linux/x64/release/bundle
 [[ -x $bundle/nyadesk ]] || {

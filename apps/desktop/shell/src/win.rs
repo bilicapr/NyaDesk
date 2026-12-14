@@ -25,15 +25,25 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+use windows_sys::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, IDC_ARROW,
-    MINMAXINFO, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WINDOW_EX_STYLE, WM_ACTIVATE,
-    WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_GETMINMAXINFO,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_SIZE, WNDCLASSW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX,
-    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
+    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, LoadImageW, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXSMICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WS_VISIBLE,
 };
 
 type EngineRef = *mut c_void;
@@ -358,11 +368,44 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
             }
 
             match message {
+                WM_APP_TRAY => {
+                    // The low word of lParam is the mouse message Explorer is
+                    // relaying; the tray icon itself never gets a window.
+                    let event = (lparam as u32) & 0xffff;
+                    match event {
+                        WM_LBUTTONUP | WM_LBUTTONDBLCLK => show_main_window(hwnd),
+                        WM_RBUTTONUP => popup_tray_menu(hwnd),
+                        _ => {}
+                    }
+                    return 0;
+                }
+                WM_APP_QUIT => {
+                    remove_tray_icon(hwnd);
+                    // A real close, so the Dart hook releases the daemon pipe.
+                    PostMessageW(hwnd, WM_CLOSE, 1, 0);
+                    return 0;
+                }
+                WM_APP_HIDE => {
+                    // Posted by Dart when the close button means "keep running in
+                    // the tray". WM_CLOSE is not used for that: the Dart hook on
+                    // it releases the daemon pipe, which would drop the control
+                    // connection on a mere hide.
+                    if shell.is_main {
+                        hide_to_tray(hwnd);
+                    }
+                    return 0;
+                }
+                message if message == taskbar_created() => {
+                    // Explorer restarted and dropped every tray icon with it.
+                    add_tray_icon(hwnd);
+                    return 0;
+                }
                 WM_DESTROY => {
                     // Only the control panel ends the process. A session window is
                     // opened and closed while the app keeps running, so closing it
                     // must not post the quit message.
                     if shell.is_main {
+                        remove_tray_icon(hwnd);
                         PostQuitMessage(0);
                     }
                     return 0;
@@ -466,6 +509,210 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
 static SESSION_REQUEST: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 const WM_APP_OPEN_SESSION: u32 = 0x0400 + 1;
+
+// WM_NULL, spelled out because windows-sys exports it only under a longer name.
+const WM_NULL_MESSAGE: u32 = 0;
+
+// --- System tray -----------------------------------------------------------
+//
+// The window is a borderless popup with no taskbar presence once it is hidden,
+// so the tray icon is the only way back. It is owned by this shell rather than
+// by Dart: the icon has to survive while the Flutter engine is busy, and a
+// Dart-side Shell_NotifyIconW call would die with the isolate.
+//
+// The close button and the minimise button both route through
+// nyadesk_hide_to_tray, which hides the window here. Dart then decides whether
+// that was a hide or a quit: only a quit releases the daemon pipe and posts
+// WM_CLOSE.
+
+const TRAY_UID: u32 = 1;
+const WM_APP_TRAY: u32 = 0x0400 + 2;
+const WM_APP_QUIT: u32 = 0x0400 + 4;
+const WM_APP_HIDE: u32 = 0x0400 + 5;
+
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static TRAY_REGISTERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The id Explorer broadcasts after it restarts, or 0 if it cannot be asked.
+///
+/// A restarted taskbar keeps none of the icons registered with the old one, so
+/// the shell listens for this message and adds its icon again.
+fn taskbar_created() -> u32 {
+    static ID: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) })
+}
+
+fn ui_is_chinese() -> bool {
+    // The low ten bits of a Windows language id are the primary language; 0x04
+    // is Chinese in every script variant.
+    unsafe { GetUserDefaultUILanguage() & 0x3ff == 0x04 }
+}
+
+fn tray_tooltip() -> Vec<u16> {
+    let text = if ui_is_chinese() {
+        "NyaDesk - 远程桌面"
+    } else {
+        "NyaDesk - remote desktop"
+    };
+    wide(text)
+}
+
+/// Loads the icon this executable carries as resource id 1 (written by build.rs).
+unsafe fn load_tray_icon() -> isize {
+    unsafe {
+        let cached = TRAY_ICON.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached;
+        }
+        let instance = GetModuleHandleW(null()) as *mut c_void;
+        let width = GetSystemMetrics(SM_CXSMICON);
+        let height = GetSystemMetrics(SM_CYSMICON);
+        // MAKEINTRESOURCE(1): the low word is the id, the high word is zero.
+        let resource = 1usize as *const u16;
+        let icon = LoadImageW(instance, resource, IMAGE_ICON, width, height, LR_DEFAULTCOLOR);
+        let icon = icon as isize;
+        if icon != 0 {
+            TRAY_ICON.store(icon, Ordering::Release);
+        }
+        icon
+    }
+}
+
+fn tray_data(hwnd: HWND, icon: isize) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW::default();
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = TRAY_UID;
+    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uCallbackMessage = WM_APP_TRAY;
+    data.hIcon = icon as *mut c_void;
+    let tooltip = tray_tooltip();
+    let count = tooltip.len().min(data.szTip.len());
+    data.szTip[..count].copy_from_slice(&tooltip[..count]);
+    data
+}
+
+/// Adds the icon, or refreshes it when Explorer has restarted.
+unsafe fn add_tray_icon(hwnd: HWND) {
+    unsafe {
+        if hwnd.is_null() {
+            return;
+        }
+        let icon = load_tray_icon();
+        if icon == 0 {
+            // A missing resource is worth a log line: without an icon the tray
+            // shows a blank square that reads as a rendering bug.
+            trace("tray: the icon resource could not be loaded");
+        }
+        let data = tray_data(hwnd, icon);
+        if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+            // A stale icon left by a previous run answers NIM_ADD with FALSE; the
+            // modify call re-points that entry at this window instead.
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+        TRAY_REGISTERED.store(true, Ordering::Release);
+        trace("tray: icon registered");
+    }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND) {
+    unsafe {
+        if !TRAY_REGISTERED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let data = tray_data(hwnd, 0);
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        // The icon handle came from LoadImageW and is not owned by Explorer, so
+        // it leaks once per run unless it is destroyed here.
+        let icon = TRAY_ICON.swap(0, Ordering::AcqRel);
+        if icon != 0 {
+            DestroyIcon(icon as *mut c_void);
+        }
+        trace("tray: icon removed");
+    }
+}
+
+unsafe fn show_main_window(hwnd: HWND) {
+    unsafe {
+        if hwnd.is_null() {
+            return;
+        }
+        // A hidden window keeps its placement, but a minimised one has to be
+        // restored before ShowWindow makes it visible again.
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+        }
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+unsafe fn popup_tray_menu(hwnd: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let (open, quit) = if ui_is_chinese() {
+            ("显示主窗口", "退出")
+        } else {
+            ("Show main window", "Quit")
+        };
+        let open = wide(open);
+        let quit = wide(quit);
+        AppendMenuW(menu, MF_STRING, 1, open.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 2, quit.as_ptr());
+
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        // Without SetForegroundWindow the menu does not take focus and stays on
+        // screen after the user clicks elsewhere -- the classic tray-menu bug.
+        SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            null(),
+        );
+        // The documented workaround for a menu that refuses to dismiss.
+        PostMessageW(hwnd, WM_NULL_MESSAGE, 0, 0);
+        DestroyMenu(menu);
+
+        match command {
+            1 => show_main_window(hwnd),
+            2 => {
+                remove_tray_icon(hwnd);
+                // A non-zero wParam tells the Dart close hook that this is a real
+                // quit rather than a click on the close button, which the user
+                // configured to hide the window instead.
+                PostMessageW(hwnd, WM_CLOSE, 1, 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Hides the main window into the tray.
+///
+/// Called from Dart through the close and minimise buttons. WM_CLOSE is
+/// deliberately not used: the Dart-side hook on that message releases the
+/// daemon pipe, which would close the control connection on a mere hide.
+unsafe fn hide_to_tray(hwnd: HWND) {
+    unsafe {
+        if hwnd.is_null() {
+            return;
+        }
+        add_tray_icon(hwnd);
+        ShowWindow(hwnd, SW_HIDE);
+        trace("tray: main window hidden");
+    }
+}
+
+
 
 /// Opens a second top-level window with its own engine and its own Dart isolate.
 ///
@@ -778,6 +1025,10 @@ pub fn run() {
         trace("run: window created");
         MAIN_HWND.store(hwnd as isize, Ordering::Release);
         update_theme(hwnd);
+        // Registered at start-up rather than on the first hide: the icon is the
+        // only way back into a hidden window, and a user who hides the window
+        // before the engine has drawn a frame must still find it in the tray.
+        add_tray_icon(hwnd);
 
         let rect = client_rect(hwnd);
         trace(&format!(

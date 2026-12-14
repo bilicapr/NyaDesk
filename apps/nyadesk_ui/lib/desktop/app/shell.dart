@@ -41,7 +41,11 @@ class _DesktopShellState extends State<DesktopShell> {
       backgroundColor: context.nya.background,
       body: Column(
         children: [
-          TitleBar(window: widget.window),
+          ValueListenableBuilder<UiSettings>(
+            valueListenable: widget.prefs,
+            builder: (context, ui, _) =>
+                TitleBar(window: widget.window, closeAction: ui.closeAction),
+          ),
           Expanded(
             child: AnimatedBuilder(
               animation: controller,
