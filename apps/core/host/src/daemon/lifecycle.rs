@@ -118,8 +118,6 @@ impl Host<'_> {
             || !offer.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
         {
             Some("invalid peer identity")
-        } else if cfg!(any(target_os = "linux", target_os = "macos")) && !offer.requires_approval {
-            Some("local desktop approval is required")
         } else if !offer.requires_approval && !auto_accept {
             Some("automatic acceptance is disabled")
         } else {
@@ -144,7 +142,21 @@ impl Host<'_> {
             None => offer.allow_control,
         };
         self.session = Some(self.build_active_session(id, &offer, control));
-        self.accept_session(writer, id, control).await
+        // A valid pairing code (or an explicit local auto-accept policy) is
+        // enough to bypass the UI prompt on every platform. Unix still has to
+        // open the local desktop portal first: its result decides the actual
+        // control grant and sends session.accept, so a denied screen-sharing
+        // permission never turns into an accepted session.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.prepare_desktop(control);
+            let _ = writer;
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            self.accept_session(writer, id, control).await
+        }
     }
 
     pub(super) async fn accept_session(
@@ -418,6 +430,7 @@ impl Host<'_> {
         let permission = session.state.effective();
         if !permission.control {
             self.release_inputs().await;
+            self.cancel_transfer_without_control().await;
         }
         if !permission.view {
             self.stop_capture().await;
@@ -450,7 +463,36 @@ impl Host<'_> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     async fn release_inputs(&mut self) {
         #[cfg(windows)]
-        self.inputs.release(input::inject);
+        release_windows_inputs(&mut self.inputs, self.cli.dry_run_input, input::inject);
+    }
+
+    /// A file transfer is a control-class action. Once the session no longer
+    /// has effective control (peer update, local desktop consent withdrawn,
+    /// or a view-only downgrade) cancel the in-flight transfer at the worker
+    /// and clear the busy marker immediately, so a later grant cannot resume
+    /// a transfer that was authorized under the old permission.
+    pub(super) async fn cancel_transfer_without_control(&mut self) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if has_effective_control(&session.state) {
+            return;
+        }
+        let Some(transfer_id) = session.file_transfer.take() else {
+            return;
+        };
+        let session_id = session.state.id;
+        tracing::info!(
+            session_id,
+            %transfer_id,
+            "cancelling file transfer after control permission ended"
+        );
+        self.files
+            .send(crate::file_transfer::Command::Cancel {
+                session: session_id,
+                transfer_id: Some(transfer_id),
+            })
+            .await;
     }
 
     pub(super) async fn teardown(&mut self) -> Option<u64> {
@@ -517,6 +559,23 @@ fn should_lock_after_disconnect(lock_enabled: bool, control_authorized: bool) ->
     lock_enabled && control_authorized
 }
 
+/// Releases input held by a remote peer. `--dry-run-input` must stay a
+/// read-only diagnostic: clearing the recorded state is enough and no key-up
+/// or mouse-up is injected into the local desktop.
+#[cfg(windows)]
+fn release_windows_inputs(
+    inputs: &mut input::InputState,
+    dry_run: bool,
+    inject: impl FnMut(input::Event) -> std::io::Result<()>,
+) {
+    if dry_run {
+        tracing::info!("input release (dry run): discarding held input without injecting");
+        *inputs = Default::default();
+    } else {
+        inputs.release(inject);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod video_tests {
     use clap::Parser;
@@ -524,6 +583,7 @@ mod video_tests {
     use tokio::sync::mpsc;
 
     use super::{CaptureOptions, Codec, Host, Incoming, json, watch};
+    use crate::session::{Permission, RemoteState};
     use crate::Cli;
 
     #[tokio::test]
@@ -567,8 +627,18 @@ mod video_tests {
                 "video_codecs": codecs,
             }))
             .unwrap();
-            let active = host.build_active_session(id, &offer, false);
+            let mut active = host.build_active_session(id, &offer, true);
             assert_eq!(active.live_options.borrow().codec, expected);
+            // quality/screen/list_monitors are control-class actions: the
+            // session must have an accepted, connected, effective control
+            // grant before it may retune the live encoder.
+            assert!(active.state.accept_reply(true));
+            active.state.state(RemoteState::Connected);
+            active.state.update_permission(Permission {
+                view: true,
+                control: true,
+            });
+            assert!(active.state.effective().control);
             host.session = Some(active);
 
             for (request, want) in [("h264", Codec::H264), ("hevc", expected)] {
@@ -622,5 +692,80 @@ mod tests {
             false,
             session.effective().control
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dry_run_release_discards_held_input_without_injecting_keyup() {
+        use super::release_windows_inputs;
+        use crate::input::{Event, InputState};
+
+        let held = [
+            Event::Key {
+                code: 4,
+                down: true,
+            },
+            Event::MouseButton {
+                button: 1,
+                down: true,
+            },
+        ];
+        let mut inputs = InputState::default();
+        for event in held {
+            inputs.record(event);
+        }
+        let mut injected = Vec::new();
+        release_windows_inputs(&mut inputs, true, |event| {
+            injected.push(event);
+            Ok(())
+        });
+        assert!(injected.is_empty(), "dry-run must not emit KEYUP/MOUSEUP");
+        assert!(
+            inputs
+                .prepare(Event::Key {
+                    code: 4,
+                    down: false,
+                })
+                .unwrap()
+                .is_none(),
+            "the held key must have been discarded"
+        );
+        assert!(
+            inputs
+                .prepare(Event::MouseButton {
+                    button: 1,
+                    down: false,
+                })
+                .unwrap()
+                .is_none(),
+            "the held mouse button must have been discarded"
+        );
+
+        inputs.record(Event::Key {
+            code: 4,
+            down: true,
+        });
+        let mut injected = Vec::new();
+        release_windows_inputs(&mut inputs, false, |event| {
+            injected.push(event);
+            Ok(())
+        });
+        assert_eq!(injected.len(), 1);
+        assert!(matches!(
+            injected[0],
+            Event::Key {
+                code: 4,
+                down: false
+            }
+        ));
+        assert!(
+            inputs
+                .prepare(Event::Key {
+                    code: 4,
+                    down: false,
+                })
+                .unwrap()
+                .is_none()
+        );
     }
 }

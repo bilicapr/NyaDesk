@@ -18,6 +18,8 @@ func sprayCandidate(t *testing.T, s *Socket) signal.Candidate {
 }
 
 func TestSprayWalksTheWindowAroundTheObservedPort(t *testing.T) {
+	// This loopback peer is a selftest fixture, not a real signaled candidate.
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	a, err := Listen("ipv4", 0)
 	if err != nil {
 		t.Fatal(err)

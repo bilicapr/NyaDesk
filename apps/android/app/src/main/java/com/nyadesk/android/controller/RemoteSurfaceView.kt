@@ -265,18 +265,6 @@ class RemoteSurfaceView @JvmOverloads constructor(
         imm?.hideSoftInputFromWindow(windowToken, 0)
     }
 
-    fun requestPointerCaptureIfSupported(): Boolean {
-        if (!hasWindowFocus()) requestFocus()
-        return runCatching {
-            requestPointerCapture()
-            true
-        }.getOrDefault(false)
-    }
-
-    fun releasePointerCaptureIfSupported() {
-        runCatching { releasePointerCapture() }
-    }
-
     /**
      * Public hook allowing `MainActivity` or Compose key handlers to forward hardware [KeyEvent]s.
      */
@@ -306,10 +294,6 @@ class RemoteSurfaceView @JvmOverloads constructor(
 
     override fun onGenericMotionEvent(event: MotionEvent): Boolean {
         return touchController.onGenericMotionEvent(event) || super.onGenericMotionEvent(event)
-    }
-
-    override fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-        return touchController.onCapturedPointerEvent(event) || super.onCapturedPointerEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {

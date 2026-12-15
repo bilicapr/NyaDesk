@@ -27,6 +27,47 @@ use crate::frame::{Frame, FrameData};
 
 const BITSTREAM_BUFFER_BYTES: u32 = 4 << 20;
 
+/// Owns the NVENC system-memory input buffer lock for the duration of one
+/// frame copy. Every exit path (including `?` from readback or validation)
+/// releases the lock in `Drop`; a successful path unlocks explicitly first so
+/// the driver error is still reported to the caller.
+struct InputBufferLock {
+    unlock: PNVENCUNLOCKINPUTBUFFER,
+    encoder: *mut c_void,
+    input: *mut c_void,
+    armed: bool,
+}
+
+impl InputBufferLock {
+    fn new(api: &NV_ENCODE_API_FUNCTION_LIST, encoder: *mut c_void, input: *mut c_void) -> Self {
+        Self {
+            unlock: api.nvEncUnlockInputBuffer,
+            encoder,
+            input,
+            armed: true,
+        }
+    }
+
+    /// Disarms the guard and unlocks the buffer, returning the raw driver status.
+    fn unlock(mut self) -> Result<NVENCSTATUS> {
+        self.armed = false;
+        let unlock = self
+            .unlock
+            .ok_or_else(|| other("nvEncUnlockInputBuffer missing"))?;
+        Ok(unsafe { unlock(self.encoder, self.input) })
+    }
+}
+
+impl Drop for InputBufferLock {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(unlock) = self.unlock {
+                let _ = unsafe { unlock(self.encoder, self.input) };
+            }
+        }
+    }
+}
+
 struct RegisteredSurface {
     raw_key: usize,
     subresource: u32,
@@ -568,9 +609,13 @@ impl NvencEncoder {
         };
         let status = unsafe { lock_input(self.encoder, &mut locked) };
         self.check(status, "nvEncLockInputBuffer")?;
+        // F-17: from here on every exit path must unlock the NVENC input buffer.
+        // The guard unlocks in Drop on early returns (e.g. readback_nv12 errors,
+        // a panic while slicing I420 planes) and is disarmed by the explicit
+        // unlock below, which still propagates the driver status.
+        let input_lock = InputBufferLock::new(&self.api, self.encoder, self.input);
         let pitch = locked.pitch as usize;
         if locked.bufferDataPtr.is_null() || pitch < width as usize {
-            let _ = self.unlock_input();
             return Err(other("NVENC input buffer is unusable"));
         }
         let copy_res = match &frame.data {
@@ -634,7 +679,8 @@ impl NvencEncoder {
             }
             _ => Err(other("NVENC input must be D3D11 NV12, NV12, or I420")),
         };
-        self.unlock_input()?;
+        let unlock_status = input_lock.unlock()?;
+        self.check(unlock_status, "nvEncUnlockInputBuffer")?;
         copy_res?;
 
         self.encode_input_handle(self.input, width, height, frame.pts_us)
@@ -711,15 +757,6 @@ impl NvencEncoder {
             keyframe,
             has_config,
         })
-    }
-
-    fn unlock_input(&self) -> Result<()> {
-        let unlock = self
-            .api
-            .nvEncUnlockInputBuffer
-            .ok_or_else(|| other("nvEncUnlockInputBuffer missing"))?;
-        let status = unsafe { unlock(self.encoder, self.input) };
-        self.check(status, "nvEncUnlockInputBuffer")
     }
 
     fn unlock_bitstream(&self) -> Result<()> {
@@ -857,4 +894,52 @@ impl Drop for NvencEncoder {
 
 fn other(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::Other, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static UNLOCK_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn fake_unlock(_encoder: *mut c_void, _input: *mut c_void) -> NVENCSTATUS {
+        UNLOCK_CALLS.fetch_add(1, Ordering::SeqCst);
+        NVENCSTATUS::NV_ENC_SUCCESS
+    }
+
+    fn guard() -> InputBufferLock {
+        InputBufferLock {
+            unlock: Some(fake_unlock),
+            encoder: ptr::null_mut(),
+            input: ptr::null_mut(),
+            armed: true,
+        }
+    }
+
+    #[test]
+    fn input_lock_guard_unlocks_on_drop() {
+        UNLOCK_CALLS.store(0, Ordering::SeqCst);
+        {
+            let _guard = guard();
+        }
+        assert_eq!(UNLOCK_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn input_lock_guard_explicit_unlock_runs_once() {
+        UNLOCK_CALLS.store(0, Ordering::SeqCst);
+        let status = guard().unlock().expect("unlock function");
+        assert_eq!(status, NVENCSTATUS::NV_ENC_SUCCESS);
+        assert_eq!(UNLOCK_CALLS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn input_lock_guard_without_function_is_inert() {
+        UNLOCK_CALLS.store(0, Ordering::SeqCst);
+        let mut guard = guard();
+        guard.unlock = None;
+        assert!(guard.unlock().is_err());
+        assert_eq!(UNLOCK_CALLS.load(Ordering::SeqCst), 0);
+    }
 }

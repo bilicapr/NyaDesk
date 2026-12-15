@@ -24,12 +24,14 @@ import com.nyadesk.android.core.SessionStateEvent
 import com.nyadesk.android.core.SessionStatsEvent
 import com.nyadesk.android.core.SettingsUpdate
 import com.nyadesk.android.core.VideoFrame
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -79,6 +81,16 @@ class DefaultControllerSessionManagerTest {
         var nextSessionId = "123456789"
         var pairingLookupDevice = "ABC234567"
 
+        /** Scripted outcomes for connect() calls, consumed in order (default: immediate success). */
+        class ConnectStep(
+            val gate: CompletableDeferred<Unit>? = null,
+            val failure: Throwable? = null,
+            val sessionId: String? = null,
+        )
+
+        val connectScript = ArrayDeque<ConnectStep>()
+        var nextJoinGate: CompletableDeferred<Unit>? = null
+
         override suspend fun start(dataDir: String, deviceName: String): Result<DeviceInfo> =
             Result.success(DeviceInfo(deviceId = "LOCAL1234"))
 
@@ -88,11 +100,18 @@ class DefaultControllerSessionManagerTest {
         override suspend fun createPairing(): Result<PairingInfo> = Result.success(PairingInfo("123456", 0L))
         override suspend fun joinPairing(code: String, password: String?): Result<PairingLookupResult> {
             lookedUpCodes += code
+            val gate = nextJoinGate
+            nextJoinGate = null
+            gate?.await()
             return Result.success(PairingLookupResult(deviceId = pairingLookupDevice, fingerprint = "fp"))
         }
 
         override suspend fun connect(request: ConnectRequest): Result<String> {
             connectRequests += request
+            val step = connectScript.removeFirstOrNull()
+            step?.gate?.await()
+            if (step?.failure != null) return Result.failure(step.failure)
+            if (step?.sessionId != null) return Result.success(step.sessionId)
             return Result.success(nextSessionId)
         }
         override suspend fun acceptSession(sessionId: String, allow: SessionPermission): Result<Unit> = Result.success(Unit)
@@ -482,5 +501,215 @@ class DefaultControllerSessionManagerTest {
         )
 
         manager.close()
+    }
+
+    @Test
+    fun disconnectDuringInFlightConnectClosesLateSessionAndNeverAdoptsIt() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        lateinit var fakeDecoder: FakeDecoderPort
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr).also { fakeDecoder = it } },
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            transport.connectScript.addLast(FakeNetTransport.ConnectStep(gate = gate, sessionId = "111111111"))
+
+            var result: Result<String>? = null
+            val connectJob = launch {
+                result = manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL))
+            }
+            managerScope.advanceUntilIdle()
+            assertEquals(SessionStateEvent.STATE_CONNECTING, manager.state.value.connectionState)
+            assertNull(manager.state.value.sessionId)
+
+            // Foreground-service stop / user cancel while the native RPC is still in flight.
+            manager.disconnect()
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertNull(manager.state.value.sessionId)
+
+            gate.complete(Unit)
+            managerScope.advanceUntilIdle()
+            assertTrue(connectJob.isCompleted)
+            assertTrue(result?.isFailure == true)
+            assertEquals(listOf("111111111"), transport.closedSessions)
+            assertNull(manager.state.value.sessionId)
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertNull(fakeDecoder.lastExpectedSessionId)
+
+            // Late state events for the discarded session must not resurrect it in the UI.
+            transport.sessionStatesFlow.emit(
+                SessionStateEvent(
+                    sessionId = "111111111",
+                    role = SessionStateEvent.ROLE_UI,
+                    state = SessionStateEvent.STATE_CONNECTED,
+                ),
+            )
+            managerScope.advanceUntilIdle()
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertFalse(manager.state.value.isConnected)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun lateConnectFailureAfterDisconnectDoesNotOverwriteIdleState() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr) },
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            transport.connectScript.addLast(
+                FakeNetTransport.ConnectStep(gate = gate, failure = IllegalStateException("handshake timed out")),
+            )
+            var result: Result<String>? = null
+            val job = launch {
+                result = manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL))
+            }
+            managerScope.advanceUntilIdle()
+            assertEquals(SessionStateEvent.STATE_CONNECTING, manager.state.value.connectionState)
+
+            manager.disconnect()
+            gate.complete(Unit)
+            managerScope.advanceUntilIdle()
+            assertTrue(job.isCompleted)
+            assertTrue(result?.isFailure == true)
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertNull(manager.state.value.sessionId)
+            assertNull(manager.state.value.errorMessage)
+            assertTrue(transport.closedSessions.isEmpty())
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun newerConnectAfterCancelSurvivesLateCompletionOfOldHandshake() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        lateinit var fakeDecoder: FakeDecoderPort
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr).also { fakeDecoder = it } },
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            transport.connectScript.addLast(FakeNetTransport.ConnectStep(gate = gate, sessionId = "111111111"))
+            var oldResult: Result<String>? = null
+            val oldJob = launch {
+                oldResult = manager.connect(ConnectRequest(deviceId = "PEER1", mode = ConnectRequest.MODE_CONTROL))
+            }
+            managerScope.advanceUntilIdle()
+            assertEquals(1, transport.connectRequests.size)
+
+            manager.disconnect()
+            transport.nextSessionId = "222222222"
+            val fresh = manager.connect(ConnectRequest(deviceId = "PEER2", mode = ConnectRequest.MODE_CONTROL))
+            assertTrue(fresh.isSuccess)
+            assertEquals("222222222", fresh.getOrNull())
+            assertEquals("222222222", manager.state.value.sessionId)
+            assertEquals(222222222uL, fakeDecoder.lastExpectedSessionId)
+
+            // The old, cancelled handshake finally completes: it must be closed, not adopted.
+            gate.complete(Unit)
+            managerScope.advanceUntilIdle()
+            assertTrue(oldJob.isCompleted)
+            assertTrue(oldResult?.isFailure == true)
+            assertEquals(listOf("111111111"), transport.closedSessions)
+            assertEquals("222222222", manager.state.value.sessionId)
+            // The fresh session is awaiting its session.state event; the old completion must not touch it.
+            assertEquals(SessionStateEvent.STATE_CONNECTING, manager.state.value.connectionState)
+            assertEquals("PEER2", manager.state.value.peerDeviceId)
+            assertEquals(222222222uL, fakeDecoder.lastExpectedSessionId)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun cancelledCallerDuringConnectReleasesLateSessionAndResetsState() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        lateinit var fakeDecoder: FakeDecoderPort
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr).also { fakeDecoder = it } },
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            transport.connectScript.addLast(FakeNetTransport.ConnectStep(gate = gate, sessionId = "111111111"))
+            val caller = launch {
+                runCatching {
+                    manager.connect(ConnectRequest(deviceId = "PEER12345", mode = ConnectRequest.MODE_CONTROL))
+                }
+            }
+            managerScope.advanceUntilIdle()
+            assertEquals(SessionStateEvent.STATE_CONNECTING, manager.state.value.connectionState)
+
+            // Activity teardown cancels the viewModelScope coroutine that owns the connect.
+            caller.cancel()
+            managerScope.advanceUntilIdle()
+            // The blocking native call cannot be interrupted; the session id is only known once it returns.
+            assertTrue(transport.closedSessions.isEmpty())
+
+            gate.complete(Unit)
+            managerScope.advanceUntilIdle()
+            assertTrue(caller.isCompleted)
+            assertTrue(caller.isCancelled)
+            assertEquals(listOf("111111111"), transport.closedSessions)
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertNull(manager.state.value.sessionId)
+            assertNull(fakeDecoder.lastExpectedSessionId)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun disconnectDuringPairingLookupPreventsHandshakeFromStarting() = runTest {
+        val transport = FakeNetTransport()
+        val managerScope = TestScope(StandardTestDispatcher(testScheduler))
+        val manager = DefaultControllerSessionManager(
+            transport = transport,
+            scope = managerScope,
+            decoderFactory = { onIdr -> FakeDecoderPort(onIdr) },
+        )
+        try {
+            managerScope.advanceUntilIdle()
+            val gate = CompletableDeferred<Unit>()
+            transport.nextJoinGate = gate
+            var result: Result<String>? = null
+            val job = launch {
+                result = manager.connectByPairingCode("aB1234", mode = ConnectRequest.MODE_CONTROL)
+            }
+            managerScope.advanceUntilIdle()
+            assertEquals(SessionStateEvent.STATE_CONNECTING, manager.state.value.connectionState)
+            assertEquals(listOf("aB1234"), transport.lookedUpCodes)
+
+            manager.disconnect()
+            gate.complete(Unit)
+            managerScope.advanceUntilIdle()
+            assertTrue(job.isCompleted)
+            assertTrue(result?.isFailure == true)
+            assertTrue(transport.connectRequests.isEmpty())
+            assertTrue(transport.closedSessions.isEmpty())
+            assertEquals(ControllerSessionState.STATE_IDLE, manager.state.value.connectionState)
+            assertNull(manager.state.value.sessionId)
+        } finally {
+            manager.close()
+        }
     }
 }

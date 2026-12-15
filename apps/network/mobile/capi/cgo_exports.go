@@ -240,6 +240,13 @@ func nyadesk_stop(handle C.int64_t) {
 	handlesMu.Unlock()
 	if entry != nil {
 		entry.engine.Close()
+		// Close returns early when a callback is in flight (it must, so a
+		// callback can close its own engine without deadlocking). Block the
+		// host's stop thread until every dispatcher and callback has returned:
+		// callers may free user_data or unload the library as soon as
+		// nyadesk_stop returns. nyadesk_stop must not be called from inside a
+		// callback.
+		entry.engine.WaitClosed()
 	}
 }
 

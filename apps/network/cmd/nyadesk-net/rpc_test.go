@@ -139,9 +139,22 @@ func TestRPCDeviceInfoAndHelloResults(t *testing.T) {
 			}
 		}
 		if info["pairing_code"] != "010203" || info["pairing_expires_at"] != expiresAt ||
-			info["pairing_custom_code"] != "009988" || info["enable_relay"] != true || info["codec"] != a.cfg.Codec {
+			info["enable_relay"] != true || info["codec"] != a.cfg.Codec || info["allow_connections"] != true {
 			t.Errorf("device.info did not preserve settings and pairing fields: %#v", info)
 		}
+		// D36: device.info is readable by the remote access path; the custom
+		// pairing secret must never be disclosed there.
+		if _, leaked := info["pairing_custom_code"]; leaked {
+			t.Errorf("device.info exposed pairing_custom_code: %#v", info)
+		}
+		if info["pairing_custom_code_set"] != true {
+			t.Errorf("device.info pairing_custom_code_set = %#v; want true for a configured custom code", info["pairing_custom_code_set"])
+		}
+	}
+	a.cfg.PairingCustomCode = ""
+	result, fault = callTestRPC(t, a, ipc.UI, "device.info", `{}`)
+	if info, ok := result.(map[string]any); fault != nil || !ok || info["pairing_custom_code_set"] != false {
+		t.Errorf("device.info pairing_custom_code_set without a custom code = %#v, %v; want false", result, fault)
 	}
 }
 

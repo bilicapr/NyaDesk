@@ -39,4 +39,6 @@ apps/desktop/tmp/
 apps/desktop/flutter/linux/flutter/ephemeral/
 apps/desktop/flutter/macos/Flutter/ephemeral/
 
-test/
+# Root-level scratch/test directory only: tests under apps/**/test/**
+# (Dart, Node, Android) are real sources and must stay trackable.
+/test/

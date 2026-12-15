@@ -1,7 +1,7 @@
 import { auditLog, devicePrefix } from "../audit";
 import { invalidDeviceToken } from "../auth";
 import { readRelayTarget } from "../relay/protocol";
-import { relayRoomName } from "../relay_do";
+import { relayLeaseMs, relayRoomName } from "../relay_do";
 import { fail } from "../types";
 import { trustedClientIp } from "./client_ip";
 import { respond } from "./protocol";
@@ -29,7 +29,17 @@ export const relaySocket = webSocketRoute(async ({ request, env, url, bearer }) 
   }
   // Address the room by session and the sorted device pair so a session ID alone
   // cannot pick a room another pair already owns.
-  const response = await env.RELAY_DO.getByName(relayRoomName(target.sessionId, bearer.deviceId, target.peerId)).fetch(request);
+  const room = relayRoomName(target.sessionId, bearer.deviceId, target.peerId);
+  // Quota every admitted join before the room is touched: a device can only
+  // hold a bounded number of active rooms and join at a bounded rate, whatever
+  // u64 session ID it chooses.
+  if (!(await env.DEVICE_DO.getByName(bearer.deviceId).reserveRelay(room, relayLeaseMs(env)))) {
+    auditLog("relay_join", "fail", {
+      device: bearer.deviceId, ip, peer: devicePrefix(target.peerId), role: target.role, reason: "RATE_LIMITED",
+    });
+    return respond(fail("RATE_LIMITED", "Too many relay rooms or join attempts", 429));
+  }
+  const response = await env.RELAY_DO.getByName(room).fetch(request);
   // The room accepts the complementary pair only; any other answer is a refusal.
   auditLog("relay_join", response.status === 101 ? "ok" : "fail", response.status === 101
     ? { device: bearer.deviceId, ip, peer: devicePrefix(target.peerId), role: target.role }

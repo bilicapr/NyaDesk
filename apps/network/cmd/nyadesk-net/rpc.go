@@ -175,6 +175,7 @@ func (a *daemon) rpcDeviceInfo(_ context.Context, _ string, req ipc.Request) (an
 	result["stun"] = cfg.STUN
 	result["auto_accept"] = cfg.AutoAccept
 	result["allow_control"] = cfg.AllowControl
+	result["allow_connections"] = cfg.ConnectionsAllowed()
 	result["fps"] = cfg.FPS
 	result["bitrate_kbps"] = cfg.BitrateKbps
 	result["resolution"] = cfg.Resolution
@@ -191,6 +192,8 @@ func (a *daemon) rpcDeviceInfo(_ context.Context, _ string, req ipc.Request) (an
 	result["pairing_expires_at"] = pair.ExpiresAt
 	result["pairing_refresh"] = cfg.PairingRefresh
 	result["pairing_mode"] = cfg.PairingMode
-	result["pairing_custom_code"] = cfg.PairingCustomCode
+	// Non-secret presence flag so the UI can tell custom code is configured
+	// without device.info ever echoing the credential itself (D36).
+	result["pairing_custom_code_set"] = cfg.PairingCustomCode != ""
 	return result, nil
 }

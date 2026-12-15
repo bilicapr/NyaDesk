@@ -3,7 +3,7 @@ import { AlarmScheduler } from "./alarm";
 import {
   CODE_COUNT_PER_SHARD, defaultPairingTtl, isPairingCode, pairingTtl, randomCode, type PairingOptions,
 } from "./pairing/codes";
-import { PairingRateLimit } from "./pairing/rate_limit";
+import { RateLimit, type RateBucket } from "./rate_limit";
 import { fail, FIVE_MINUTES_MS, ok, type DeviceStatus, type Env, type Result } from "./types";
 
 type PairingRow = { device_id: string; expires_at: number; reusable: number; consumed: number };
@@ -15,15 +15,34 @@ type PairingRow = { device_id: string; expires_at: number; reusable: number; con
 const MAX_ACTIVE_CUSTOM_CODES_PER_DEVICE = 8;
 const MAX_ACTIVE_CUSTOM_CODES_PER_SHARD = Math.floor(CODE_COUNT_PER_SHARD * 0.8);
 
+// Pairing lookups are an authenticated guessing surface: a registered device
+// can try ten codes a minute, so the code space must also survive an attacker
+// registering many devices. Registration itself is unauthenticated, so it gets
+// a per-address budget for each step and one global budget shared by all
+// callers (at most REGISTRATION_GLOBAL_LIMIT registration writes a minute).
+const PAIRING_DEVICE_LIMIT = 10;
+const PAIRING_SOURCE_LIMIT = 30;
+const REGISTRATION_GLOBAL_LIMIT = 600;
+const REGISTRATION_SOURCE_LIMIT = 20;
+// Failed guesses start backing off after a few misses, then double from one
+// second up to five minutes. Legitimate callers rarely miss more than a couple
+// of times, while an enumerator is slowed to a crawl. A success clears the
+// device-scoped level; a pause longer than the RateLimit decay window resets it.
+const FAILURE_BASE_MS = 1_000;
+const FAILURE_MAX_MS = 300_000;
+const PAIRING_DEVICE_FAILURE_THRESHOLD = 8;
+const PAIRING_SOURCE_FAILURE_THRESHOLD = 20;
+const REGISTRATION_FAILURE_THRESHOLD = 10;
+
 export class PairingDO extends DurableObject<Env> {
   private readonly ttlMs: number;
-  private readonly rateLimit: PairingRateLimit;
+  private readonly rateLimit: RateLimit;
   private readonly alarms: AlarmScheduler;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.ttlMs = defaultPairingTtl(env.PAIRING_TTL_MS);
-    this.rateLimit = new PairingRateLimit(ctx.storage);
+    this.rateLimit = new RateLimit(ctx.storage);
     this.alarms = new AlarmScheduler(ctx.storage);
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS codes (
@@ -55,9 +74,64 @@ export class PairingDO extends DurableObject<Env> {
    * leaves only the device bucket.
    */
   async guard(deviceId: string, source: string | null): Promise<Result<null>> {
-    const allowed = this.rateLimit.takeSlot(deviceId, source, Date.now());
+    const buckets: RateBucket[] = [{ scope: `pair-device:${deviceId}`, limit: PAIRING_DEVICE_LIMIT }];
+    const penaltyScopes = [`pair-fail-device:${deviceId}`];
+    if (source !== null) {
+      buckets.push({ scope: `pair-source:${source}`, limit: PAIRING_SOURCE_LIMIT });
+      penaltyScopes.push(`pair-fail-source:${source}`);
+    }
+    const verdict = this.rateLimit.take({ buckets, penaltyScopes }, Date.now());
     await this.scheduleCleanup();
-    return allowed ? ok(null) : fail("RATE_LIMITED", "Too many pairing requests", 429);
+    return verdict.allowed ? ok(null) : fail("RATE_LIMITED", "Too many pairing requests", 429);
+  }
+
+  /** Records a failed guess against the requesting device and source address. */
+  async recordPairingFailure(deviceId: string, source: string | null): Promise<void> {
+    const now = Date.now();
+    this.rateLimit.penalize(`pair-fail-device:${deviceId}`, now, {
+      threshold: PAIRING_DEVICE_FAILURE_THRESHOLD, baseMs: FAILURE_BASE_MS, maxMs: FAILURE_MAX_MS,
+    });
+    if (source !== null) {
+      this.rateLimit.penalize(`pair-fail-source:${source}`, now, {
+        threshold: PAIRING_SOURCE_FAILURE_THRESHOLD, baseMs: FAILURE_BASE_MS, maxMs: FAILURE_MAX_MS,
+      });
+    }
+    await this.scheduleCleanup();
+  }
+
+  /** A resolved lookup/create clears the device's failure streak, never the address-wide one. */
+  async recordPairingSuccess(deviceId: string): Promise<void> {
+    this.rateLimit.clearPenalty(`pair-fail-device:${deviceId}`);
+    await this.scheduleCleanup();
+  }
+
+  /**
+   * Unauthenticated registration budget. `operation` splits the per-address
+   * bucket between begin and complete; the global bucket is shared by both so
+   * the total rate of new device/challenge writes stays bounded even when an
+   * attacker rotates addresses. `source` is null when the deployment did not
+   * name a trusted address header, which leaves only the global bucket.
+   */
+  async guardRegistration(operation: "begin" | "complete", source: string | null): Promise<Result<null>> {
+    const buckets: RateBucket[] = [{ scope: "register-global", limit: REGISTRATION_GLOBAL_LIMIT }];
+    const penaltyScopes: string[] = [];
+    if (source !== null) {
+      buckets.push({ scope: `register-source:${operation}:${source}`, limit: REGISTRATION_SOURCE_LIMIT });
+      penaltyScopes.push(`register-fail-source:${source}`);
+    }
+    const verdict = this.rateLimit.take({ buckets, penaltyScopes }, Date.now());
+    await this.scheduleCleanup();
+    return verdict.allowed ? ok(null) : fail("RATE_LIMITED", "Too many registration requests", 429);
+  }
+
+  /** Records a rejected registration attempt and escalates the address backoff. */
+  async registrationFailed(source: string | null): Promise<void> {
+    if (source !== null) {
+      this.rateLimit.penalize(`register-fail-source:${source}`, Date.now(), {
+        threshold: REGISTRATION_FAILURE_THRESHOLD, baseMs: FAILURE_BASE_MS, maxMs: FAILURE_MAX_MS,
+      });
+    }
+    await this.scheduleCleanup();
   }
 
   /**
@@ -96,17 +170,18 @@ export class PairingDO extends DurableObject<Env> {
         if (owner?.consumed) {
           return fail("PAIR_CODE_EXPIRED", "Pairing code is no longer valid", 410);
         }
-        if (!owner) {
-          // Renewing an already-consumed one-time code must not resurrect it;
-          // the caller then mints a fresh one instead.
-          if (options.renew) {
-            return fail("PAIR_CODE_INVALID", "Pairing code is no longer valid", 404);
-          }
-          // A new custom code consumes one slot of the shard's namespace. Budget
-          // it per device and per shard; the generated path is never limited.
-          if (this.customCodeQuotaExceeded(deviceId, fixed, now)) {
-            return fail("RATE_LIMITED", "Custom pairing code capacity reached", 429);
-          }
+        // Renewing an already-consumed one-time code must not resurrect it;
+        // the caller then mints a fresh one instead.
+        if (!owner && options.renew) {
+          return fail("PAIR_CODE_INVALID", "Pairing code is no longer valid", 404);
+        }
+        // Every custom-code write, including renewing an existing code, is
+        // budgeted per device and per shard. The row being renewed is excluded
+        // from the counts so refreshing it does not need a free slot, while an
+        // expired-but-uncleaned owner row can no longer be used to bypass the
+        // quota. The generated path is never limited.
+        if (this.customCodeQuotaExceeded(deviceId, fixed, now)) {
+          return fail("RATE_LIMITED", "Custom pairing code capacity reached", 429);
         }
         const reusable = owner ? owner.reusable : 1;
         this.ctx.storage.sql.exec(
@@ -133,13 +208,13 @@ export class PairingDO extends DurableObject<Env> {
   private customCodeQuotaExceeded(deviceId: string, code: string, now: number): boolean {
     const sql = this.ctx.storage.sql;
     const perDevice = sql.exec<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM codes WHERE device_id = ? AND reusable = 1 AND expires_at > ?",
-      deviceId, now,
+      "SELECT COUNT(*) AS count FROM codes WHERE device_id = ? AND reusable = 1 AND expires_at > ? AND code <> ?",
+      deviceId, now, code,
     ).one().count;
     if (perDevice >= MAX_ACTIVE_CUSTOM_CODES_PER_DEVICE) return true;
     const perShard = sql.exec<{ count: number }>(
-      "SELECT COUNT(*) AS count FROM codes WHERE reusable = 1 AND expires_at > ? AND substr(code, 1, 1) = ?",
-      now, code[0],
+      "SELECT COUNT(*) AS count FROM codes WHERE reusable = 1 AND expires_at > ? AND substr(code, 1, 1) = ? AND code <> ?",
+      now, code[0], code,
     ).one().count;
     return perShard >= MAX_ACTIVE_CUSTOM_CODES_PER_SHARD;
   }

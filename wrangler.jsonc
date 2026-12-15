@@ -7,6 +7,16 @@
   "main": "apps/server/src/index.ts",
   "compatibility_date": "2026-12-06",
   "send_metrics": false,
+  "vars": {
+    // The Worker reads the caller's address only from this header. Cloudflare's
+    // production edge overwrites CF-Connecting-IP on every request, so it is
+    // trustworthy there and per-address quotas are on by default. wrangler dev
+    // passes a locally supplied value through unchanged (the test suite uses
+    // that to exercise per-address quotas); a self-hosted deployment behind a
+    // reverse proxy must overwrite this header itself before enabling it, and
+    // otherwise must set it to "none" so only device/global quotas apply.
+    "TRUSTED_CLIENT_IP_HEADER": "CF-Connecting-IP"
+  },
   "exports": {
     "DeviceDO": { "type": "durable-object", "storage": "sqlite" },
     "PairingDO": { "type": "durable-object", "storage": "sqlite" },

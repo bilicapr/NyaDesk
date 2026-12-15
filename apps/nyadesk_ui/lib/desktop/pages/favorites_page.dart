@@ -8,16 +8,19 @@ import '../data/favorites.dart';
 /// "收藏设备" page: the saved-peer list, its add/edit dialog, and a one-click
 /// connect that carries the saved code so the peer needs no approval prompt.
 class FavoritesPage extends StatefulWidget {
-  const FavoritesPage({super.key, required this.controller});
+  const FavoritesPage({super.key, required this.controller, this.store});
 
   final AppController controller;
+
+  /// Overridable in tests; production uses the per-user favourites file.
+  final FavoriteStore? store;
 
   @override
   State<FavoritesPage> createState() => _FavoritesPageState();
 }
 
 class _FavoritesPageState extends State<FavoritesPage> {
-  final _store = FavoriteStore();
+  late final FavoriteStore _store = widget.store ?? FavoriteStore();
   List<FavoriteDevice> _devices = const [];
   String _status = '';
   bool _failed = false;
@@ -31,9 +34,19 @@ class _FavoritesPageState extends State<FavoritesPage> {
   }
 
   Future<void> _reload() async {
-    final devices = await _store.load();
-    if (!mounted) return;
-    setState(() => _devices = devices);
+    try {
+      final devices = await _store.load();
+      if (!mounted) return;
+      setState(() => _devices = devices);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _failed = true;
+        _status = _strings.pick('Could not read favourites: ',
+                '无法读取收藏设备：', '無法讀取收藏裝置：', 'お気に入りを読み込めませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   Future<void> _edit([FavoriteDevice? device]) async {
@@ -49,16 +62,36 @@ class _FavoritesPageState extends State<FavoritesPage> {
     } else {
       next.add(result);
     }
-    await _store.save(next);
-    await _reload();
+    try {
+      await _store.save(next);
+      await _reload();
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _failed = true;
+        _status = _strings.pick('Could not save favourites: ',
+                '无法保存收藏设备：', '無法儲存收藏裝置：', 'お気に入りを保存できませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   Future<void> _remove(FavoriteDevice device) async {
-    await _store.save([
-      for (final entry in _devices)
-        if (entry.id != device.id) entry,
-    ]);
-    await _reload();
+    try {
+      await _store.save([
+        for (final entry in _devices)
+          if (entry.id != device.id) entry,
+      ]);
+      await _reload();
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _failed = true;
+        _status = _strings.pick('Could not update favourites: ',
+                '无法更新收藏设备：', '無法更新收藏裝置：', 'お気に入りを更新できませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   Future<void> _connect(FavoriteDevice device) async {

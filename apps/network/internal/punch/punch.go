@@ -24,6 +24,10 @@ const (
 	MaxCandidates = 24
 	stunCacheTTL  = 60 * time.Second
 	probeGrace    = 60 * time.Millisecond
+	// maxProbePackets caps one Probe invocation across all targets (and reply
+	// datagrams). Without it 24 signaled candidates turn into ~1000 datagrams
+	// per round; a peer can list up to MaxCandidates entries in one offer.
+	maxProbePackets = 384
 
 	// Signaling can deliver the peer's offer/answer seconds after the other side
 	// already started probing. Those probes arrive at a socket that has no
@@ -857,12 +861,85 @@ func CandidateAddr(candidate signal.Candidate) (netip.AddrPort, error) {
 		return a, err
 	}
 	ip := a.Addr()
-	if a.Port() == 0 || ip.Zone() != "" || ip.Is4In6() || (!ip.IsGlobalUnicast() && !ip.IsLoopback()) ||
+	// Loopback candidates are only meaningful for the in-process loopback
+	// selftest; a real peer may never steer us at 127.0.0.0/8 or ::1.
+	loopbackOK := ip.IsLoopback() && allowLoopbackCandidates()
+	if a.Port() == 0 || ip.Zone() != "" || ip.Is4In6() || (!ip.IsGlobalUnicast() && !loopbackOK) ||
 		(ip.Is4() && candidate.Family != "ipv4") || (ip.Is6() && candidate.Family != "ipv6") ||
 		(candidate.Type != "host" && candidate.Type != "srflx") {
 		return netip.AddrPort{}, fmt.Errorf("invalid candidate %q", candidate.Addr)
 	}
 	return a, nil
+}
+
+// localAddrSet collects this host's own addresses so a peer cannot make us
+// probe or spray ourselves by advertising one of our addresses as its own.
+func (s Sockets) localAddrSet() map[netip.Addr]bool {
+	out := make(map[netip.Addr]bool)
+	for _, socket := range s.all() {
+		if local, ok := socket.conn.LocalAddr().(*net.UDPAddr); ok && local != nil {
+			if ip, ok := netip.AddrFromSlice(local.IP); ok {
+				out[ip.Unmap()] = true
+			}
+		}
+	}
+	for _, prefix := range interfacePrefixes(s.logger()) {
+		out[prefix.Addr().Unmap()] = true
+	}
+	for _, prefix := range discoverLocalAddrs() {
+		out[prefix.Addr().Unmap()] = true
+	}
+	return out
+}
+
+// trustedCandidate reports whether a signaled peer candidate may be contacted
+// directly. Private and CGNAT addresses stay allowed here because LAN peers
+// advertise them as host candidates; loopback, link-local, multicast,
+// broadcast, unspecified and our own addresses never are. Loopback is only
+// usable when the selftest opt-in is set.
+func trustedCandidate(addr netip.AddrPort, allowLoopback bool, local map[netip.Addr]bool) bool {
+	ip := addr.Addr().Unmap()
+	if !ip.IsValid() {
+		return false
+	}
+	if ip.IsLoopback() {
+		return allowLoopback
+	}
+	if ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		return false
+	}
+	if ip.Is4() {
+		b := ip.As4()
+		if b == [4]byte{255, 255, 255, 255} || b[0] == 0 {
+			return false
+		}
+	}
+	if local[ip] {
+		// A public address of our own is always off limits: a peer advertising
+		// it would aim probes at our own NAT/router-facing surface. Private
+		// addresses of this host stay usable for direct probes because two
+		// instances on one machine (and the mobile engine e2e fixture) are a
+		// legitimate LAN-like path; the spray still never targets them.
+		return allowLoopback || ip.IsPrivate()
+	}
+	return ip.IsGlobalUnicast()
+}
+
+// sprayableCandidate is the narrower trust rule for the port-window spray.
+// Only globally routable IPv4 addresses are sprayed: spraying a private or
+// CGNAT peer would turn our socket into a LAN scanner without any NAT benefit.
+func sprayableCandidate(addr netip.AddrPort, allowLoopback bool, local map[netip.Addr]bool) bool {
+	ip := addr.Addr().Unmap()
+	if !trustedCandidate(addr, allowLoopback, local) {
+		return false
+	}
+	if ip.IsLoopback() {
+		return allowLoopback
+	}
+	if ip.IsPrivate() || isVirtualOrDeprioritizedIP(ip) {
+		return false
+	}
+	return ip.IsGlobalUnicast()
 }
 
 func orderEndpoints(received []netip.AddrPort) []netip.AddrPort {
@@ -893,11 +970,18 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 	var targets []netip.AddrPort
 	seen := make(map[netip.AddrPort]bool)
 	hasIPv6Target := false
+	local := s.localAddrSet()
+	loopbackOK := allowLoopbackCandidates()
 	add := func(c signal.Candidate) {
 		a, err := CandidateAddr(c)
 		if err != nil {
 			log.Debug("probe candidate skipped", "addr", c.Addr, "family", c.Family, "type", c.Type,
 				"reason", "invalid candidate", "error", err)
+			return
+		}
+		if !trustedCandidate(a, loopbackOK, local) {
+			log.Debug("probe candidate skipped", "addr", c.Addr, "family", c.Family, "type", c.Type,
+				"reason", "untrusted candidate address")
 			return
 		}
 		if s.For(a) == nil {
@@ -928,6 +1012,9 @@ func (s Sockets) Probe(ctx context.Context, id uint64, candidates []signal.Candi
 	var packetsSent, sendErrors, rounds int
 	var firstSendErr error
 	send := func(to netip.AddrPort) {
+		if packetsSent >= maxProbePackets {
+			return
+		}
 		packetsSent++
 		if _, err := s.For(to).WriteTo(probe[:], net.UDPAddrFromAddrPort(to)); err != nil {
 			sendErrors++
@@ -1079,13 +1166,18 @@ type SprayResult struct {
 
 const (
 	// DefaultSprayWindow pre-authorises this many ports either side of every
-	// observed public port. Measured carrier NATs allocate inside a ~200 port
-	// band, so a 1024 port window covers them with room to spare.
-	DefaultSprayWindow = 1024
-	// DefaultSprayMaxPackets caps one spray at roughly 0.3 s of datagrams.
-	DefaultSprayMaxPackets = 8192
+	// observed public port. It stays wide enough to cover typical carrier NAT
+	// port bands but no longer turns one signaled address into a 2049-port scan.
+	DefaultSprayWindow = 128
+	// DefaultSprayMaxPackets caps one spray at 384 datagrams (12 KiB).
+	DefaultSprayMaxPackets = 384
+	// Callers can widen the window for diagnostics, up to these hard limits.
+	maxSprayWindow     = 256
+	maxSprayMaxPackets = 512
+	// maxSprayWindows limits how many signaled addresses one spray fans out to.
+	maxSprayWindows = 4
 	// sprayBatch is how many datagrams are emitted before yielding the CPU.
-	sprayBatch = 256
+	sprayBatch = 64
 )
 
 // Spray pre-authorises a window of peer ports on the local NAT.
@@ -1104,12 +1196,20 @@ func (s Sockets) Spray(ctx context.Context, id uint64, candidates []signal.Candi
 	if window <= 0 {
 		window = DefaultSprayWindow
 	}
+	if window > maxSprayWindow {
+		window = maxSprayWindow
+	}
 	budget := opts.MaxPackets
 	if budget <= 0 {
 		budget = DefaultSprayMaxPackets
 	}
+	if budget > maxSprayMaxPackets {
+		budget = maxSprayMaxPackets
+	}
 	probe := ProbePacket(id)
 	result := SprayResult{}
+	local := s.localAddrSet()
+	loopbackOK := allowLoopbackCandidates()
 
 	type window4 struct {
 		ip    netip.Addr
@@ -1118,6 +1218,7 @@ func (s Sockets) Spray(ctx context.Context, id uint64, candidates []signal.Candi
 		count int
 	}
 	var windows []window4
+	seenWindows := make(map[netip.AddrPort]bool)
 	for _, c := range candidates {
 		if c.Family != "ipv4" || c.Type != "srflx" {
 			continue
@@ -1126,9 +1227,19 @@ func (s Sockets) Spray(ctx context.Context, id uint64, candidates []signal.Candi
 		if err != nil || !addr.Addr().Is4() || addr.Addr().IsUnspecified() || addr.Port() == 0 {
 			continue
 		}
+		if !sprayableCandidate(addr, loopbackOK, local) {
+			continue
+		}
 		if s.For(addr) == nil {
 			continue
 		}
+		if seenWindows[addr] {
+			continue
+		}
+		if len(windows) >= maxSprayWindows {
+			break
+		}
+		seenWindows[addr] = true
 		base := int(addr.Port())
 		low, high := base-window, base+window
 		if low < 1 {
@@ -1141,7 +1252,7 @@ func (s Sockets) Spray(ctx context.Context, id uint64, candidates []signal.Candi
 			count: high - low + 1})
 	}
 	if len(windows) == 0 {
-		result.Skipped = "no public ipv4 candidates"
+		result.Skipped = "no trusted public ipv4 srflx candidates"
 		result.Duration = time.Since(start)
 		return result
 	}

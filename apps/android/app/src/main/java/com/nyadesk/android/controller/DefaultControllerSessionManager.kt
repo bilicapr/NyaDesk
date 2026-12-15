@@ -17,12 +17,18 @@ import com.nyadesk.android.core.VideoFrame
 import com.nyadesk.android.domain.devices.isPairingCode
 import com.nyadesk.android.net.FileTransferTransport
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Abstraction over [VideoDecoder] allowing pure-JVM unit tests of [DefaultControllerSessionManager]
@@ -94,6 +100,14 @@ class DefaultControllerSessionManager internal constructor(
     @Volatile
     private var activeSessionId: String? = null
 
+    /**
+     * Monotonic token of the current connect transaction. Every connect()/connectByPairingCode()
+     * starts a new one; disconnect(), close() and a cancelled caller invalidate it. A handshake
+     * result whose generation is no longer current is never adopted (F-12): the session the
+     * engine created is closed instead of turning into a ghost session behind an idle UI.
+     */
+    private val connectGeneration = AtomicLong(0L)
+
     @Volatile
     private var surfaceSessionId: String? = null
 
@@ -158,26 +172,82 @@ class DefaultControllerSessionManager internal constructor(
             clipboardSyncEnabled = preservedClipboardSync,
         )
 
-        val result = transport.connect(request)
-        result.onSuccess { sid ->
+        val generation = connectGeneration.incrementAndGet()
+        return awaitConnect(request, generation)
+    }
+
+    /**
+     * Runs the native handshake for [generation]. The transport call is a blocking JNI RPC that
+     * cannot be interrupted, so it runs to completion under [NonCancellable] and its outcome is
+     * then either adopted or discarded. That way a cancellation (disconnect, foreground-service
+     * stop, Activity teardown) always observes the session id the engine allocated and closes it,
+     * and a late result can never overwrite a newer transaction or revive a cancelled one.
+     */
+    private suspend fun awaitConnect(request: ConnectRequest, generation: Long): Result<String> {
+        val result = withContext(NonCancellable) {
+            try {
+                transport.connect(request)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+        if (!currentCoroutineContext().isActive) {
+            result.getOrNull()?.let { sid -> runCatching { transport.closeSession(sid) } }
+            cancelPendingConnect(generation)
+            throw CancellationException("Connection cancelled")
+        }
+        result.onFailure { err ->
             synchronized(sessionLock) {
+                if (connectGeneration.get() != generation) return@onFailure
+                activeSessionId = null
+                decoder.setExpectedSessionId(null)
+                _state.update { curr ->
+                    curr.copy(
+                        sessionId = null,
+                        connectionState = SessionStateEvent.STATE_FAILED,
+                        errorMessage = err.message ?: "Connection failed",
+                        recoverable = true,
+                    )
+                }
+            }
+        }
+        val sid = result.getOrNull() ?: return result
+        val adopted = synchronized(sessionLock) {
+            if (connectGeneration.get() != generation) {
+                false
+            } else {
                 activeSessionId = sid
                 decoder.setExpectedSessionId(SessionIdCodec.parseU64(sid))
                 _state.update { it.copy(sessionId = sid, errorMessage = null, recoverable = false) }
-            }
-        }.onFailure { err ->
-            activeSessionId = null
-            decoder.setExpectedSessionId(null)
-            _state.update { curr ->
-                curr.copy(
-                    sessionId = null,
-                    connectionState = SessionStateEvent.STATE_FAILED,
-                    errorMessage = err.message ?: "Connection failed",
-                    recoverable = true,
-                )
+                true
             }
         }
+        if (!adopted) {
+            // The user cancelled or a newer connect superseded this handshake while the RPC was
+            // in flight. The engine has created the session already, so close it there as well;
+            // leaving it open is exactly the ghost session (no foreground service, no sid in UI).
+            runCatching { transport.closeSession(sid) }
+            return Result.failure(IllegalStateException("Connection cancelled"))
+        }
         return result
+    }
+
+    /** Invalidates [generation] and returns to idle when the caller was cancelled mid-connect. */
+    private fun cancelPendingConnect(generation: Long) {
+        synchronized(sessionLock) {
+            if (connectGeneration.get() != generation) return
+            connectGeneration.incrementAndGet()
+            if (activeSessionId != null) return
+            decoder.setExpectedSessionId(null)
+            decoder.resetSession()
+            clipboardSyncAnnounced = false
+            clipboardSync?.setSessionActive(false)
+            fileTransfer?.onSessionEnded()
+            _state.value = ControllerSessionState(
+                touchMode = _state.value.touchMode,
+                clipboardSyncEnabled = _state.value.clipboardSyncEnabled,
+            )
+        }
     }
 
     override suspend fun connectByPairingCode(
@@ -203,31 +273,68 @@ class DefaultControllerSessionManager internal constructor(
             clipboardSyncEnabled = preservedClipboardSync,
         )
 
-        val lookup = transport.joinPairing(trimmedCode, password)
+        // The lookup belongs to the same cancellable transaction: a late pairing result must
+        // not start a handshake after the user (or the foreground service) cancelled.
+        val generation = connectGeneration.incrementAndGet()
+        val lookup = withContext(NonCancellable) {
+            try {
+                transport.joinPairing(trimmedCode, password)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+        if (!currentCoroutineContext().isActive) {
+            cancelPendingConnect(generation)
+            throw CancellationException("Connection cancelled")
+        }
         val target = lookup.getOrElse { err ->
-            _state.update { curr ->
-                curr.copy(
-                    connectionState = SessionStateEvent.STATE_FAILED,
-                    errorMessage = err.message ?: "Pairing lookup failed",
-                    recoverable = true,
-                )
+            synchronized(sessionLock) {
+                if (connectGeneration.get() == generation) {
+                    _state.update { curr ->
+                        curr.copy(
+                            connectionState = SessionStateEvent.STATE_FAILED,
+                            errorMessage = err.message ?: "Pairing lookup failed",
+                            recoverable = true,
+                        )
+                    }
+                }
             }
             return Result.failure(err)
         }
 
-        return connect(
-            request = ConnectRequest(
-                deviceId = target.deviceId,
-                password = password,
-                pairingCode = trimmedCode,
-                mode = mode,
-            ),
-            peerLabel = target.deviceId,
+        val request = ConnectRequest(
+            deviceId = target.deviceId,
+            password = password,
+            pairingCode = trimmedCode,
+            mode = mode,
         )
+        val started = synchronized(sessionLock) {
+            if (connectGeneration.get() != generation) {
+                false
+            } else {
+                _state.value = ControllerSessionState(
+                    sessionId = null,
+                    peerDeviceId = request.deviceId,
+                    peerLabel = target.deviceId,
+                    connectionState = SessionStateEvent.STATE_CONNECTING,
+                    permission = SessionPermission(
+                        view = true,
+                        control = request.mode == ConnectRequest.MODE_CONTROL,
+                    ),
+                    touchMode = preservedTouchMode,
+                    clipboardSyncEnabled = preservedClipboardSync,
+                )
+                true
+            }
+        }
+        if (!started) return Result.failure(IllegalStateException("Connection cancelled"))
+        return awaitConnect(request, generation)
     }
 
     override suspend fun disconnect() {
         val sid = synchronized(sessionLock) {
+            // Invalidate any in-flight connect: its late result must not be adopted.
+            connectGeneration.incrementAndGet()
             val sessionId = activeSessionId
             releaseAllInputs()
             activeSessionId = null
@@ -430,6 +537,7 @@ class DefaultControllerSessionManager internal constructor(
 
     override fun close() {
         synchronized(sessionLock) {
+            connectGeneration.incrementAndGet()
             releaseAllInputs()
             activeSessionId = null
         }

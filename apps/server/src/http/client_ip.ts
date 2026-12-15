@@ -1,4 +1,4 @@
-import { normalizeSource } from "../pairing/rate_limit";
+import { normalizeSource } from "../rate_limit";
 import type { Env } from "../types";
 
 /**

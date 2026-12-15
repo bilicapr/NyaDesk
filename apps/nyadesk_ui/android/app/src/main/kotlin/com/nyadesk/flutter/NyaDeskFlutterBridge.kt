@@ -160,9 +160,11 @@ internal class NyaDeskFlutterBridge(
                 }
                 "releaseInputs" -> releaseInputs(call.argument("sessionId"))
                 "forceIdr" -> {
-                    val sessionId = sessionFor(call, control = true)
+                    // A keyframe request is view-level: viewers may refresh the picture
+                    // (Dart keyframe() is gated on canView), matching Go's force_idr policy.
+                    val sessionId = sessionFor(call)
                     if (sessionId == null) {
-                        result.error("PERMISSION_DENIED", "View-only session cannot send control messages", null)
+                        result.error("PERMISSION_DENIED", "No visible session to refresh", null)
                         return
                     }
                     vm.requestForceIdr(sessionId)

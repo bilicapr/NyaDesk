@@ -129,6 +129,11 @@ pub struct CaptureError {
     source: Option<WinError>,
     /// The desktop texture used a format this backend cannot read (HDR/10-bit).
     unsupported_format: bool,
+    /// The desktop is temporarily not capturable (empty / 0x0 desktop texture
+    /// while the monitor sleeps or the resolution changes, or the GDI BitBlt
+    /// fallback is temporarily unavailable). This is a recoverable state and
+    /// must not burn the host's fatal frame-retry budget.
+    desktop_unavailable: bool,
 }
 
 impl CaptureError {
@@ -138,6 +143,7 @@ impl CaptureError {
             detail: None,
             source: None,
             unsupported_format: false,
+            desktop_unavailable: false,
         }
     }
 
@@ -148,6 +154,7 @@ impl CaptureError {
             detail: Some(detail.into()),
             source: None,
             unsupported_format: false,
+            desktop_unavailable: false,
         }
     }
 
@@ -157,6 +164,19 @@ impl CaptureError {
             detail: Some(detail.into()),
             source: None,
             unsupported_format: true,
+            desktop_unavailable: false,
+        }
+    }
+
+    /// The desktop cannot be captured right now but should be retried later
+    /// without counting towards the fatal session teardown budget.
+    fn desktop_unavailable(operation: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            operation,
+            detail: Some(detail.into()),
+            source: None,
+            unsupported_format: false,
+            desktop_unavailable: true,
         }
     }
 
@@ -170,6 +190,7 @@ impl CaptureError {
             detail: None,
             source: Some(source),
             unsupported_format: false,
+            desktop_unavailable: false,
         }
     }
 
@@ -182,6 +203,9 @@ impl CaptureError {
     /// True when capture failed due to a recoverable desktop transition such as
     /// UAC elevation, lock screen, fast user switch, or temporary session disconnect.
     pub fn is_transient_desktop_blocked(&self) -> bool {
+        if self.desktop_unavailable {
+            return true;
+        }
         self.source.as_ref().is_some_and(|error| {
             matches!(
                 error.code(),
@@ -202,6 +226,34 @@ impl CaptureError {
             )
         })
     }
+}
+
+/// Classifies a desktop texture descriptor before any copy or readback.
+///
+/// A zero-sized texture means the desktop is temporarily unavailable (monitor
+/// asleep / mode switch), not a fatal error. A non-empty texture in a format
+/// this backend cannot read is reported as `unsupported_format` so capture can
+/// degrade to GDI BitBlt instead of retrying the same frame forever.
+fn desktop_texture_error(
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    supported_format: bool,
+    unsupported_operation: &'static str,
+) -> Option<CaptureError> {
+    if width == 0 || height == 0 {
+        return Some(CaptureError::desktop_unavailable(
+            "desktop texture is empty",
+            format!("format={}, {}x{}", format.0, width, height),
+        ));
+    }
+    if !supported_format {
+        return Some(CaptureError::unsupported_format(
+            unsupported_operation,
+            format!("format={}, {}x{}", format.0, width, height),
+        ));
+    }
+    None
 }
 
 impl fmt::Display for CaptureError {
@@ -493,23 +545,37 @@ struct GdiSurface {
     height: u32,
 }
 
+/// GDI BitBlt fallback fails while the desktop is locked, asleep, or changing
+/// display mode. Treat it as a recoverable display state, not a fatal capture
+/// error, so the host keeps the session alive and retries.
+const GDI_FALLBACK_DETAIL: &str = "the desktop is locked, asleep, or changing display mode";
+
 impl GdiSurface {
     fn create(width: u32, height: u32) -> Result<Self> {
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
-                return Err(CaptureError::message("GDI GetDC failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI GetDC failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
             let mem_dc = CreateCompatibleDC(Some(screen_dc));
             if mem_dc.is_invalid() {
                 let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::message("GDI CreateCompatibleDC failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI CreateCompatibleDC failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
             let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
             if bitmap.is_invalid() {
                 let _ = DeleteDC(mem_dc);
                 let _ = ReleaseDC(None, screen_dc);
-                return Err(CaptureError::message("GDI CreateCompatibleBitmap failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI CreateCompatibleBitmap failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
             let old = SelectObject(mem_dc, bitmap.into());
             let _ = ReleaseDC(None, screen_dc);
@@ -540,9 +606,14 @@ impl GdiFallback {
         let info = monitors
             .get(screen as usize)
             .or_else(|| monitors.first())
-            .ok_or_else(|| CaptureError::message("no monitor available for GDI fallback"))?;
+            .ok_or_else(|| {
+                CaptureError::desktop_unavailable("no monitor available for GDI fallback", GDI_FALLBACK_DETAIL)
+            })?;
         if info.width == 0 || info.height == 0 {
-            return Err(CaptureError::message("empty monitor dimensions for GDI fallback"));
+            return Err(CaptureError::desktop_unavailable(
+                "empty monitor dimensions for GDI fallback",
+                GDI_FALLBACK_DETAIL,
+            ));
         }
         Ok(Self {
             left: info.left,
@@ -584,12 +655,18 @@ impl GdiFallback {
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
-                return Err(CaptureError::message("GDI GetDC failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI GetDC failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
             let blt = BitBlt(surface.mem_dc, 0, 0, w, h, Some(screen_dc), left, top, SRCCOPY);
             let _ = ReleaseDC(None, screen_dc);
             if blt.is_err() {
-                return Err(CaptureError::message("GDI BitBlt failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI BitBlt failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
 
             let mut bmi = BITMAPINFO::default();
@@ -613,7 +690,10 @@ impl GdiFallback {
                 DIB_RGB_COLORS,
             );
             if lines == 0 {
-                return Err(CaptureError::message("GDI GetDIBits failed"));
+                return Err(CaptureError::desktop_unavailable(
+                    "GDI GetDIBits failed",
+                    GDI_FALLBACK_DETAIL,
+                ));
             }
         }
 
@@ -1184,10 +1264,14 @@ impl Pipeline {
                 | DXGI_FORMAT_R10G10B10A2_UNORM
                 | DXGI_FORMAT_R16G16B16A16_FLOAT
         );
-        if !supported_gpu_fmt || desc.Width == 0 || desc.Height == 0 {
-            return Err(CaptureError::message(
-                "expected a nonempty BGRA8 or HDR desktop texture",
-            ));
+        if let Some(error) = desktop_texture_error(
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            supported_gpu_fmt,
+            "desktop texture format is not supported for GPU conversion",
+        ) {
+            return Err(error);
         }
 
         // For CpuI420 (software encoder fallback) with BGRA8 input, go directly
@@ -1252,13 +1336,14 @@ impl Pipeline {
     ) -> Result<Frame> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width == 0 || desc.Height == 0 {
-            // Report what came back: an HDR/10-bit desktop texture (or a 0x0
-            // frame while the monitor sleeps) is the usual culprit.
-            return Err(CaptureError::unsupported_format(
-                "desktop texture format is not BGRA8",
-                format!("format={}, {}x{}", desc.Format.0, desc.Width, desc.Height),
-            ));
+        if let Some(error) = desktop_texture_error(
+            desc.Width,
+            desc.Height,
+            desc.Format,
+            desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
+            "desktop texture format is not BGRA8",
+        ) {
+            return Err(error);
         }
         let source_size = (desc.Width as usize, desc.Height as usize);
         let (width, height) = rotated_dimensions(source_size, self.rotation)?;
@@ -1578,6 +1663,10 @@ fn copy_nv12_planes_into(
 mod tests {
     use super::*;
 
+    /// DXGI_FORMAT_R8G8B8A8_UNORM (28): a valid non-BGRA format this backend
+    /// does not list as supported.
+    const RGBA8: DXGI_FORMAT = DXGI_FORMAT(28);
+
     #[test]
     fn fixed_canvas_h264_roundtrip() {
         use crate::decode::h264::H264Decoder;
@@ -1705,6 +1794,72 @@ mod tests {
                 pixels.iter().step_by(4).copied().collect::<Vec<_>>(),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn empty_desktop_texture_is_transient_not_fatal() {
+        for (format, supported, operation) in [
+            (DXGI_FORMAT_B8G8R8A8_UNORM, true, "desktop texture format is not BGRA8"),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, true, "desktop texture format is not supported for GPU conversion"),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, true, "desktop texture format is not supported for GPU conversion"),
+            (RGBA8, false, "desktop texture format is not BGRA8"),
+        ] {
+            for (width, height) in [(0, 0), (0, 1080), (1920, 0)] {
+                let error = desktop_texture_error(width, height, format, supported, operation)
+                    .expect("an empty texture must be rejected");
+                assert!(error.is_transient_desktop_blocked(), "{error}");
+                assert!(!error.is_unsupported_format(), "{error}");
+                let text = error.to_string();
+                assert!(text.contains(&format!("{}x{}", width, height)), "{text}");
+                assert!(text.contains(&format!("format={}", format.0)), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_nonempty_format_degrades_without_touching_hdr_formats() {
+        for supported_format in [
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ] {
+            assert!(
+                desktop_texture_error(1920, 1080, supported_format, true, "unused").is_none(),
+                "supported format {:?} must not be rejected",
+                supported_format
+            );
+        }
+        for (format, supported, operation) in [
+            (RGBA8, false, "desktop texture format is not BGRA8"),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, false, "desktop texture format is not supported for GPU conversion"),
+        ] {
+            let error = desktop_texture_error(1920, 1080, format, supported, operation)
+                .expect("unsupported format must be rejected");
+            assert!(error.is_unsupported_format(), "{error}");
+            assert!(!error.is_transient_desktop_blocked(), "{error}");
+            assert_eq!(error.operation, operation);
+            let text = error.to_string();
+            assert!(text.contains("1920x1080"), "{text}");
+            assert!(text.contains(&format!("format={}", format.0)), "{text}");
+        }
+    }
+
+    #[test]
+    fn gdi_fallback_failures_are_recoverable_desktop_states() {
+        for operation in [
+            "GDI GetDC failed",
+            "GDI CreateCompatibleDC failed",
+            "GDI CreateCompatibleBitmap failed",
+            "GDI BitBlt failed",
+            "GDI GetDIBits failed",
+            "no monitor available for GDI fallback",
+            "empty monitor dimensions for GDI fallback",
+        ] {
+            let error = CaptureError::desktop_unavailable(operation, GDI_FALLBACK_DETAIL);
+            assert!(error.is_transient_desktop_blocked(), "{error}");
+            assert!(!error.is_unsupported_format(), "{error}");
+            assert!(error.to_string().contains(operation));
         }
     }
 }

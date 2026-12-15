@@ -7,6 +7,30 @@ import 'package:nyadesk_ui/domain/device_ids.dart';
 // desktop pages import them through this file, where they always came from.
 export 'package:nyadesk_ui/domain/device_ids.dart' show isDeviceId, isPairingCode;
 
+/// Raised when favourites or recent history cannot be written to disk.
+///
+/// P3: the store never lets a raw filesystem error escape unexplained; the
+/// pages catch this and tell the user the list was not saved.
+class LocalStoreException implements Exception {
+  const LocalStoreException(this.path, this.cause);
+
+  final String path;
+  final Object cause;
+
+  @override
+  String toString() => 'could not write $path: $cause';
+}
+
+Future<void> _writeJson(String path, Object? value) async {
+  final file = File(path);
+  try {
+    await file.parent.create(recursive: true);
+    await file.writeAsString(jsonEncode(value), flush: true);
+  } on Object catch (error) {
+    throw LocalStoreException(path, error);
+  }
+}
+
 /// A saved peer, mirroring the Qt build's `favorites/items` record: the device
 /// id, an optional alias shown instead of the id, and an optional six-character
 /// code that lets a connect skip the remote approval prompt.
@@ -29,12 +53,15 @@ class FavoriteDevice {
 
   static FavoriteDevice? fromJson(Object? raw) {
     if (raw is! Map) return null;
-    final id = (raw['id'] as String?)?.trim().toUpperCase() ?? '';
+    final rawId = raw['id'];
+    final id = rawId is String ? rawId.trim().toUpperCase() : '';
     if (!isDeviceId(id)) return null;
+    final rawAlias = raw['alias'];
+    final rawCode = raw['code'];
     return FavoriteDevice(
       id: id,
-      alias: (raw['alias'] as String?) ?? '',
-      code: (raw['code'] as String?) ?? '',
+      alias: rawAlias is String ? rawAlias : '',
+      code: rawCode is String ? rawCode : '',
     );
   }
 }
@@ -71,12 +98,9 @@ class FavoriteStore {
   }
 
   Future<void> save(List<FavoriteDevice> devices) async {
-    final file = File(_path);
-    await file.parent.create(recursive: true);
-    await file.writeAsString(
-      jsonEncode([for (final device in devices) device.toJson()]),
-      flush: true,
-    );
+    await _writeJson(_path, [
+      for (final device in devices) device.toJson(),
+    ]);
   }
 }
 
@@ -130,8 +154,6 @@ class RecentStore {
   Future<void> clear() => _write(const []);
 
   Future<void> _write(List<String> ids) async {
-    final file = File(_path);
-    await file.parent.create(recursive: true);
-    await file.writeAsString(jsonEncode(ids), flush: true);
+    await _writeJson(_path, ids);
   }
 }

@@ -3,6 +3,7 @@ import { hashToken, invalidDeviceToken, isDeviceId, readBearer } from "./auth";
 import { respond, upgradeRequired } from "./http/protocol";
 import { BATCH_PROTOCOL, sendRelayFrame, validRelayFrame } from "./relay/batch";
 import { isRelayRole, readRelayTarget, type RelayTarget } from "./relay/protocol";
+import { MAX_ROOM_PARTICIPANTS } from "./relay/quota";
 import { fail, isObject, type Env } from "./types";
 import { closeSocket, isWebSocketUpgrade, upgradeSocket } from "./websocket";
 
@@ -46,6 +47,11 @@ export function relayRoomName(sessionId: string, deviceId: string, peerId: strin
 function readInterval(value: unknown, fallback: number): number {
   const parsed = typeof value === "string" ? Number(value) : Number.NaN;
   return Number.isFinite(parsed) && parsed >= MIN_INTERVAL_MS ? Math.floor(parsed) : fallback;
+}
+
+/** The relay lease configured for this deployment; shared with the Worker's admission quota. */
+export function relayLeaseMs(env: Env & { RELAY_LEASE_MS?: string }): number {
+  return readInterval(env.RELAY_LEASE_MS, DEFAULT_LEASE_MS);
 }
 
 function sameEndpoint(a: RelayAttachment, b: RelayAttachment): boolean {
@@ -101,11 +107,18 @@ export class RelayDO extends DurableObject<RelayEnv> {
         return respond(fail("AUTH_FAILED", "Relay peer mismatch", 403));
       }
     }
+    // A room is a two-endpoint tunnel; a third distinct endpoint is refused
+    // rather than admitted alongside the pair.
+    const others = active.filter((participant) => !sameEndpoint(participant.member, member));
+    if (others.length >= MAX_ROOM_PARTICIPANTS) {
+      return respond(fail("RATE_LIMITED", "Relay room is full", 429));
+    }
 
     // Confirm ownership of the room before changing any existing socket.
     const response = upgradeSocket(this.ctx, member, batched ? BATCH_PROTOCOL : undefined);
     this.participants = undefined;
     this.checkedAt.set(member.deviceId, now);
+    await this.extendReservations([member.deviceId], now, this.leaseMs);
     for (const participant of active) {
       if (sameEndpoint(participant.member, member)) {
         this.retire(participant.socket, participant.member, 1000, "Replaced by newer relay socket");
@@ -152,12 +165,14 @@ export class RelayDO extends DurableObject<RelayEnv> {
     const renewedUntil = now + leaseMs;
     const renewBelow = leaseMs / 2;
     let extended = false;
+    const extendedDevices = new Set<string>();
     for (const { socket, member } of this.activeParticipants()) {
       if (socket.readyState !== WebSocket.OPEN || member.retired) continue;
       if (member.leaseUntil - now < renewBelow) {
         member.leaseUntil = renewedUntil;
         socket.serializeAttachment(member);
         extended = true;
+        extendedDevices.add(member.deviceId);
       }
       if (!arePeers(sender, member)) continue;
       try {
@@ -166,7 +181,10 @@ export class RelayDO extends DurableObject<RelayEnv> {
         this.disconnect(socket, 1011, "Relay send failed");
       }
     }
-    if (extended) await this.schedule();
+    if (extended) {
+      await this.extendReservations([...extendedDevices], now, leaseMs);
+      await this.schedule();
+    }
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -199,7 +217,19 @@ export class RelayDO extends DurableObject<RelayEnv> {
   }
 
   private get leaseMs(): number {
-    return readInterval(this.env.RELAY_LEASE_MS, DEFAULT_LEASE_MS);
+    return relayLeaseMs(this.env);
+  }
+
+  /**
+   * Keeps each device's room reservation in step with its renewed lease. A
+   * failed extension is not fatal: the reservation still has a multi-lease
+   * grace period and the next lease renewal tries again.
+   */
+  private async extendReservations(deviceIds: string[], now: number, leaseMs: number): Promise<void> {
+    const room = this.ctx.id.name;
+    if (!room) return;
+    await Promise.allSettled(deviceIds.map((deviceId) =>
+      this.env.DEVICE_DO.getByName(deviceId).extendRelay(room, now, leaseMs)));
   }
 
   private tokenCheckDue(member: RelayAttachment, now: number): boolean {

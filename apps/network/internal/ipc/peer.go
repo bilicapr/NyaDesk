@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +27,11 @@ type peer struct {
 	mouseNotify chan struct{}
 	done        chan struct{}
 	once        sync.Once
+	// lastSeen is the UnixNano of the last successfully read or written frame.
+	lastSeen atomic.Int64
 }
+
+func (p *peer) touch() { p.lastSeen.Store(time.Now().UnixNano()) }
 
 func (p *peer) close() {
 	p.once.Do(func() {
@@ -158,6 +163,7 @@ func (s *Server) write(p *peer) {
 				slog.Debug("ipc write failed", "media", p.media, "kind", f.kind, "error", err)
 				return
 			}
+			p.touch()
 		case <-p.mouseNotify:
 			if m := p.takeMouse(); m != nil {
 				if err := writeAndFlush(Input, m); err != nil {

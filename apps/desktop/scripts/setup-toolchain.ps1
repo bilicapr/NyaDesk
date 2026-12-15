@@ -1,13 +1,16 @@
 # NyaDesk dev toolchain bootstrap (Windows)
-# Installs: Go, Python, CMake, Ninja, aqtinstall, Qt6 (MSVC 2022 x64)
+# Installs the helper tools this script owns: Go and an embeddable Python.
+# The rest of the desktop toolchain is installed separately:
+#   - Rust (cargo): https://rustup.rs  (apps/core, apps/desktop/shell)
+#   - Flutter SDK (Windows desktop): https://docs.flutter.dev/get-started/install/windows
+#   - VS 2022 "Desktop development with C++" workload (needed by cargo and Flutter Windows)
+#   - Inno Setup 6 (ISCC.exe) for the Windows installer
+# There is no Qt / CMake / Ninja / aqtinstall dependency any more.
 # Idempotent: existing installs are skipped. No admin rights required.
 param(
     [string]$GoVersion = "1.27.4",
     [string]$PythonVersion = "3.13.17",
-    [string]$QtVersion = "6.8.3",
     [string]$InstallRoot = "$env:LOCALAPPDATA\Programs\NyaDeskTools",
-    [string]$QtRoot = "$env:LOCALAPPDATA\Qt",
-    [switch]$SkipQt,
     [switch]$SkipPython
 )
 
@@ -37,7 +40,6 @@ function Refresh-Path {
 }
 
 New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
-Ensure-Dir $QtRoot
 
 # ---------------------------------------------------------------- Go
 $goDir = Join-Path $InstallRoot "go"
@@ -105,69 +107,23 @@ if (-not (Test-Path -LiteralPath $pyExe) -and -not $SkipPython) {
     Remove-Item -LiteralPath $getPip -Force
 }
 if (-not (Test-Path -LiteralPath $pyExe)) {
-    Warn "python not found; skipping pip packages (CMake/Ninja/aqtinstall)"
+    Warn "python not found; skipping Python PATH setup"
 } else {
     Log "Using Python: $pyExe"
     Add-UserPath $pyDir
     Add-UserPath (Join-Path $pyDir "Scripts")
-    $pipIndex = "https://pypi.tuna.tsinghua.edu.cn/simple"
-    & $pyExe -m pip install --upgrade pip --quiet --index-url $pipIndex
-    if ($LASTEXITCODE -ne 0) { & $pyExe -m pip install --upgrade pip --quiet }
-    Log "Installing cmake, ninja, aqtinstall ..."
-    & $pyExe -m pip install --upgrade cmake ninja aqtinstall --quiet --index-url $pipIndex
-    if ($LASTEXITCODE -ne 0) {
-        & $pyExe -m pip install --upgrade cmake ninja aqtinstall --quiet
-    }
     Refresh-Path
 }
 
-# ---------------------------------------------------------------- Qt
-$qtPrefix = Join-Path $QtRoot "$QtVersion\msvc2022_64"
-$qmake = Join-Path $qtPrefix "bin\qmake.exe"
-if (-not (Test-Path -LiteralPath $qmake) -and -not $SkipQt) {
-    $aqtCmd = Get-Command aqt -ErrorAction SilentlyContinue
-    if (-not $aqtCmd) {
-        $candidates = @(
-            (Join-Path $pyDir "Scripts\aqt.exe"),
-            (Join-Path $env:APPDATA "Python\Python313\Scripts\aqt.exe"),
-            (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\Scripts\aqt.exe")
-        )
-        foreach ($c in $candidates) {
-            if (Test-Path -LiteralPath $c) { $aqtCmd = Get-Item -LiteralPath $c; break }
-        }
-    }
-    if (-not $aqtCmd) { throw "aqt not found; cannot install Qt" }
-    $aqtExe = $aqtCmd.Source
-    $qtMirror = "https://mirrors.tuna.tsinghua.edu.cn/qt/"
-    Log "Ensuring Qt $QtVersion win64_msvc2022_64 (this may download ~1-2 GB) ..."
-    & $aqtExe install-qt windows desktop $QtVersion win64_msvc2022_64 -O $QtRoot --base $qtMirror
-    if (-not (Test-Path -LiteralPath $qmake)) {
-        Warn "Qt mirror attempt did not produce qmake; retrying official download.qt.io"
-        & $aqtExe install-qt windows desktop $QtVersion win64_msvc2022_64 -O $QtRoot
-    }
-    if (-not (Test-Path -LiteralPath $qmake)) {
-        Warn "Qt $QtVersion failed; trying LTS 6.8.3"
-        & $aqtExe install-qt windows desktop 6.8.3 win64_msvc2022_64 -O $QtRoot --base $qtMirror
-    }
-} else {
-    if (Test-Path -LiteralPath $qmake) { Log "Qt already present at $qtPrefix" }
+# ---------------------------------------------------------------- manual steps this script does not cover
+$missing = @()
+foreach ($tool in 'go', 'cargo', 'flutter') {
+    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { $missing += $tool }
 }
-$env:QTDIR = $qtPrefix
-$env:CMAKE_PREFIX_PATH = $qtPrefix
-[Environment]::SetEnvironmentVariable("QTDIR", $qtPrefix, "User")
-[Environment]::SetEnvironmentVariable("CMAKE_PREFIX_PATH", $qtPrefix, "User")
-
-# ---------------------------------------------------------------- Verify
-Refresh-Path
-Log "----- verification -----"
-$ok = $true
-try { & (Join-Path $goDir "bin\go.exe") version } catch { $ok = $false }
-try { & cmake --version | Select-Object -First 1 } catch { $ok = $false }
-try { & ninja --version } catch { $ok = $false }
-if (Test-Path -LiteralPath $qmake) {
-    & $qmake -query QT_VERSION
-} else {
-    Warn "qmake not found at $qmake"
-    $ok = $false
+if ($missing.Count -gt 0) {
+    Log ("Still required on PATH: " + ($missing -join ', '))
+    Log "  cargo   -> https://rustup.rs"
+    Log "  flutter -> https://docs.flutter.dev/get-started/install/windows (with VS 2022 C++ workload)"
 }
-if ($ok) { Log "Toolchain setup complete." } else { Warn "Some tools are missing; see above." }
+Log "Inno Setup 6 (ISCC.exe) is only needed for make dist / make installer."
+Log "Checks: go version; cargo --version; flutter --version; python --version"

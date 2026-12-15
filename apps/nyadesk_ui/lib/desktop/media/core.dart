@@ -4,6 +4,51 @@ import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
+/// Outcome of the most recent [VideoDecoder.decode] call.
+///
+/// Mirrors the Rust FFI contract (`apps/core/core/src/ffi.rs`): rc 0 produced a
+/// frame, rc 1 means more input is needed, rc 2 is a recoverable stream error
+/// after which the caller must wait for an IDR, and any other value is a hard
+/// decoder error. The pipeline needs the distinction to ask the host for a
+/// fresh keyframe instead of silently discarding delta frames forever.
+enum DecodeStatus { frame, noFrame, needKey, error }
+
+/// Resolves the core cdylib without any build-machine absolute path.
+///
+/// Search order: explicit `NYADESK_CORE_DLL` override (used by tests and the
+/// release layout when set), then beside the running executable and in the
+/// platform's app-bundle library directory. When nothing exists the bare
+/// soname is returned so the OS loader reports the usual missing-library error.
+String resolveCoreLibraryPath({
+  Map<String, String>? environment,
+  String? executable,
+  bool? windows,
+}) {
+  final env = environment ?? Platform.environment;
+  final override = env['NYADESK_CORE_DLL'];
+  if (override != null && override.isNotEmpty && File(override).existsSync()) {
+    return override;
+  }
+  final isWindows = windows ?? Platform.isWindows;
+  final separator = isWindows ? r'\' : '/';
+  final exe = File(executable ?? Platform.resolvedExecutable);
+  final dir = exe.parent.path;
+  final candidates = <String>[
+    if (isWindows)
+      '$dir${separator}nyadesk_core.dll'
+    else ...[
+      '$dir${separator}libnyadesk_core.so',
+      '$dir${separator}libnyadesk_core.dylib',
+      // macOS bundle: Contents/MacOS/<exe>, libraries in Contents/Frameworks.
+      '$dir$separator..${separator}Frameworks${separator}libnyadesk_core.dylib',
+    ],
+  ];
+  for (final path in candidates) {
+    if (File(path).existsSync()) return path;
+  }
+  return isWindows ? 'nyadesk_core.dll' : 'libnyadesk_core.so';
+}
+
 /// Minimal binding for `nyadesk_core.dll` (Rust cdylib).
 ///
 /// Only the decoder surface is bound: the Flutter shell feeds Annex-B access
@@ -44,24 +89,17 @@ final class NyadeskCore {
   final _IntFromHandleDart _isHardware;
   final _LastErrorDart _lastError;
 
-  static NyadeskCore get instance =>
-      _instance ??= NyadeskCore._(DynamicLibrary.open(_libraryPath()));
+  static NyadeskCore get instance => _instance ??= openFrom(_libraryPath());
+
+  /// Loads the core binding from an explicit library path.
+  ///
+  /// Used by the cdylib tests, which exercise the repository's build output
+  /// directly, and by embedders that ship the library at a custom location.
+  static NyadeskCore openFrom(String libraryPath) =>
+      NyadeskCore._(DynamicLibrary.open(libraryPath));
 
   static String _libraryPath() {
-    final override = Platform.environment['NYADESK_CORE_DLL'];
-    if (override != null &&
-        override.isNotEmpty &&
-        File(override).existsSync()) {
-      return override;
-    }
-    final candidates = <String>[
-      '${File(Platform.resolvedExecutable).parent.path}\\nyadesk_core.dll',
-      r'E:\Users\Administrator\Desktop\code\NyaDesk\apps\core\target\release\nyadesk_core.dll',
-    ];
-    for (final path in candidates) {
-      if (File(path).existsSync()) return path;
-    }
-    return 'nyadesk_core.dll';
+    return resolveCoreLibraryPath();
   }
 
   String? get lastErrorText {
@@ -109,23 +147,38 @@ class VideoDecoder {
   bool _disposed = false;
   int frames = 0;
 
+  /// Result of the last [decode] call; see [DecodeStatus].
+  DecodeStatus lastStatus = DecodeStatus.noFrame;
+
   bool get isHardware => _core._isHardware(_handle) != 0;
 
   /// Feeds one Annex-B packet. Returns a frame when the decoder produced one,
-  /// null when it needs more data (rc 1) or hit a recoverable stream error.
+  /// null otherwise. [lastStatus] then distinguishes "needs more input" (rc 1)
+  /// from "needs a keyframe" (rc 2, recoverable) and hard errors.
   DecodedVideoFrame? decode(Uint8List nal) {
-    if (_disposed || nal.isEmpty) return null;
+    if (_disposed || nal.isEmpty) {
+      lastStatus = DecodeStatus.noFrame;
+      return null;
+    }
     final buffer = malloc<Uint8>(nal.length);
     try {
       buffer.asTypedList(nal.length).setRange(0, nal.length, nal);
       final rc = _core._decode(_handle, buffer, nal.length, 0, 0, _out);
       if (rc != 0) {
-        if (rc < 0) _logError('decode rc=$rc');
+        // 2 = Recoverable: missing reference / mid-stream corruption. Keep
+        // the decoder alive and let the caller request an IDR.
+        if (rc == 2) {
+          lastStatus = DecodeStatus.needKey;
+        } else {
+          lastStatus = DecodeStatus.error;
+          _logError('decode rc=$rc');
+        }
         return null;
       }
       try {
         final frame = _out.ref;
         if (frame.data == nullptr || frame.width == 0 || frame.height == 0) {
+          lastStatus = DecodeStatus.noFrame;
           return null;
         }
         final width = frame.width;
@@ -147,6 +200,7 @@ class VideoDecoder {
         }
         final pts = frame.ptsUs;
         frames++;
+        lastStatus = DecodeStatus.frame;
         return DecodedVideoFrame(
           rgba: rgba,
           width: width,

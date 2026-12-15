@@ -1,5 +1,6 @@
 import { isDeviceId } from "../auth";
 import type { AlarmScheduler } from "../alarm";
+import { RateLimit } from "../rate_limit";
 import { isObject, PROTOCOL_VERSION, protocolError, type Env, type ErrorCode } from "../types";
 import { closeSocket, upgradeSocket } from "../websocket";
 import { DevicePresence } from "./presence";
@@ -7,6 +8,20 @@ import { isOversized, isSignalPayload, parseFrame, type SignalMessage } from "./
 
 const HEARTBEAT_REQUEST = '{"type":"ping","t":0}';
 const HEARTBEAT_RESPONSE = '{"type":"pong","t":0}';
+// Per-device signaling budget: every forwarded signal spends one send slot on
+// the sender and one receive slot on the target. A peer that floods a target
+// is refused with RATE_LIMITED instead of being able to push arbitrary volumes
+// of relayed frames (each already capped at 64 KiB) to another device.
+const SIGNALS_SENT_PER_MINUTE = 300;
+const SIGNALS_RECEIVED_PER_MINUTE = 300;
+
+export type SignalDelivery = "delivered" | "offline" | "limited";
+
+export interface SignalReceipt {
+  status: SignalDelivery;
+  /** Peers evicted from this device's presence table; the caller notifies them. */
+  evicted: string[];
+}
 
 interface SocketSession {
   deviceId: string;
@@ -22,6 +37,7 @@ function isSocketSession(value: unknown): value is SocketSession {
 
 export class DeviceSockets {
   private readonly presence: DevicePresence;
+  private readonly signals: RateLimit;
 
   constructor(
     private readonly ctx: DurableObjectState,
@@ -29,7 +45,8 @@ export class DeviceSockets {
     private readonly matchesTokenHash: (tokenHash: string) => boolean,
     alarms: AlarmScheduler,
   ) {
-    this.presence = new DevicePresence(ctx.storage.kv, devices, alarms);
+    this.presence = new DevicePresence(ctx.storage, devices, alarms);
+    this.signals = new RateLimit(ctx.storage);
     this.updateAutoHeartbeat();
   }
 
@@ -69,20 +86,35 @@ export class DeviceSockets {
           this.send(ws, protocolError("SIGNAL_REJECTED", "Invalid ping timestamp"));
         }
         return;
-      default: {
-        const kv = this.ctx.storage.kv;
-        kv.put("unknown_messages", (kv.get<number>("unknown_messages") ?? 0) + 1);
-      }
+      default:
+        // Unknown frame types are ignored. There is deliberately no per-type
+        // counter in storage: a client could make every unknown type cost a
+        // KV read-modify-write on every frame, and nothing ever reads it.
+        return;
     }
   }
 
-  deliverSignal(from: string, relay: string): boolean {
+  /**
+   * Delivers one relayed signal to the online sockets and subscribes `from`
+   * for this device's presence. Returns "limited" when this device's receive
+   * budget or the presence new-subscription budget refuses the delivery.
+   */
+  deliverSignal(from: string, relay: string): SignalReceipt {
+    const online = this.onlineSockets();
+    if (online.length === 0) return { status: "offline", evicted: [] };
+    const now = Date.now();
+    if (!this.signals.take({ buckets: [{ scope: "signal-recv", limit: SIGNALS_RECEIVED_PER_MINUTE }] }, now).allowed) {
+      return { status: "limited", evicted: [] };
+    }
+    if (!this.presence.canTrack(from, now)) return { status: "limited", evicted: [] };
     let delivered = false;
-    for (const ws of this.onlineSockets()) {
+    for (const ws of online) {
       if (this.send(ws, relay)) delivered = true;
     }
-    if (delivered) this.presence.track(from);
-    return delivered;
+    if (!delivered) return { status: "offline", evicted: [] };
+    // track() was pre-checked above in the same synchronous turn, so it cannot
+    // be refused here.
+    return { status: "delivered", evicted: this.presence.track(from) ?? [] };
   }
 
   receivePresence(deviceId: string, online: boolean): void {
@@ -150,21 +182,40 @@ export class DeviceSockets {
       this.send(ws, protocolError("SIGNAL_REJECTED", "Invalid signal destination or payload"));
       return;
     }
+    if (!this.signals.take({ buckets: [{ scope: "signal-send", limit: SIGNALS_SENT_PER_MINUTE }] }, Date.now()).allowed) {
+      this.send(ws, protocolError("RATE_LIMITED", "Too many signaling messages"));
+      return;
+    }
 
     const relay = JSON.stringify({ type: "signal", from, payload });
     if (isOversized(relay)) return this.reject(ws, "SIGNAL_REJECTED", "Relayed message exceeds 64 KiB", 1009);
-    let delivered: boolean;
+    let delivery: SignalDelivery;
     try {
-      delivered = await this.devices.getByName(to).deliverSignal(from, relay);
+      delivery = await this.devices.getByName(to).deliverSignal(from, relay);
     } catch {
       this.send(ws, protocolError("SIGNAL_REJECTED", "Signaling delivery failed"));
       return;
     }
-    if (!delivered) {
+    if (delivery === "limited") {
+      this.send(ws, protocolError("RATE_LIMITED", "Too many signaling messages"));
+      return;
+    }
+    if (delivery !== "delivered") {
       this.send(ws, protocolError("DEVICE_OFFLINE", "Target device is offline"));
       return;
     }
-    this.presence.track(to);
+    const evicted = this.presence.track(to);
+    if (evicted === null) {
+      this.send(ws, protocolError("RATE_LIMITED", "Too many signaling messages"));
+      return;
+    }
+    if (evicted.length > 0) {
+      // These peers were dropped from this device's subscriber table to make
+      // room for the current target; tell them this device is offline now
+      // instead of leaving them with a stale "online" state.
+      await Promise.allSettled(evicted.map((peer) =>
+        this.devices.getByName(peer).receivePresence(from, false)));
+    }
     // The socket may close while the relay RPC is in flight.
     if (!this.online) await this.presence.broadcast(from, false, [to]);
   }

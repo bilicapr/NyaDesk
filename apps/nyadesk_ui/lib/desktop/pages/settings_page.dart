@@ -46,17 +46,24 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _preferPhysicalUdp = true;
   String _pairingMode = 'temporary';
   String _customCode = '';
+  // Whether the daemon reports a stored custom code without echoing it.
+  bool _customCodeConfigured = false;
 
   late final TextEditingController _server;
   late final TextEditingController _stun;
   final _serverFocus = FocusNode();
   final _stunFocus = FocusNode();
   Timer? _networkTimer;
+  bool _networkDirty = false;
+  bool _disposing = false;
 
   @override
   void initState() {
     super.initState();
     widget.prefs.addListener(_onUi);
+    // F-41: leaving a network field without pressing Enter commits the edit.
+    _serverFocus.addListener(_onNetworkFocusChanged);
+    _stunFocus.addListener(_onNetworkFocusChanged);
     final info = widget.controller.deviceInfo;
     _server = TextEditingController(text: '${info['server_url'] ?? ''}');
     _stun = TextEditingController(text: _stunText(info['stun']));
@@ -66,9 +73,16 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   void dispose() {
+    _disposing = true;
+    // F-41: flush a debounced network edit before the page goes away; the
+    // write goes straight to the controller, which outlives this page.
+    _flushNetworkWrite();
     widget.prefs.removeListener(_onUi);
     widget.controller.removeListener(_onController);
     _networkTimer?.cancel();
+    _networkTimer = null;
+    _serverFocus.removeListener(_onNetworkFocusChanged);
+    _stunFocus.removeListener(_onNetworkFocusChanged);
     _server.dispose();
     _stun.dispose();
     _serverFocus.dispose();
@@ -106,6 +120,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final mode = info['pairing_mode'];
     _pairingMode = (mode is String && mode.isNotEmpty) ? mode : 'temporary';
     _customCode = '${info['pairing_custom_code'] ?? ''}'.trim();
+    _customCodeConfigured =
+        _customCode.isNotEmpty || info['pairing_custom_code_set'] == true;
   }
 
   static String _stunText(Object? value) {
@@ -118,12 +134,25 @@ class _SettingsPageState extends State<SettingsPage> {
     return '${value ?? ''}';
   }
 
-  /// Writes one patch to the daemon; a rejection is shown, never swallowed.
-  Future<void> _apply(Map<String, Object?> patch) async {
+  /// Writes one patch to the daemon; a rejection is shown, never swallowed,
+  /// and every optimistic control value is rolled back to what the daemon
+  /// still reports through device.info.
+  Future<bool> _apply(Map<String, Object?> patch) async {
     try {
       await widget.controller.updateSettings(patch);
+      return true;
     } on Object catch (error) {
-      if (!mounted) return;
+      if (!mounted) return false;
+      setState(() {
+        final info = widget.controller.deviceInfo;
+        _syncFromDaemon(info);
+        if (patch.containsKey('server_url')) {
+          _server.text = '${info['server_url'] ?? ''}';
+        }
+        if (patch.containsKey('stun')) {
+          _stun.text = _stunText(info['stun']);
+        }
+      });
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
         SnackBar(
           content: Text(
@@ -131,6 +160,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ),
       );
+      return false;
     }
   }
 
@@ -155,7 +185,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> _setPairingMode(String mode) async {
-    if (mode != 'temporary' && _customCode.isEmpty) {
+    if (mode != 'temporary' && _customCode.isEmpty && !_customCodeConfigured) {
       await _editCustomCode(mode: mode);
       return;
     }
@@ -185,45 +215,55 @@ class _SettingsPageState extends State<SettingsPage> {
       ),
     );
     if (value == null || !mounted) return;
-    await _apply({'pairing_custom_code': value, 'pairing_mode': ?mode});
+    final applied = await _apply({
+      'pairing_custom_code': value,
+      'pairing_mode': ?mode,
+    });
+    if (applied && mounted) {
+      setState(() {
+        _customCode = value;
+        _customCodeConfigured = true;
+      });
+    }
   }
 
-  Future<void> _editCaptureDir() async {
-    final value = await showDialog<String>(
-      context: context,
-      builder: (_) => _TextPromptDialog(
-        title: _strings.settingsText(
-          'Screenshot and file folder',
-          '截图与文件存储路径',
-          '螢幕擷取與檔案儲存路徑',
-          'スクリーンショットとファイルの保存先',
-        ),
-        hint: r'C:\Users\Public\Pictures',
-        initial: _ui.captureDir,
-        maxLength: 240,
-        validator: (text) => text.trim().isNotEmpty,
-        invalidMessage: _strings.settingsText(
-          'Enter a folder path',
-          '路径不能为空',
-          '路徑不可留空',
-          '保存先を入力してください',
-        ),
-      ),
-    );
-    if (value == null || !mounted) return;
-    await _applyUi((ui) => ui.copyWith(captureDir: value));
+  Map<String, Object?> _networkPatch() => {
+    'server_url': _server.text.trim(),
+    'stun': splitStunServers(_stun.text),
+  };
+
+  /// F-41: a debounce must never be the reason the last edit is lost. The
+  /// pending patch is flushed on submit, when both network fields lose focus,
+  /// and when this page is unmounted.
+  void _flushNetworkWrite() {
+    _networkTimer?.cancel();
+    _networkTimer = null;
+    if (!_networkDirty) return;
+    _networkDirty = false;
+    final patch = _networkPatch();
+    if (_disposing) {
+      // No SnackBar or setState is possible while disposing; still send it.
+      unawaited(
+        widget.controller.updateSettings(patch).catchError((Object error) {
+          debugPrint('Flushing network settings failed: $error');
+        }),
+      );
+    } else {
+      unawaited(_apply(patch));
+    }
+  }
+
+  void _onNetworkFocusChanged() {
+    if (!_serverFocus.hasFocus && !_stunFocus.hasFocus) _flushNetworkWrite();
   }
 
   void _queueNetworkWrite() {
+    _networkDirty = true;
     _networkTimer?.cancel();
     _networkTimer = Timer(const Duration(milliseconds: 700), () {
-      if (!mounted) return;
-      unawaited(
-        _apply({
-          'server_url': _server.text.trim(),
-          'stun': splitStunServers(_stun.text),
-        }),
-      );
+      _networkTimer = null;
+      if (_disposing || !mounted) return;
+      _flushNetworkWrite();
     });
   }
 
@@ -347,96 +387,6 @@ class _SettingsPageState extends State<SettingsPage> {
         _SettingsGroup(
           rows: [
             _SettingRow(
-              icon: Icons.monitor_outlined,
-              title: _strings.settingsText(
-                'Start at login',
-                '开机自动启动',
-                '開機自動啟動',
-                'ログイン時に起動',
-              ),
-              trailing: _switch(
-                value: _ui.autoStart,
-                onChanged: (value) =>
-                    _applyUi((ui) => ui.copyWith(autoStart: value)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _SettingsGroup(
-          rows: [
-            _SettingRow(
-              icon: Icons.desktop_windows_outlined,
-              title: _strings.settingsText(
-                'Prevent sleep',
-                '防止电脑休眠',
-                '防止電腦休眠',
-                'スリープを防ぐ',
-              ),
-              subtitle: _strings.settingsText(
-                'Sleeping computers cannot be controlled remotely. We recommend keeping this on.',
-                '休眠将导致电脑无法远程控制（强烈推荐开启）',
-                '電腦休眠時無法遠端控制，建議開啟。',
-                'スリープ中は遠隔操作できないため、オンをお勧めします。',
-              ),
-              trailing: _switch(
-                value: _ui.preventSleep,
-                onChanged: (value) =>
-                    _applyUi((ui) => ui.copyWith(preventSleep: value)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _SettingsGroup(
-          rows: [
-            _SettingRow(
-              icon: Icons.content_paste_rounded,
-              title: _strings.settingsText(
-                'Detect invitations on the clipboard',
-                '远程协助剪贴板识别',
-                '偵測剪貼簿中的遠端協助邀請',
-                'クリップボードの招待を検出',
-              ),
-              subtitle: _strings.settingsText(
-                'Detect copied invitations to start remote assistance quickly.',
-                '开启后，可检测剪贴板中邀请协助的信息，快速发起远控',
-                '偵測複製的邀請，快速啟動遠端協助。',
-                'コピーした招待からリモートサポートをすぐに開始できます。',
-              ),
-              trailing: _switch(
-                value: _ui.clipboardWatch,
-                onChanged: (value) =>
-                    _applyUi((ui) => ui.copyWith(clipboardWatch: value)),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _SettingsGroup(
-          rows: [
-            _SettingRow(
-              icon: Icons.folder_open_rounded,
-              title: _strings.settingsText(
-                'Screenshot and file folder',
-                '截图与文件存储路径',
-                '螢幕擷取與檔案儲存路徑',
-                'スクリーンショットとファイルの保存先',
-              ),
-              subtitle: _ui.captureDir.isEmpty
-                  ? _strings.settingsText('Not set', '未设置', '未設定', '未設定')
-                  : _ui.captureDir,
-              trailing: OutlinedButton(
-                onPressed: _editCaptureDir,
-                child: Text(_strings.settingsText('Edit', '修改', '修改', '変更')),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 14),
-        _SettingsGroup(
-          rows: [
-            _SettingRow(
               icon: Icons.logout_rounded,
               title: _strings.settingsText(
                 'When closing the window',
@@ -479,9 +429,9 @@ class _SettingsPageState extends State<SettingsPage> {
               title: _strings.text('allowShare'),
               trailing: _switch(
                 value: _allowRemote,
-                onChanged: (value) {
+                onChanged: (value) async {
                   setState(() => _allowRemote = value);
-                  widget.controller.setLocalFlag('allow_connections', value);
+                  await _apply({'allow_connections': value});
                 },
               ),
             ),
@@ -540,9 +490,16 @@ class _SettingsPageState extends State<SettingsPage> {
                 '自訂驗證碼',
                 'カスタムコード',
               ),
-              subtitle: _customCode.isEmpty
-                  ? _strings.settingsText('Not set', '未设置', '未設定', '未設定')
-                  : _customCode,
+              subtitle: _customCode.isNotEmpty
+                  ? _customCode
+                  : _customCodeConfigured
+                  ? _strings.settingsText(
+                      'Configured (not shown)',
+                      '已设置（不显示）',
+                      '已設定（不顯示）',
+                      '設定済み（非表示）',
+                    )
+                  : _strings.settingsText('Not set', '未设置', '未設定', '未設定'),
               trailing: OutlinedButton(
                 onPressed: _editCustomCode,
                 child: Text(_strings.settingsText('Edit', '修改', '修改', '変更')),
@@ -573,26 +530,6 @@ class _SettingsPageState extends State<SettingsPage> {
                   setState(() => _allowInsecureHttp = value);
                   unawaited(_apply({'allow_insecure_http': value}));
                 },
-              ),
-            ),
-            _SettingRow(
-              icon: Icons.lock_clock_outlined,
-              title: _strings.settingsText(
-                'Lock client',
-                '客户端锁定',
-                '鎖定用戶端',
-                'クライアントをロック',
-              ),
-              subtitle: _strings.settingsText(
-                'Protect client settings from changes.',
-                '防止客户端设置被修改，保障数据与使用安全',
-                '防止用戶端設定遭到修改。',
-                'クライアント設定の変更を防ぎます。',
-              ),
-              trailing: _switch(
-                value: _ui.clientLock,
-                onChanged: (value) =>
-                    _applyUi((ui) => ui.copyWith(clientLock: value)),
               ),
             ),
           ],
@@ -739,7 +676,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                   ),
                   onChanged: (_) => _queueNetworkWrite(),
-                  onSubmitted: (_) => _queueNetworkWrite(),
+                  onSubmitted: (_) => _flushNetworkWrite(),
                 ),
               ),
             ),
@@ -767,6 +704,7 @@ class _SettingsPageState extends State<SettingsPage> {
                     ),
                   ),
                   onChanged: (_) => _queueNetworkWrite(),
+                  onSubmitted: (_) => _flushNetworkWrite(),
                 ),
               ),
             ),

@@ -254,6 +254,95 @@ class VideoPacketizerTest {
     }
 
     @Test
+    fun annexBStartCodeLengthDistinguishesThreeAndFourBytePrefixes() {
+        fun len(vararg b: Int) = VideoPacketizer.annexBStartCodeLength(b.map { it.toByte() }.toByteArray())
+
+        // 4-byte prefix: 00 00 00 01. It must NOT be read as a 3-byte prefix with a zero header.
+        assertEquals(4, len(0x00, 0x00, 0x00, 0x01, 0x67, 0x42))
+        assertEquals(4, len(0x00, 0x00, 0x00, 0x01))
+        // 3-byte prefix: 00 00 01, including a following header byte equal to 0x01.
+        assertEquals(3, len(0x00, 0x00, 0x01, 0x67))
+        assertEquals(3, len(0x00, 0x00, 0x01, 0x01))
+        assertEquals(3, len(0x00, 0x00, 0x01))
+        // No prefix: raw NAL, five leading zero bytes (invalid Annex-B), short buffers, empty.
+        assertEquals(0, len(0x67, 0x42, 0x00, 0x01))
+        assertEquals(0, len(0x41))
+        assertEquals(0, len(0x00, 0x00))
+        assertEquals(0, len(0x00, 0x00, 0x00))
+        assertEquals(0, len(0x00, 0x00, 0x00, 0x00, 0x01))
+        assertEquals(0, VideoPacketizer.annexBStartCodeLength(ByteArray(0)))
+
+        // Offset-aware forms keep the absolute index.
+        val shifted = byteArrayOf(0x7A, 0x00, 0x00, 0x00, 0x01, 0x65, 0x01)
+        assertEquals(4, VideoPacketizer.annexBStartCodeLength(shifted, 1))
+        assertTrue(VideoPacketizer.hasAnnexBStartCode(shifted, 1))
+        assertFalse(VideoPacketizer.hasAnnexBStartCode(shifted, 0))
+        assertFalse(VideoPacketizer.hasAnnexBStartCode(byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x01)))
+        assertEquals(0, VideoPacketizer.annexBStartCodeLength(shifted, shifted.size))
+    }
+
+    @Test
+    fun fourByteStartCodeIsNeverDoublePrependedAndInlineParameterSetsAreDetected() {
+        val cachedConfig = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE.toByte())
+        val fourByteIdr = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21)
+
+        val plain = VideoPacketizer(sessionId = 7UL, codecId = VideoFrame.CODEC_H264).apply {
+            updateCodecConfig(cachedConfig)
+        }
+        val plainFrame = VideoFrame.parse(
+            plain.packetize(fourByteIdr, 1280, 720, ptsUs = 33_000UL, isKeyframe = true)!!,
+        )
+        assertTrue(plainFrame.isConfig)
+        // Exactly one 4-byte prefix in front of the IDR: the cached config followed by the untouched NAL.
+        assertArrayEquals(cachedConfig + fourByteIdr, plainFrame.nal)
+        assertEquals(0x65, plainFrame.nal[cachedConfig.size + 4].toInt() and 0xFF)
+
+        // A keyframe with SPS inline (4-byte prefix) must not get the cached config prepended.
+        val inline = VideoPacketizer(sessionId = 7UL, codecId = VideoFrame.CODEC_H264)
+        inline.updateCodecConfig(cachedConfig)
+        val inlineNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E) + fourByteIdr
+        val inlineFrame = VideoFrame.parse(inline.packetize(inlineNal, 1280, 720, ptsUs = 1UL, isKeyframe = true)!!)
+        assertTrue(inlineFrame.isConfig)
+        assertArrayEquals(inlineNal, inlineFrame.nal)
+
+        // 3-byte prefixes keep working alongside the 4-byte form.
+        val threeByte = VideoPacketizer(sessionId = 7UL, codecId = VideoFrame.CODEC_H264)
+        threeByte.updateCodecConfig(cachedConfig)
+        val threeByteIdr = byteArrayOf(0x00, 0x00, 0x01, 0x65, 0x88.toByte())
+        val threeFrame = VideoFrame.parse(threeByte.packetize(threeByteIdr, 1280, 720, ptsUs = 1UL, isKeyframe = true)!!)
+        assertTrue(threeFrame.isConfig)
+        assertArrayEquals(cachedConfig + threeByteIdr, threeFrame.nal)
+
+        // HEVC with a 4-byte start code and an inline VPS (type 32) is detected too.
+        val hevc = VideoPacketizer(sessionId = 7UL, codecId = VideoFrame.CODEC_HEVC)
+        hevc.updateCodecConfig(byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C))
+        val hevcInline = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x00, 0x00, 0x00, 0x01, 0x26, 0x01)
+        val hevcFrame = VideoFrame.parse(hevc.packetize(hevcInline, 1920, 1080, ptsUs = 1UL, isKeyframe = true)!!)
+        assertTrue(hevcFrame.isConfig)
+        assertArrayEquals(hevcInline, hevcFrame.nal)
+
+        // preparePacket's already-extracted header byte classifies the same way (encoder inline path).
+        val prepared = VideoPacketizer(sessionId = 7UL, codecId = VideoFrame.CODEC_H264).apply {
+            updateCodecConfig(cachedConfig)
+        }
+        val slot = prepared.preparePacket(
+            nalSize = fourByteIdr.size,
+            width = 1280,
+            height = 720,
+            screen = 0,
+            ptsUs = 33_000UL,
+            isKeyframe = true,
+            hasStartCode = true,
+            firstNalHeaderByte = 0x65,
+        )!!
+        val rebuilt = slot.packet.copyOf()
+        System.arraycopy(fourByteIdr, 0, rebuilt, slot.payloadOffset, fourByteIdr.size)
+        assertArrayEquals(
+            VideoFrame.parse(plain.packetize(fourByteIdr, 1280, 720, ptsUs = 33_000UL, isKeyframe = true)!!).nal,
+            rebuilt.copyOfRange(VideoFrame.HEADER_SIZE, rebuilt.size),
+        )
+    }
+    @Test
     fun preparePacketRejectsOversizedAccessUnitWithoutAdvancingSeq() {
         val packetizer = VideoPacketizer(sessionId = 1UL, codecId = VideoFrame.CODEC_H264)
         val seqBefore = packetizer.currentSeq

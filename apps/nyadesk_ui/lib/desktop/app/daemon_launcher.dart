@@ -7,10 +7,7 @@ import 'dart:io';
 /// The daemon owns the IPC pipe and exits by itself once its UI peer goes away,
 /// so the shell only has to make sure a fresh one is running before it connects.
 class DaemonLauncher {
-  DaemonLauncher({
-    required this.log,
-    this.executableOverride,
-  });
+  DaemonLauncher({required this.log, this.executableOverride});
 
   final void Function(String message) log;
   final String? executableOverride;
@@ -52,14 +49,16 @@ class DaemonLauncher {
     // Developer build: climb out of build/windows/x64/runner/Release.
     var directory = Directory(shellDir);
     for (var depth = 0; depth < 12; depth += 1) {
-      final candidate = File(_join([
-        directory.path,
-        'apps',
-        'core',
-        'target',
-        'release',
-        _binaryName,
-      ]));
+      final candidate = File(
+        _join([
+          directory.path,
+          'apps',
+          'core',
+          'target',
+          'release',
+          _binaryName,
+        ]),
+      );
       if (candidate.existsSync()) return _resolved = candidate.path;
       final parent = directory.parent;
       if (parent.path == directory.path) break;
@@ -83,15 +82,17 @@ class DaemonLauncher {
         executable,
         <String>['--profile', profile],
         workingDirectory: File(executable).parent.path,
-        environment: _environmentFor(executable),
+        environment: daemonEnvironment(),
       );
       _process = process;
       _drain(process.stdout, 'net');
       _drain(process.stderr, 'net!');
-      unawaited(process.exitCode.then((code) {
-        if (identical(_process, process)) _process = null;
-        log('daemon exited with code $code');
-      }));
+      unawaited(
+        process.exitCode.then((code) {
+          if (identical(_process, process)) _process = null;
+          log('daemon exited with code $code');
+        }),
+      );
       return true;
     } on Object catch (error) {
       log('daemon start failed: $error');
@@ -100,22 +101,32 @@ class DaemonLauncher {
     }
   }
 
-  /// A packaged build keeps the daemon beside the shell (or in `bin/`), and the
-  /// daemon only trusts a UI image from there. A checkout keeps it in
-  /// `apps/core/target/release`, so developer layouts need the relaxed check.
-  Map<String, String> _environmentFor(String executable) {
-    final environment = Map<String, String>.of(Platform.environment);
-    if (environment.containsKey('NYADESK_IPC_ALLOW_UNVERIFIED_PEERS')) {
-      return environment;
-    }
-    final shellDir = File(Platform.resolvedExecutable).parent.path;
-    final daemonDir = File(executable).parent.path;
-    final packaged =
-        daemonDir == shellDir || daemonDir.startsWith(shellDir + _separator);
-    if (!packaged) {
-      log('development layout: relaxing the daemon peer check');
-      environment['NYADESK_IPC_ALLOW_UNVERIFIED_PEERS'] = '1';
-    }
+  /// Server-side escape hatch understood by `ipc/peercheck.go`. It disables
+  /// all local peer checks, so the launcher never sets it and never lets an
+  /// inherited copy (user shell, IDE, test harness) reach the daemon.
+  static const allowUnverifiedPeersVariable =
+      'NYADESK_IPC_ALLOW_UNVERIFIED_PEERS';
+
+  /// Variable through which the daemon learns which UI image launched it.
+  static const uiExecutableVariable = 'NYADESK_UI_EXE';
+
+  /// Environment for the daemon child process.
+  ///
+  /// The daemon trusts the UI image named by [uiExecutableVariable] and still
+  /// requires that image to be called `nyadesk` (or `nyadesk-bin`); this is the
+  /// narrow, image-pinned path that works for both packaged and developer
+  /// layouts. The blanket verification opt-out is removed from the inherited
+  /// environment unconditionally, so peer checks stay on by default.
+  Map<String, String> daemonEnvironment({
+    Map<String, String>? inherited,
+    String? shellExecutable,
+  }) {
+    final environment = Map<String, String>.of(
+      inherited ?? Platform.environment,
+    );
+    environment.remove(allowUnverifiedPeersVariable);
+    environment[uiExecutableVariable] =
+        shellExecutable ?? Platform.resolvedExecutable;
     return environment;
   }
 
@@ -123,11 +134,14 @@ class DaemonLauncher {
     stream
         .transform(utf8.decoder)
         .transform(const LineSplitter())
-        .listen((line) {
-      if (line.isNotEmpty) log('$prefix| $line');
-    }, onError: (Object error) {
-      log('$prefix| stream error: $error');
-    });
+        .listen(
+          (line) {
+            if (line.isNotEmpty) log('$prefix| $line');
+          },
+          onError: (Object error) {
+            log('$prefix| stream error: $error');
+          },
+        );
   }
 
   Future<void> stop() async {

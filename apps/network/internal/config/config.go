@@ -37,6 +37,9 @@ type Settings struct {
 	AutoAccept bool `json:"auto_accept"`
 	// AllowControl is the default keyboard/mouse grant for accepted sessions.
 	AllowControl bool `json:"allow_control"`
+	// AllowConnections lets other devices start incoming sessions on this one.
+	// Nil defaults to true; an explicit false is persisted and blocks new offers.
+	AllowConnections *bool `json:"allow_connections,omitempty"`
 	// FPS and BitrateKbps are the capture quality offered to the local host
 	// daemon for incoming sessions (the host's CLI flags still win).
 	FPS         int `json:"fps"`
@@ -77,6 +80,11 @@ type Settings struct {
 // RelayEnabled reports whether relay fallback is enabled (defaults to true).
 func (s Settings) RelayEnabled() bool {
 	return s.EnableRelay == nil || *s.EnableRelay
+}
+
+// ConnectionsAllowed reports whether incoming sessions are accepted (default true).
+func (s Settings) ConnectionsAllowed() bool {
+	return s.AllowConnections == nil || *s.AllowConnections
 }
 
 // EffectiveRelayURL returns the base URL for relay fallback.

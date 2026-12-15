@@ -19,6 +19,8 @@ import android.view.Surface
 import android.view.WindowManager
 import com.nyadesk.android.core.VideoFrame
 import java.nio.ByteBuffer
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -132,18 +134,32 @@ class ScreenCaptureEncoder(
     private val txBytesCounter = AtomicLong(0L)
     private val droppedFramesCounter = AtomicLong(0L)
 
+    // F-32 (AND-HOST-02): MediaProjection/Display callbacks arrive on the main looper. They
+    // must never rebuild MediaCodec or join the drain thread there, so every callback only
+    // hands work to this single encoder-owned thread. Resize requests are coalesced to the
+    // latest size so a rotation burst (display change + captured-content resize) triggers at
+    // most one reconfigure per settled size.
+    @Volatile
+    private var controlExecutor: ExecutorService? = null
+    private val pendingResize = AtomicLong(0L)
+    private val resizeScheduled = AtomicBoolean(false)
+
+    /** F-33: lets the session manager detect an encoder that stopped on its own. */
+    val isRunning: Boolean
+        get() = running.get()
+
     private val displayManager: DisplayManager? =
         context.getSystemService(DisplayManager::class.java)
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             Log.i(TAG, "MediaProjection stopped during active capture (session=$sessionId)")
-            stop()
+            enqueueControl { stop() }
         }
 
         override fun onCapturedContentResize(width: Int, height: Int) {
             if (width >= ResolutionScaler.MIN_DIMENSION && height >= ResolutionScaler.MIN_DIMENSION) {
-                handleSourceResize(width, height)
+                enqueueResize(width, height)
             }
         }
     }
@@ -153,16 +169,61 @@ class ScreenCaptureEncoder(
         override fun onDisplayRemoved(displayId: Int) {}
         override fun onDisplayChanged(displayId: Int) {
             if (displayId == Display.DEFAULT_DISPLAY && running.get()) {
-                val (w, h, dpi) = queryDisplayMetrics()
-                densityDpi = dpi
-                handleSourceResize(w, h)
+                enqueueControl {
+                    if (!running.get()) return@enqueueControl
+                    val (w, h, dpi) = queryDisplayMetrics()
+                    densityDpi = dpi
+                    handleSourceResize(w, h)
+                }
             }
+        }
+    }
+
+    private fun enqueueControl(task: () -> Unit) {
+        val executor = controlExecutor ?: return
+        runCatching { executor.execute(task) }
+            .onFailure { Log.w(TAG, "Dropping encoder control task: ${it.message}") }
+    }
+
+    private fun enqueueResize(width: Int, height: Int) {
+        if (!running.get()) return
+        pendingResize.set((width.toLong() shl 32) or (height.toLong() and 0xffffffffL))
+        scheduleResizeDrain()
+    }
+
+    private fun scheduleResizeDrain() {
+        if (resizeScheduled.compareAndSet(false, true)) {
+            enqueueControl { drainPendingResizes() }
+        }
+    }
+
+    /** Runs only on [controlExecutor]; serializes all reconfigure work against [stop]. */
+    private fun drainPendingResizes() {
+        try {
+            while (running.get()) {
+                val packed = pendingResize.getAndSet(0L)
+                if (packed == 0L) break
+                val w = (packed ushr 32).toInt()
+                val h = (packed and 0xffffffffL).toInt()
+                if (w >= ResolutionScaler.MIN_DIMENSION && h >= ResolutionScaler.MIN_DIMENSION) {
+                    handleSourceResize(w, h)
+                }
+            }
+        } finally {
+            resizeScheduled.set(false)
+            // A resize that arrived after the last poll must not be lost.
+            if (pendingResize.get() != 0L && running.get()) scheduleResizeDrain()
         }
     }
 
     fun start(): Result<Unit> {
         if (!running.compareAndSet(false, true)) {
             return Result.success(Unit)
+        }
+        pendingResize.set(0L)
+        resizeScheduled.set(false)
+        controlExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "nyadesk-host-ctl-$sessionId").apply { isDaemon = true }
         }
         return runCatching {
             val (srcW, srcH, dpi) = queryDisplayMetrics()
@@ -267,6 +328,10 @@ class ScreenCaptureEncoder(
         }
         runCatching { mediaProjection.unregisterCallback(projectionCallback) }
         runCatching { displayManager?.unregisterDisplayListener(displayListener) }
+        // No new control work after this point; a resize already in flight observes
+        // running=false and leaves the codec untouched.
+        runCatching { controlExecutor?.shutdown() }
+        controlExecutor = null
 
         // Stop the drain thread before touching MediaCodec. The drain thread may be blocked
         // inside dequeueOutputBuffer; joining first ensures no MediaCodec call is in flight
@@ -589,16 +654,15 @@ class ScreenCaptureEncoder(
         // copied once — from the codec buffer into the outgoing packet — instead of being
         // staged into an intermediate ByteArray and copied a second time.
         val available = outputBuffer.remaining()
-        val b0 = if (available >= 1) outputBuffer.get(info.offset) else 0.toByte()
-        val hasStartCode3 = available >= 3 &&
-            b0 == 0.toByte() &&
-            outputBuffer.get(info.offset + 1) == 0.toByte() &&
-            outputBuffer.get(info.offset + 2) == 1.toByte()
-        val hasStartCode4 = hasStartCode3 &&
-            available >= 4 &&
-            outputBuffer.get(info.offset + 3) == 1.toByte()
-        val hasStartCode = hasStartCode4 || hasStartCode3
-        val headerOffset = info.offset + if (hasStartCode4) 4 else if (hasStartCode3) 3 else 0
+        // Codec output may use either a 3-byte (00 00 01) or a 4-byte (00 00 00 01) start
+        // code. Probe the leading bytes and let the packetizer's shared helper classify them,
+        // so a 4-byte prefix is neither re-prepended nor mistaken for a zero NAL header
+        // (which would hide inline SPS/PPS and force the cached config to be sent again).
+        val probe = ByteArray(minOf(available, 4))
+        outputBuffer.get(info.offset, probe, 0, probe.size)
+        val headerLength = VideoPacketizer.annexBStartCodeLength(probe)
+        val hasStartCode = headerLength > 0
+        val headerOffset = info.offset + headerLength
         val firstHeaderByte = if (headerOffset < info.offset + available) {
             outputBuffer.get(headerOffset).toInt() and 0xFF
         } else {

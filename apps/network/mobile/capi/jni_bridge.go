@@ -57,12 +57,16 @@ static inline jint nd_AttachCurrentThread(JavaVM* vm, void** env) {
 	args.group = NULL;
 	return (*vm)->AttachCurrentThread(vm, env, &args);
 }
+static inline jint nd_DetachCurrentThread(JavaVM* vm) {
+	return (*vm)->DetachCurrentThread(vm);
+}
 #pragma GCC diagnostic pop
 */
 import "C"
 
 import (
 	"encoding/json"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -95,38 +99,61 @@ type jniCtx struct {
 	closed bool
 	engine *mobile.Engine
 
-	cb      unsafe.Pointer // global ref to the Kotlin callback object
-	onEvent unsafe.Pointer
-	onVideo unsafe.Pointer
-	onInput unsafe.Pointer
-
-	audioMu  sync.Mutex
-	audioRef unsafe.Pointer
-	onAudio  unsafe.Pointer
-
-	fileMu  sync.Mutex
-	fileRef unsafe.Pointer
-	onFile  unsafe.Pointer
+	base  *jniCallback // Kotlin callback object: events, video, input
+	audio *jniCallback
+	file  *jniCallback
 }
 
-// env returns a JNIEnv for the calling OS thread, attaching it to the VM on
-// first use. The attachment is kept for the lifetime of the thread: Go recycles
-// its Ms, so attach/detach churn would only add JVM bookkeeping.
-func env() unsafe.Pointer {
+// jniCallback is one Java callback object pinned by a global ref plus the
+// method ids used to invoke it. refs counts dispatches that are currently
+// inside the JNI call; retired marks a callback that has been detached from
+// its jniCtx. The global ref is deleted only when it is retired and no lease
+// is outstanding, so replacing a callback or stopping the engine can never
+// free a reference a push callback is still using.
+type jniCallback struct {
+	target  unsafe.Pointer // global ref to the Kotlin callback object
+	method  unsafe.Pointer // audio / file entry point
+	onEvent unsafe.Pointer // base object entry points
+	onVideo unsafe.Pointer
+	onInput unsafe.Pointer
+	refs    int
+	retired bool
+}
+
+// enterJVM returns a JNIEnv for the calling OS thread and whether this call
+// had to attach the thread. The caller must pair attached=true with
+// leaveJVM on the same OS thread (callbacks hold runtime.LockOSThread for the
+// duration), so Go's thread reuse never leaves an attached native thread
+// behind.
+func enterJVM() (unsafe.Pointer, bool) {
 	jvmMu.RLock()
 	vm := (*C.JavaVM)(jvmPtr)
 	jvmMu.RUnlock()
 	if vm == nil {
-		return nil
+		return nil, false
 	}
 	var e unsafe.Pointer
 	if C.nd_GetEnv(vm, (*unsafe.Pointer)(unsafe.Pointer(&e))) == jniOK {
-		return e
+		return e, false
 	}
 	if C.nd_AttachCurrentThread(vm, (*unsafe.Pointer)(unsafe.Pointer(&e))) == jniOK {
-		return e
+		return e, true
 	}
-	return nil
+	return nil, false
+}
+
+// leaveJVM detaches a thread that enterJVM attached. It is a no-op when the
+// thread was already attached by someone else (a Java thread calling in).
+func leaveJVM(attached bool) {
+	if !attached {
+		return
+	}
+	jvmMu.RLock()
+	vm := (*C.JavaVM)(jvmPtr)
+	jvmMu.RUnlock()
+	if vm != nil {
+		C.nd_DetachCurrentThread(vm)
+	}
 }
 
 func clearException(e unsafe.Pointer, where string) {
@@ -195,20 +222,104 @@ func (c *jniCtx) live() bool {
 	return ok
 }
 
+// lease takes a reference-counted lease on the callback in slot. It returns
+// nil once the context is closed (nativeStop already began) or the slot is
+// empty, so a dispatch that starts after stop can never touch a Java
+// reference that is about to be deleted.
+func (c *jniCtx) lease(slot **jniCallback) *jniCallback {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || *slot == nil {
+		return nil
+	}
+	(*slot).refs++
+	return *slot
+}
+
+// release drops a lease taken by lease. When the callback was retired while
+// this dispatch was in flight and it was the last lease, the returned global
+// ref must be deleted by the caller on a thread that has a JNIEnv.
+func (c *jniCtx) release(cb *jniCallback) unsafe.Pointer {
+	if cb == nil {
+		return nil
+	}
+	c.mu.Lock()
+	cb.refs--
+	var drop unsafe.Pointer
+	if cb.retired && cb.refs == 0 {
+		drop = cb.target
+		cb.target = nil
+	}
+	c.mu.Unlock()
+	return drop
+}
+
+// endCallback releases a lease taken by lease and deletes the Java global ref
+// when the callback was retired during the dispatch. e must be the JNIEnv of
+// the calling thread; if the thread could not attach there is no safe way to
+// delete the ref, so it is left to the GC rather than risking a crash.
+func (c *jniCtx) endCallback(e unsafe.Pointer, cb *jniCallback) {
+	if drop := c.release(cb); drop != nil && e != nil {
+		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), drop)
+	}
+}
+
+// retire detaches the callback in slot and returns its global ref when no
+// dispatch holds a lease any more. Otherwise the last endCallback deletes it.
+func (c *jniCtx) retire(slot **jniCallback) unsafe.Pointer {
+	c.mu.Lock()
+	cb := *slot
+	*slot = nil
+	var drop unsafe.Pointer
+	if cb != nil {
+		cb.retired = true
+		if cb.refs == 0 {
+			drop = cb.target
+			cb.target = nil
+		}
+	}
+	c.mu.Unlock()
+	return drop
+}
+
+func deleteGlobalRef(e unsafe.Pointer, ref unsafe.Pointer) {
+	if ref != nil && e != nil {
+		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), ref)
+	}
+}
+
+// Each push callback below leases its Java callback object, owns the JVM
+// attachment of the calling OS thread for the duration of the dispatch, and
+// returns the lease before detaching. The dispatchers are ordinary Go
+// goroutines, so the thread is locked for the whole attach -> call -> detach
+// window; nothing is kept attached after the callback returns.
 func (c *jniCtx) OnEvent(role, event string, dataJSON []byte) {
-	if !c.live() || c.cb == nil {
+	cb := c.lease(&c.base)
+	if cb == nil {
 		return
 	}
-	e := env()
+	runtime.LockOSThread()
+	e, attached := enterJVM()
 	if e == nil {
+		c.endCallback(nil, cb)
+		runtime.UnlockOSThread()
 		return
 	}
+	defer func() {
+		c.endCallback(e, cb)
+		leaveJVM(attached)
+		runtime.UnlockOSThread()
+	}()
 	jRole := newStringUTF(e, role)
 	jEvent := newStringUTF(e, event)
 	jData := bytesArray(e, dataJSON)
 	if jRole != nil && jEvent != nil && jData != nil {
-		C.nd_CallVoidStr2Bytes((*C.JNIEnv)(e), c.cb, c.onEvent, jRole, jEvent, jData)
+		C.nd_CallVoidStr2Bytes((*C.JNIEnv)(e), cb.target, cb.onEvent, jRole, jEvent, jData)
 		clearException(e, "onNativeEvent")
+	} else {
+		// NewStringUTF/NewByteArray can leave an OutOfMemoryError pending;
+		// clear it so later JNI calls on this thread are not poisoned.
+		clearException(e, "onNativeEvent allocation")
 	}
 	if jData != nil {
 		C.nd_DeleteLocalRef((*C.JNIEnv)(e), jData)
@@ -222,84 +333,119 @@ func (c *jniCtx) OnEvent(role, event string, dataJSON []byte) {
 }
 
 func (c *jniCtx) OnVideoFrame(frame []byte) {
-	if !c.live() || len(frame) == 0 || c.cb == nil {
+	if len(frame) == 0 {
 		return
 	}
-	e := env()
+	cb := c.lease(&c.base)
+	if cb == nil {
+		return
+	}
+	runtime.LockOSThread()
+	e, attached := enterJVM()
 	if e == nil {
+		c.endCallback(nil, cb)
+		runtime.UnlockOSThread()
 		return
 	}
+	defer func() {
+		c.endCallback(e, cb)
+		leaveJVM(attached)
+		runtime.UnlockOSThread()
+	}()
 	arr := bytesArray(e, frame)
 	if arr == nil {
 		clearException(e, "NewByteArray(video)")
 		return
 	}
-	C.nd_CallVoidBytes((*C.JNIEnv)(e), c.cb, c.onVideo, arr)
+	C.nd_CallVoidBytes((*C.JNIEnv)(e), cb.target, cb.onVideo, arr)
 	clearException(e, "onNativeVideoFrame")
 	C.nd_DeleteLocalRef((*C.JNIEnv)(e), arr)
 }
 
 func (c *jniCtx) OnInputEvent(eventJSON []byte) {
-	if !c.live() || len(eventJSON) == 0 || c.cb == nil {
+	if len(eventJSON) == 0 {
 		return
 	}
-	e := env()
+	cb := c.lease(&c.base)
+	if cb == nil {
+		return
+	}
+	runtime.LockOSThread()
+	e, attached := enterJVM()
 	if e == nil {
+		c.endCallback(nil, cb)
+		runtime.UnlockOSThread()
 		return
 	}
+	defer func() {
+		c.endCallback(e, cb)
+		leaveJVM(attached)
+		runtime.UnlockOSThread()
+	}()
 	arr := bytesArray(e, eventJSON)
 	if arr == nil {
 		clearException(e, "NewByteArray(input)")
 		return
 	}
-	C.nd_CallVoidBytes((*C.JNIEnv)(e), c.cb, c.onInput, arr)
+	C.nd_CallVoidBytes((*C.JNIEnv)(e), cb.target, cb.onInput, arr)
 	clearException(e, "onNativeInputEvent")
 	C.nd_DeleteLocalRef((*C.JNIEnv)(e), arr)
 }
 
 func (c *jniCtx) OnAudio(_ uint64, pcm []byte, sampleRate, channels int) {
-	if len(pcm) == 0 || !c.live() {
+	if len(pcm) == 0 {
 		return
 	}
-	c.audioMu.Lock()
-	target, method := c.audioRef, c.onAudio
-	c.audioMu.Unlock()
-	if target == nil || method == nil {
+	cb := c.lease(&c.audio)
+	if cb == nil {
 		return
 	}
-	e := env()
+	runtime.LockOSThread()
+	e, attached := enterJVM()
 	if e == nil {
+		c.endCallback(nil, cb)
+		runtime.UnlockOSThread()
 		return
 	}
+	defer func() {
+		c.endCallback(e, cb)
+		leaveJVM(attached)
+		runtime.UnlockOSThread()
+	}()
 	arr := bytesArray(e, pcm)
 	if arr == nil {
 		clearException(e, "NewByteArray(audio)")
 		return
 	}
-	C.nd_CallVoidBytesIntInt((*C.JNIEnv)(e), target, method, arr, C.jint(sampleRate), C.jint(channels))
+	C.nd_CallVoidBytesIntInt((*C.JNIEnv)(e), cb.target, cb.method, arr, C.jint(sampleRate), C.jint(channels))
 	clearException(e, "onNativeAudio")
 	C.nd_DeleteLocalRef((*C.JNIEnv)(e), arr)
 }
 
 func (c *jniCtx) OnFileEvent(sessionID uint64, action string, payloadJSON []byte) {
-	if !c.live() {
+	cb := c.lease(&c.file)
+	if cb == nil {
 		return
 	}
-	c.fileMu.Lock()
-	target, method := c.fileRef, c.onFile
-	c.fileMu.Unlock()
-	if target == nil || method == nil {
-		return
-	}
-	e := env()
+	runtime.LockOSThread()
+	e, attached := enterJVM()
 	if e == nil {
+		c.endCallback(nil, cb)
+		runtime.UnlockOSThread()
 		return
 	}
+	defer func() {
+		c.endCallback(e, cb)
+		leaveJVM(attached)
+		runtime.UnlockOSThread()
+	}()
 	jAction := newStringUTF(e, action)
 	jPayload := bytesArray(e, payloadJSON)
 	if jAction != nil && jPayload != nil {
-		C.nd_CallVoidLongStrBytes((*C.JNIEnv)(e), target, method, C.jlong(sessionID), jAction, jPayload)
+		C.nd_CallVoidLongStrBytes((*C.JNIEnv)(e), cb.target, cb.method, C.jlong(sessionID), jAction, jPayload)
 		clearException(e, "onNativeFileEvent")
+	} else {
+		clearException(e, "onNativeFileEvent allocation")
 	}
 	if jPayload != nil {
 		C.nd_DeleteLocalRef((*C.JNIEnv)(e), jPayload)
@@ -402,15 +548,16 @@ func Java_com_nyadesk_android_net_NativeNetBridge_nativeStart(
 		throwIllegalState(e, "failed to pin the callback object")
 		return 0
 	}
-	c := &jniCtx{cb: cb}
-	c.onEvent = methodID(e, cb, "onNativeEvent", "(Ljava/lang/String;Ljava/lang/String;[B)V")
-	c.onVideo = methodID(e, cb, "onNativeVideoFrame", "([B)V")
-	c.onInput = methodID(e, cb, "onNativeInputEvent", "([B)V")
-	if c.onEvent == nil || c.onVideo == nil || c.onInput == nil {
+	base := &jniCallback{target: cb}
+	base.onEvent = methodID(e, cb, "onNativeEvent", "(Ljava/lang/String;Ljava/lang/String;[B)V")
+	base.onVideo = methodID(e, cb, "onNativeVideoFrame", "([B)V")
+	base.onInput = methodID(e, cb, "onNativeInputEvent", "([B)V")
+	if base.onEvent == nil || base.onVideo == nil || base.onInput == nil {
 		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), cb)
 		throwIllegalState(e, "missing native callback methods on the callback object")
 		return 0
 	}
+	c := &jniCtx{base: base}
 
 	var cfg mobile.Config
 	if raw := readBytes(e, unsafe.Pointer(configJSON)); len(raw) > 0 {
@@ -438,6 +585,9 @@ func Java_com_nyadesk_android_net_NativeNetBridge_nativeStart(
 	id := registerCtx(c)
 	if id == 0 {
 		eng.Close()
+		// Start may already have dispatchers calling back into the Java
+		// callback object; wait for them before dropping its global ref.
+		eng.WaitClosed()
 		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), cb)
 		throwIllegalState(e, "too many active NyaDesk native instances")
 		return 0
@@ -454,27 +604,21 @@ func Java_com_nyadesk_android_net_NativeNetBridge_nativeStop(jenv *C.JNIEnv, thi
 	}
 	if c.engine != nil {
 		c.engine.Close()
+		// Close completes asynchronously when a callback is in flight. Wait
+		// for every dispatcher to return before releasing the Java references
+		// those callbacks use. This is the host's stop thread, never a
+		// callback itself, so the wait cannot deadlock.
+		c.engine.WaitClosed()
 	}
-	c.audioMu.Lock()
-	audio := c.audioRef
-	c.audioRef = nil
-	c.onAudio = nil
-	c.audioMu.Unlock()
-	if audio != nil {
-		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), audio)
-	}
-	c.fileMu.Lock()
-	file := c.fileRef
-	c.fileRef = nil
-	c.onFile = nil
-	c.fileMu.Unlock()
-	if file != nil {
-		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), file)
-	}
-	if c.cb != nil {
-		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), c.cb)
-		c.cb = nil
-	}
+	// All callbacks have returned, so no lease can be outstanding; retire
+	// still returns the refs defensively and endCallback would delete a ref
+	// that was somehow still leased.
+	audio := c.retire(&c.audio)
+	file := c.retire(&c.file)
+	base := c.retire(&c.base)
+	deleteGlobalRef(e, audio)
+	deleteGlobalRef(e, file)
+	deleteGlobalRef(e, base)
 }
 
 //export Java_com_nyadesk_android_net_NativeNetBridge_nativeSetAudioCallback
@@ -486,26 +630,41 @@ func Java_com_nyadesk_android_net_NativeNetBridge_nativeSetAudioCallback(
 	if c == nil {
 		return
 	}
-	var ref, mid unsafe.Pointer
+	var next *jniCallback
 	if obj := unsafe.Pointer(audio); obj != nil {
-		mid = methodID(e, obj, "onNativeAudio", "([BII)V")
+		mid := methodID(e, obj, "onNativeAudio", "([BII)V")
 		if mid == nil {
 			return
 		}
-		ref = C.nd_NewGlobalRef((*C.JNIEnv)(e), obj)
+		ref := C.nd_NewGlobalRef((*C.JNIEnv)(e), obj)
 		if ref == nil {
 			clearException(e, "NewGlobalRef(audio)")
 			return
 		}
+		next = &jniCallback{target: ref, method: mid}
 	}
-	c.audioMu.Lock()
-	old := c.audioRef
-	c.audioRef = ref
-	c.onAudio = mid
-	c.audioMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if next != nil {
+			C.nd_DeleteGlobalRef((*C.JNIEnv)(e), next.target)
+		}
+		return
+	}
+	old := c.audio
+	c.audio = next
+	var drop unsafe.Pointer
 	if old != nil {
-		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), old)
+		old.retired = true
+		if old.refs == 0 {
+			drop = old.target
+			old.target = nil
+		}
 	}
+	c.mu.Unlock()
+	// old may still be leased by an OnAudio dispatch; in that case the last
+	// endCallback deletes the global ref once the Java call has returned.
+	deleteGlobalRef(e, drop)
 }
 
 //export Java_com_nyadesk_android_net_NativeNetBridge_nativeSetFileCallback
@@ -517,26 +676,41 @@ func Java_com_nyadesk_android_net_NativeNetBridge_nativeSetFileCallback(
 	if c == nil {
 		return
 	}
-	var ref, mid unsafe.Pointer
+	var next *jniCallback
 	if obj := unsafe.Pointer(file); obj != nil {
-		mid = methodID(e, obj, "onNativeFileEvent", "(JLjava/lang/String;[B)V")
+		mid := methodID(e, obj, "onNativeFileEvent", "(JLjava/lang/String;[B)V")
 		if mid == nil {
 			return
 		}
-		ref = C.nd_NewGlobalRef((*C.JNIEnv)(e), obj)
+		ref := C.nd_NewGlobalRef((*C.JNIEnv)(e), obj)
 		if ref == nil {
 			clearException(e, "NewGlobalRef(file)")
 			return
 		}
+		next = &jniCallback{target: ref, method: mid}
 	}
-	c.fileMu.Lock()
-	old := c.fileRef
-	c.fileRef = ref
-	c.onFile = mid
-	c.fileMu.Unlock()
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if next != nil {
+			C.nd_DeleteGlobalRef((*C.JNIEnv)(e), next.target)
+		}
+		return
+	}
+	old := c.file
+	c.file = next
+	var drop unsafe.Pointer
 	if old != nil {
-		C.nd_DeleteGlobalRef((*C.JNIEnv)(e), old)
+		old.retired = true
+		if old.refs == 0 {
+			drop = old.target
+			old.target = nil
+		}
 	}
+	c.mu.Unlock()
+	// old may still be leased by an OnFileEvent dispatch; in that case the
+	// last endCallback deletes the global ref once the Java call has returned.
+	deleteGlobalRef(e, drop)
 }
 
 //export Java_com_nyadesk_android_net_NativeNetBridge_nativeCall

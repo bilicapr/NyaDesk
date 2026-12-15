@@ -25,6 +25,19 @@ pub(super) fn has_effective_control(session: &Session) -> bool {
     session.effective().control
 }
 
+/// Actions that change what the remote peer receives or can control. These
+/// are not view-level requests: a view-only (or not yet fully authorized)
+/// session must not be able to mutate them. `force_idr` and `audio` stay view
+/// level; actions that have their own reply (file_send) or local guards are
+/// checked in their own branches.
+pub(super) fn requires_effective_control(action: &str) -> bool {
+    matches!(action, "quality" | "screen" | "list_monitors")
+}
+
+pub(super) fn control_action_allowed(session: &Session, action: &str) -> bool {
+    !requires_effective_control(action) || has_effective_control(session)
+}
+
 impl Host<'_> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) async fn apply_input_event(&mut self, event: Event) -> bool {
@@ -151,6 +164,18 @@ impl Host<'_> {
         let Some(session) = self.matching_session(&sid_owned) else {
             return Ok(());
         };
+        // Single host-side gate for the control-class actions handled below.
+        // It runs before every platform-specific branch so Windows, Linux and
+        // macOS cannot drift, and it is enforced even if nyadesk-net or the
+        // client is misbehaving and forgot its own permission check.
+        if !control_action_allowed(&session.state, action) {
+            tracing::debug!(
+                session_id = session.state.id,
+                action,
+                "ignoring control-class action without effective control"
+            );
+            return Ok(());
+        }
         match action {
             "quality" => {
                 #[cfg(windows)]
@@ -306,7 +331,7 @@ impl Host<'_> {
                     && session.clipboard_sync.enabled()
                     && let Some(text) = data.get("text").and_then(Value::as_str)
                 {
-                    session.clipboard.write_remote_text(text);
+                    let _ = session.clipboard.write_remote_text(text).await;
                 }
             }
             "file_send" => {
@@ -479,7 +504,7 @@ impl Host<'_> {
 mod tests {
     use crate::session::{Permission, RemoteState, Session};
 
-    use super::has_effective_control;
+    use super::{control_action_allowed, has_effective_control, requires_effective_control};
 
     #[test]
     fn view_only_session_has_no_control_authority() {
@@ -492,5 +517,67 @@ mod tests {
         });
 
         assert!(!has_effective_control(&session));
+    }
+
+    fn authorized_session(control: bool) -> Session {
+        let mut session = Session::new(42, control);
+        session.accept_reply(true);
+        session.state(RemoteState::Connected);
+        session.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        session
+    }
+
+    #[test]
+    fn control_action_matrix_requires_effective_control() {
+        let view_only = authorized_session(false);
+        assert_eq!(
+            view_only.effective(),
+            Permission {
+                view: true,
+                control: false
+            }
+        );
+        let full_control = authorized_session(true);
+        assert!(full_control.effective().control);
+
+        for action in ["quality", "screen", "list_monitors"] {
+            assert!(requires_effective_control(action), "{action}");
+            assert!(!control_action_allowed(&view_only, action), "{action}");
+            assert!(control_action_allowed(&full_control, action), "{action}");
+        }
+        // View-level actions remain available to a view-only session.
+        for action in ["force_idr", "audio", "unknown_action"] {
+            assert!(!requires_effective_control(action), "{action}");
+            assert!(control_action_allowed(&view_only, action), "{action}");
+        }
+    }
+
+    #[test]
+    fn control_actions_are_denied_until_the_session_is_ready() {
+        let mut accepting = Session::new(42, true);
+        accepting.state(RemoteState::Connected);
+        accepting.update_permission(Permission {
+            view: true,
+            control: true,
+        });
+        for action in ["quality", "screen", "list_monitors"] {
+            assert!(!control_action_allowed(&accepting, action), "{action}");
+        }
+
+        let view_only = authorized_session(false);
+        let with_control = authorized_session(true);
+        for action in ["quality", "screen", "list_monitors"] {
+            assert!(
+                !control_action_allowed(&view_only, action),
+                "{action} must be denied for a view-only session"
+            );
+            assert!(
+                control_action_allowed(&with_control, action),
+                "{action} must be allowed with effective control"
+            );
+        }
     }
 }

@@ -53,6 +53,12 @@ final class GoEngine {
 
     func stop() {
         guard running else { return }
+        // nyadesk_stop blocks until the Go engine has shut down and every
+        // callback invocation has returned (F-07). Only then is it safe to
+        // drop the retained Callbacks box the C callbacks dereference with
+        // takeUnretainedValue. Host threads calling stop() must not be inside
+        // an engine callback; the event/video closures hand off async, so the
+        // serial client queue this runs on is never needed to finish them.
         nyadesk_stop(handle)
         handle = 0
         callbacks?.release()

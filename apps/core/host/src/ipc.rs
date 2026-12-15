@@ -12,7 +12,7 @@ pub const VIDEO: u8 = 2;
 pub const INPUT: u8 = 3;
 pub const FILE: u8 = 6;
 pub const MAX_FRAME: usize = 16 << 20;
-const MAX_CONTROL: usize = 64 << 10;
+pub(crate) const MAX_CONTROL: usize = 64 << 10;
 /// File frames carry an 8-byte session header plus at most 64 KiB of data.
 const MAX_FILE_DATA: usize = 64 << 10;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);

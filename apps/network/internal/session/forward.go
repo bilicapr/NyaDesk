@@ -549,11 +549,20 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 				return
 			}
 			payload["session_id"] = e.id
-			// File transfer is control-level (protocol.md §2.6): a view-only
-			// grant must not reach the local host, and a controller cancel must
-			// abort the stream that is currently being read.
+			action := controlActionName(raw)
+			// control_revoked is a one-way downgrade issued by either side. Latch
+			// it on receipt exactly like the local SendControl path does, so a
+			// peer-initiated revocation cannot be ignored by this side: no more
+			// input/control leaves the link and the UI is told the new permission.
+			if action == "control_revoked" {
+				m.handlePeerControlRevoked(e, link)
+			}
+			// The receiver must enforce permissions for inbound frames too; the
+			// sender-side checks alone are not a security boundary. File transfer
+			// is control-level (protocol.md §2.6): a view-only grant must not reach
+			// the local host, and a controller cancel must abort the stream that is
+			// currently being read.
 			if e.role == ipc.Host {
-				action := controlActionName(raw)
 				if isFileAction(action) {
 					if !link.Permission.Control {
 						m.log.Debug("dropped file control without control permission",
@@ -563,9 +572,14 @@ func (m *Manager) workersForLink(e *entry, link *quicx.Session, failures chan<- 
 					if action == "file_cancel" || action == "file_reject" {
 						link.AbortFileStream()
 					}
-				} else if action == "control_revoked" {
-					// Input permission is gone: stop any in-flight file transfer.
-					link.AbortFileStream()
+				} else if _, isControl := controlClassActions[action]; isControl && !link.Permission.Control {
+					// A view-only peer can still send raw control frames; drop the
+					// ones that operate the encoder, display selection, clipboard or
+					// host power before they reach the local host. force_idr/audio are
+					// view-level and intentionally stay allowed.
+					m.log.Debug("dropped control-class action without control permission",
+						"session_id", e.id, "action", action)
+					return
 				}
 			}
 			m.sink.Event(e.role, "session.control", payload)
@@ -706,13 +720,46 @@ func writeInputLoop(e *entry, link *quicx.Session) error {
 	}
 }
 
-// controlClassActions change the host encoder or input surface. They require an
-// actual keyboard/mouse control grant; a view-only session must not be able to
-// reconfigure the encoder or switch displays.
+// controlClassActions operate the host encoder, input surface, clipboard or
+// power state. They require an actual keyboard/mouse control grant; a view-only
+// session must not be able to reconfigure the encoder, switch displays, write
+// the clipboard or lock/power off the monitor. The set mirrors the actions that
+// rust-host gates with has_effective_control in remote_control.rs. force_idr and
+// audio are view-level and deliberately not listed.
 var controlClassActions = map[string]struct{}{
-	"quality":       {},
-	"screen":        {},
-	"list_monitors": {},
+	"quality":            {},
+	"screen":             {},
+	"list_monitors":      {},
+	"clipboard":          {},
+	"clipboard_sync":     {},
+	"lock_on_disconnect": {},
+	"lock_screen":        {},
+	"monitor_power":      {},
+}
+
+// handlePeerControlRevoked latches an inbound control_revoked frame. The first
+// revocation downgrades this side to view-only, stops any in-flight file
+// transfer on the host and emits session.permission to the local UI. Later
+// revocations are idempotent and do not emit the event again.
+func (m *Manager) handlePeerControlRevoked(e *entry, link *quicx.Session) {
+	// Swap reports the previous value: the first revocation latches and runs
+	// the downgrade, later ones are idempotent no-ops.
+	if e.controlRevoked.Swap(true) {
+		return
+	}
+	if e.role == ipc.Host {
+		link.AbortFileStream()
+	}
+	m.mu.Lock()
+	if e.role == ipc.UI {
+		e.viewOnly = true
+	}
+	m.mu.Unlock()
+	m.log.Info("peer control revoked; input path closed", "session_id", e.id, "role", e.role)
+	m.sink.Event(e.role, "session.permission", struct {
+		SessionID string `json:"session_id"`
+		quicx.Permission
+	}{e.id, quicx.Permission{View: true, Control: false}})
 }
 
 // forceIDRMinInterval rate-limits view-level key-frame requests. A viewer must

@@ -14,8 +14,8 @@ export async function identity() {
   return { privateKey, device_id, pubkey_b64: bytes.toString("base64"), fingerprint: digest.toString("hex") };
 }
 
-export function begin(device, device_id = device.device_id) {
-  return api("/v1/devices/begin", { device_id, pubkey_b64: device.pubkey_b64 });
+export function begin(device, device_id = device.device_id, ip) {
+  return api("/v1/devices/begin", { device_id, pubkey_b64: device.pubkey_b64 }, undefined, ip);
 }
 
 export async function completion(device, challenge_b64, name, signingKey = device.privateKey) {
@@ -24,13 +24,13 @@ export async function completion(device, challenge_b64, name, signingKey = devic
   return { device_id: device.device_id, challenge_b64, signature_b64, name, platform: "windows" };
 }
 
-export async function register(device, name) {
+export async function register(device, name, ip) {
   const started = Date.now();
-  const { challenge_b64, expires_at } = success(await begin(device));
+  const { challenge_b64, expires_at } = success(await begin(device, device.device_id, ip));
   assert.equal(Buffer.from(challenge_b64, "base64").length, 32);
   assert.ok(expires_at >= started + 300_000 && expires_at <= Date.now() + 300_000);
   const proof = await completion(device, challenge_b64, name);
-  const result = success(await api("/v1/devices/complete", proof));
+  const result = success(await api("/v1/devices/complete", proof, undefined, ip));
   assert.equal(result.device_id, device.device_id);
   assert.equal(typeof result.device_token, "string");
   return { token: result.device_token, proof };

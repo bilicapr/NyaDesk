@@ -2,7 +2,7 @@ name: nyadesk_ui
 description: NyaDesk interface for Windows, Linux, macOS and Android.
 publish_to: 'none'
 # Keep in sync with apps/android/app/build.gradle.kts and apps/desktop/VERSION.
-version: 0.3.3+31
+version: 0.3.4+32
 
 environment:
   sdk: ^3.12.2

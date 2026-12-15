@@ -79,6 +79,21 @@ impl D3d11Texture {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { self.texture.GetDesc(&mut desc) };
+        // D13: every offset below is derived from the caller's width/height.
+        // Reject a frame whose declared size does not match the real texture
+        // before copying or mapping anything, so a stale/mismatched frame can
+        // never read outside the staging rows or produce corrupt NV12 data.
+        if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+            return Err(Error::other(format!(
+                "invalid NV12 readback size {width}x{height}"
+            )));
+        }
+        if desc.Width != width || desc.Height != height {
+            return Err(Error::other(format!(
+                "D3D11 readback size mismatch: texture is {}x{}, frame is {width}x{height}",
+                desc.Width, desc.Height
+            )));
+        }
         let staging_desc = D3D11_TEXTURE2D_DESC {
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
@@ -156,6 +171,79 @@ impl D3d11Texture {
             uv_out.set_len(uv_bytes);
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use ::windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+    use ::windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT,
+    };
+    use ::windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+    use ::windows::Win32::Foundation::HMODULE;
+
+    fn nv12_surface(width: u32, height: u32) -> D3d11Texture {
+        let mut device = None;
+        let mut context = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("WARP D3D11 device");
+        let device = device.expect("device");
+        let context = context.expect("context");
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.expect("NV12 texture");
+        D3d11Texture {
+            device,
+            context,
+            texture: texture.expect("texture"),
+            subresource: 0,
+        }
+    }
+
+    #[test]
+    fn readback_nv12_rejects_mismatched_or_odd_dimensions() {
+        let surface = nv12_surface(8, 4);
+        let mut y = Vec::new();
+        let mut uv = Vec::new();
+        // Larger, smaller and odd declared sizes must all be refused without
+        // touching the caller's output buffers.
+        for (w, h) in [(16u32, 4u32), (8, 8), (8, 2), (4, 4), (0, 4), (7, 4), (8, 0)] {
+            let err = surface
+                .readback_nv12(w, h, &mut y, &mut uv)
+                .expect_err("mismatched size must fail");
+            assert!(err.to_string().contains("readback"), "unexpected error: {err}");
+            assert!(y.is_empty() && uv.is_empty(), "outputs must be untouched for {w}x{h}");
+        }
+        // The matching size still succeeds.
+        surface.readback_nv12(8, 4, &mut y, &mut uv).expect("matching readback");
+        assert_eq!(y.len(), 8 * 4);
+        assert_eq!(uv.len(), 8 * 2);
     }
 }
 

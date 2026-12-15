@@ -1,94 +1,92 @@
-# NyaDesk top-level build.
-# Usage: make [all|core|net|ui|deploy|dist|test|clean|server-dev|e2e|e2e-ui|e2e-input]
+# NyaDesk developer entry points for apps/desktop (run from this directory).
 #
-# Requires cargo, go and cmake on PATH. Windows uses the Qt MSVC kit and
-# Visual Studio generator; on Unix the native CMake generator finds system Qt.
-# Set QTDIR or QT_PREFIX for a Qt kit outside the default CMake search paths.
+# The desktop UI is the Flutter project in ../nyadesk_ui; the Windows/Linux/macOS
+# window shell is the Rust program in shell/, the media core/host live in ../core
+# and the Go network daemon lives in ../network. There is no Qt/CMake project.
 #
-# The Cloudflare Worker signaling service lives in the monorepo under
-# apps/server; SERVER_DIR can point elsewhere.
+# `make dist` is the Windows (Git Bash) release path: Go + Rust + Flutter build
+# the binaries, scripts/dist.sh packs dist/NyaDesk + the portable ZIP and
+# scripts/make-installer.sh (Inno Setup 6 ISCC) builds the installer.
+# For Linux/macOS/Android see README.md - their scripts build everything
+# themselves. Requires cargo, go, flutter and bash on PATH.
 
-CARGO ?= cargo
-GO ?= go
-CMAKE ?= cmake
-CONFIG ?= Debug
-BUILD_DIR ?= build
-QT_PREFIX ?= $(QTDIR)
-WINDEPLOYQT ?= $(QT_PREFIX)/bin/windeployqt.exe
-SERVER_DIR ?= ../server
+SHELL := /bin/bash
+FLUTTER ?= flutter
+VERSION := $(shell tr -d '[:space:]' < VERSION)
 
-.PHONY: all core ffmpeg-deps net configure ui deploy dist test clean server-dev e2e e2e-ui e2e-input
+.PHONY: help all deps core net shell ui dist installer linux macos test test-core \
+        test-network test-ui test-server server-dev e2e e2e-input clean
 
-all: core net ui
+help:
+	@echo 'NyaDesk $(VERSION) - make targets:'
+	@echo '  deps        cargo fetch (core + shell) and go mod download'
+	@echo '  core        cargo build --release -p nyadesk-core -p nyadesk-host (../core)'
+	@echo '  net         go build ../network/cmd/nyadesk-net -> ../core/target/release/nyadesk-net.exe'
+	@echo '  shell       cargo build --release --manifest-path shell/Cargo.toml'
+	@echo '  ui          flutter build windows --release (../nyadesk_ui, installs the Rust shell)'
+	@echo '  dist        Windows: core net shell ui + scripts/dist.sh + scripts/make-installer.sh'
+	@echo '  installer   only scripts/make-installer.sh (needs dist/NyaDesk from dist.sh)'
+	@echo '  linux       bash scripts/dist-linux.sh (Ubuntu 24.04 x64 -> .deb)'
+	@echo '  macos       bash scripts/dist-macos.sh (macOS -> .dmg/.zip)'
+	@echo '  test        test-core + test-network + test-ui + test-server'
+	@echo '  e2e         bash scripts/e2e-local.sh (net-cli path); e2e-input adds --dry-run-input'
+	@echo '  server-dev  npm run dev in ../server (wrangler on 8787)'
+	@echo '  clean       remove dist/'
 
-core: ffmpeg-deps
-	$(CARGO) build --workspace
+all: dist
 
-# Only Windows currently uses the FFmpeg development kit.
-ffmpeg-deps:
-ifeq ($(OS),Windows_NT)
-	bash scripts/ffmpeg-deps.sh
-endif
+deps:
+	cargo fetch --locked --manifest-path ../core/Cargo.toml
+	cargo fetch --locked --manifest-path shell/Cargo.toml
+	cd ../network && go mod download
+
+core:
+	cd ../core && cargo build --locked --release -p nyadesk-core -p nyadesk-host
 
 net:
-	cd net && $(GO) build ./...
+	cd ../network && go build -trimpath -ldflags "-s -w" -o ../core/target/release/nyadesk-net.exe ./cmd/nyadesk-net
 
-configure:
-ifeq ($(OS),Windows_NT)
-	@test -n "$(QT_PREFIX)" || (echo "QT_PREFIX/QTDIR is not set; run scripts/setup-toolchain.ps1 once or pass QT_PREFIX=..." >&2; exit 1)
-	$(CMAKE) -S . -B $(BUILD_DIR) -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$(QT_PREFIX)"
-else
-	$(CMAKE) -S . -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE="$(CONFIG)" $(if $(QT_PREFIX),-DCMAKE_PREFIX_PATH="$(QT_PREFIX)")
-endif
+shell:
+	cargo build --locked --release --manifest-path shell/Cargo.toml
 
-ui: configure
-	$(CMAKE) --build $(BUILD_DIR) --config $(CONFIG)
+ui: shell
+	cd ../nyadesk_ui && $(FLUTTER) build windows --release
 
-ifeq ($(OS),Windows_NT)
-deploy: ui
-	"$(WINDEPLOYQT)" --debug --no-translations "$(BUILD_DIR)/ui/$(CONFIG)/nyadesk.exe"
-
-# Assemble dist/NyaDesk-win64-<version>.zip and dist/NyaDesk-Setup-<version>.exe.
-dist: deploy
-	cd net && $(GO) build -o ../target/debug/nyadesk-net.exe ./cmd/nyadesk-net
-	$(CARGO) build -p nyadesk-host
-	CONFIG=$(CONFIG) bash scripts/dist.sh
+dist: core net shell ui
+	CONFIG=Release bash scripts/dist.sh
 	bash scripts/make-installer.sh
-else ifeq ($(shell uname -s),Linux)
-deploy:
-	@echo "$@ currently requires Windows; use 'make ui' for a Linux development build." >&2; exit 1
 
-dist:
+installer:
+	bash scripts/make-installer.sh
+
+linux:
 	bash scripts/dist-linux.sh
-else
-deploy dist:
-	@echo "$@ currently requires Windows; use 'make ui' for a Unix development build." >&2; exit 1
-endif
 
-test:
-	$(CARGO) test --workspace
-	cd net && $(GO) test ./...
+macos:
+	bash scripts/dist-macos.sh
 
-clean:
-	$(CMAKE) -E remove_directory $(BUILD_DIR)
-	$(CARGO) clean
+test: test-core test-network test-ui test-server
+
+test-core:
+	cd ../core && cargo test --workspace
+
+test-network:
+	cd ../network && go test ./...
+
+test-ui:
+	cd ../nyadesk_ui && $(FLUTTER) test
+
+test-server:
+	cd ../server && npm test
 
 server-dev:
-	cd $(SERVER_DIR) && npm run dev
+	cd ../server && npm run dev
 
-ifeq ($(OS),Windows_NT)
-# Local end-to-end: Worker + net A + host + net B + video frames.
 e2e:
 	bash scripts/e2e-local.sh
 
-# Same, but launches the Qt UI instead of net-cli and screenshots it.
-e2e-ui:
-	E2E_UI=1 bash scripts/e2e-local.sh
-
-# End-to-end including the input path (host logs events instead of injecting).
 e2e-input:
 	E2E_INPUT=1 bash scripts/e2e-local.sh
-else
-e2e e2e-ui e2e-input:
-	@echo "$@ needs Windows capture; use 'cd net && go run ./cmd/net-cli selftest' on Unix." >&2; exit 1
-endif
+
+clean:
+	rm -rf dist

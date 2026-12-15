@@ -18,8 +18,11 @@ import (
 	"nyadesk/net/internal/signal"
 )
 
+// approvalTimeout bounds how long the local user has to answer the incoming
+// approval popup. It is a variable only so tests can shorten the wait.
+var approvalTimeout = 45 * time.Second
+
 const (
-	approvalTimeout = 45 * time.Second
 	gatherTimeout   = 3 * time.Second
 	probeTimeout    = 4 * time.Second
 	// hostAcceptTimeout bounds how long the answering side keeps the session
@@ -127,6 +130,7 @@ type entry struct {
 	transport                           string
 	addr                                string
 	approval                            bool
+	approvalDecided                     chan struct{} // closed once the local approval decision is made; wakes awaitApproval
 	uiNotified                          bool
 	desktopAuth                         bool // the local host must obtain native permission
 	desktopControl                      bool // settings ceiling for this offer
@@ -193,6 +197,14 @@ func NewOwned(ctx context.Context, sockets punch.Sockets, transport *quicx.Trans
 
 // ReplaceNetwork transfers ownership of the new path to the manager if it is
 // still running. Existing/pending sessions continue on their original path.
+// NetworkReplaceable reports whether ReplaceNetwork can currently accept a new
+// path. Callers use it to fail before persisting settings that could not be applied.
+func (m *Manager) NetworkReplaceable() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.stopped && m.ctx.Err() == nil
+}
+
 func (m *Manager) ReplaceNetwork(sockets punch.Sockets, transport *quicx.Transport) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -263,6 +275,7 @@ func (m *Manager) add(e *entry) error {
 	e.audio = make(chan []byte, audioQueueCap)
 	e.input = make(chan queuedInput, inputQueueCap)
 	e.mouseNotify = make(chan struct{}, 1)
+	e.approvalDecided = make(chan struct{})
 	e.pressed = make(map[button]struct{})
 	e.network = m.network
 	e.network.refs++
@@ -365,6 +378,10 @@ func (m *Manager) Approve(id string, allow quicx.Permission) error {
 	allow.Control = allow.Control && e.desktopControl
 	if e.desktopAuth {
 		e.localApproval = &allow
+		// The local popup has been answered. The generic awaitApproval timer
+		// exists to time out that popup only; it must never reject a session
+		// the user already approved while the native desktop prompt is pending.
+		e.decideApprovalLocked()
 	}
 	// Queue this before starting negotiation: the Windows host needs the
 	// approval event to match subsequent state/permission notifications.
@@ -403,17 +420,32 @@ func (m *Manager) Accept(id string, allow quicx.Permission) error {
 
 func (m *Manager) acceptLocked(e *entry, allow quicx.Permission) {
 	e.approval = true
+	e.decideApprovalLocked()
 	m.runNegotiation(e, func() { m.answer(e, allow) })
+}
+
+// decideApprovalLocked records that the local approval decision is made so
+// awaitApproval stops waiting and returns. Caller holds m.mu.
+func (e *entry) decideApprovalLocked() {
+	if e.approvalDecided == nil {
+		return
+	}
+	select {
+	case <-e.approvalDecided:
+	default:
+		close(e.approvalDecided)
+	}
 }
 
 func (m *Manager) Reject(id, reason string) error {
 	m.mu.Lock()
 	e := m.sessions[id]
-	if e == nil || e.role != ipc.Host || e.approval || e.state != Connecting {
+	if e == nil || e.role != ipc.Host || e.approval || e.localApproval != nil || e.state != Connecting {
 		m.mu.Unlock()
 		return errors.New("no incoming session awaiting approval")
 	}
 	e.approval = true
+	e.decideApprovalLocked()
 	m.finishLocked(e, fault("SIGNAL_REJECTED", errors.New(reason)))
 	m.mu.Unlock()
 	return e.signaler.Send(m.ctx, e.peer, signal.Payload{Kind: "reject", SessionID: e.id, Reason: reason})
@@ -424,7 +456,10 @@ func (m *Manager) awaitApproval(e *entry) {
 	defer timer.Stop()
 	select {
 	case <-e.ctx.Done():
+	case <-e.approvalDecided:
+		// The local user (or the host's Accept) decided; nothing to time out.
 	case <-timer.C:
+		// Re-check under m.mu: an Approve/Accept that won the race clears this.
 		_ = m.Reject(e.id, "local approval timed out")
 	}
 }

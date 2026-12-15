@@ -658,19 +658,23 @@ class _SessionKeyboardState extends State<SessionKeyboard> {
 
   /// Sends only the delta: backspace for the changed tail, then the new text.
   /// The host turns key_text into Unicode typing, so deletions must be HID keys.
+  /// Diffs grapheme clusters rather than UTF-16 code units so emoji and other
+  /// non-BMP characters are never split into lone surrogates or over-deleted.
   void _flush() {
     if (_suppress) return;
     final current = _committedText;
     if (current == _sent) return;
 
+    final previous = _sent.characters;
+    final next = current.characters;
     var prefix = 0;
-    final limit = current.length < _sent.length ? current.length : _sent.length;
+    final limit = next.length < previous.length ? next.length : previous.length;
     while (prefix < limit &&
-        current.codeUnitAt(prefix) == _sent.codeUnitAt(prefix)) {
+        next.elementAt(prefix) == previous.elementAt(prefix)) {
       prefix++;
     }
-    final deletions = _sent.length - prefix;
-    final insertion = current.substring(prefix);
+    final deletions = previous.length - prefix;
+    final insertion = next.getRange(prefix, next.length).string;
     _sent = current;
     if (deletions == 0 && insertion.isEmpty) return;
 

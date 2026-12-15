@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import 'package:nyadesk_ui/session_control.dart';
 
@@ -35,12 +37,16 @@ final class DaemonLink {
     required this.call,
     required this.sendInput,
     required this.close,
+    this.audioFrames = const Stream<Uint8List>.empty(),
   });
 
   final Map<String, dynamic> helloResult;
   final Stream<DaemonEvent> events;
   final Stream<Object> closed;
   final Stream<Uint8List> videoFrames;
+
+  /// Encoded audio frames from the media pipe; empty for test doubles.
+  final Stream<Uint8List> audioFrames;
   final Future<Map<String, dynamic>> Function(String, Map<String, dynamic>)
   call;
   final Future<void> Function(Map<String, dynamic>) sendInput;
@@ -52,13 +58,46 @@ final class DaemonLink {
 /// The Qt client keeps the same responsibilities split across `NetClient`,
 /// `DeviceStore` and `SessionController`; here one controller keeps the Flutter
 /// tree rebuildable with a single listener.
+/// Clipboard access used by the controller's clipboard sync. Injectable so
+/// tests (and hosts without a platform clipboard) can drive it directly.
+abstract interface class ClipboardIo {
+  Future<String?> readText();
+  Future<void> writeText(String text);
+}
+
+final class PlatformClipboardIo implements ClipboardIo {
+  const PlatformClipboardIo();
+
+  @override
+  Future<String?> readText() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    return data?.text;
+  }
+
+  @override
+  Future<void> writeText(String text) =>
+      Clipboard.setData(ClipboardData(text: text));
+}
+
+/// Clipboard sync is on by default, matching the host daemon's default.
+const bool kClipboardSyncDefault = true;
+
+/// Largest clipboard body the controller sends in one control frame. The
+/// remaining headroom below the host's 48 KiB limit is for the JSON envelope.
+const int kClipboardMaxBytes = 48 * 1024 - 1024;
+
 final class AppController extends ChangeNotifier {
-  AppController({this.profile = 'default'}) : _connect = null;
+  AppController({this.profile = 'default', ClipboardIo? clipboard})
+      : _connect = null,
+        _clipboard = clipboard ?? const PlatformClipboardIo();
 
   @visibleForTesting
-  AppController.forTesting(this._connect) : profile = 'test';
+  AppController.forTesting(this._connect, {ClipboardIo? clipboard})
+      : profile = 'test',
+        _clipboard = clipboard ?? const PlatformClipboardIo();
 
   final Future<DaemonLink> Function()? _connect;
+  final ClipboardIo _clipboard;
 
   final String profile;
 
@@ -67,7 +106,6 @@ final class AppController extends ChangeNotifier {
   DaemonLink? _client;
   Timer? _signalTimer;
   int _refreshId = 0;
-  final Map<String, bool> _localFlags = {};
   StreamSubscription<DaemonEvent>? _events;
   StreamSubscription<Object>? _closed;
   Timer? _retry;
@@ -80,7 +118,10 @@ final class AppController extends ChangeNotifier {
   Map<String, dynamic> _deviceInfo = const {};
   Map<String, dynamic>? _incoming;
   Map<String, dynamic> _sessionState = const {};
-  Map<String, dynamic> _lastStats = const {};
+  // F-40: session.stats arrives at 1 Hz while a session is live. It has its
+  // own listenable so the shell, settings and assist pages are not rebuilt
+  // once per second just to repaint two latency labels.
+  final ValueNotifier<Map<String, dynamic>> _stats = ValueNotifier(const {});
   List<SessionMonitor> _monitors = const [];
   int _currentMonitor = 0;
   int? _requestedFps;
@@ -88,6 +129,21 @@ final class AppController extends ChangeNotifier {
   String? _requestedResolution;
   String? _requestedCodec;
   final List<Map<String, dynamic>> _log = [];
+
+  // Session-scoped permission and clipboard state. None of it survives a
+  // hang-up, a disconnect or the start of another session.
+  bool _viewAllowed = true;
+  bool _controlAllowed = true;
+  bool _clipboardSync = kClipboardSyncDefault;
+  Timer? _clipboardTimer;
+  bool _clipboardPollBusy = false;
+  String? _clipboardSeen;
+  String? _clipboardFromHost;
+  final Set<String> _decidedIncoming = {};
+  // The id returned by the most recent `session.connect` and a flag recording
+  // a Cancel pressed while that RPC was still in flight.
+  String? _connectSessionId;
+  bool _connectCancelRequested = false;
 
   DaemonState get state => _state;
   String? get lastError => _lastError;
@@ -98,7 +154,10 @@ final class AppController extends ChangeNotifier {
   Map<String, dynamic> get deviceInfo => _deviceInfo;
   Map<String, dynamic>? get incoming => _incoming;
   Map<String, dynamic> get sessionState => _sessionState;
-  Map<String, dynamic> get lastStats => _lastStats;
+  Map<String, dynamic> get lastStats => _stats.value;
+
+  /// Listens only to `session.stats` updates (latency, loss, ...).
+  ValueListenable<Map<String, dynamic>> get statsListenable => _stats;
   List<Map<String, dynamic>> get log => List.unmodifiable(_log);
 
   /// Displays reported by the host after a `list_monitors` request.
@@ -114,8 +173,33 @@ final class AppController extends ChangeNotifier {
   String? get requestedCodec => _requestedCodec;
   bool get online => _state == DaemonState.online;
 
+  /// True when the local user is the one sharing their screen (the daemon's
+  /// `host` role). A host session must never be rendered as a control page.
+  bool get isHostSession => hasSession && _sessionState['role'] == 'host';
+
+  /// Whether the session was granted view permission (defaults to true until
+  /// the daemon's `session.permission` event says otherwise).
+  bool get viewAllowed => _viewAllowed;
+
+  /// Whether the session may send control input; revoked by
+  /// `session.permission {control: false}` or a `control_revoked` event.
+  bool get controlAllowed => _controlAllowed;
+
+  /// View permission is live and the peer may be watched.
+  bool get canView => sessionConnected && _viewAllowed;
+
+  /// Control input may be sent to the peer. Host sessions and view-only
+  /// grants never qualify.
+  bool get canControl => canView && _controlAllowed && !isHostSession;
+
+  /// Whether the built-in clipboard sync is enabled for the next change.
+  bool get clipboardSyncEnabled => _clipboardSync;
+
   /// Video packets from the daemon, or null while offline.
   Stream<Uint8List>? get videoFrames => _client?.videoFrames;
+
+  /// Audio frames from the daemon's media pipe, or null while offline.
+  Stream<Uint8List>? get audioFrames => _client?.audioFrames;
 
   /// Session id of the current (or last) remote session, if any.
   String? get sessionId => _sessionState['session_id']?.toString();
@@ -132,6 +216,11 @@ final class AppController extends ChangeNotifier {
   bool get sessionConnected =>
       hasSession && _sessionState['state'] == 'connected';
 
+  /// True while a controller-side request started by this UI is still being
+  /// negotiated (for example waiting for the host to approve it).
+  bool get awaitingOutboundApproval =>
+      hasSession && !sessionConnected && _sessionState['role'] != 'host';
+
   /// Platform reported by the daemon for the controlled side.
   String? get peerPlatform => _sessionState['peer_platform']?.toString();
 
@@ -142,11 +231,29 @@ final class AppController extends ChangeNotifier {
   Future<void> sendInput(Map<String, dynamic> event) async {
     final client = _client;
     final id = sessionId;
-    if (!sessionConnected || client == null || id == null) return;
+    if (!canControl || client == null || id == null) return;
     try {
       await client.sendInput({'session_id': id, 'event': event});
     } on Object catch (error) {
       _note('input failed: $error');
+    }
+  }
+
+  /// Asks the host encoder for an IDR frame. The decoding pipeline calls
+  /// this when it has no usable reference: at startup, after a recoverable
+  /// decode error, or when its bounded queue overflowed. The daemon throttles
+  /// repeated requests, so callers may ask freely.
+  Future<void> requestVideoKeyframe() async {
+    final client = _client;
+    final id = sessionId;
+    if (!sessionConnected || client == null || id == null) return;
+    try {
+      await client.call('session.control', {
+        'session_id': id,
+        'action': 'force_idr',
+      });
+    } on Object catch (error) {
+      _note('force_idr failed: $error');
     }
   }
 
@@ -174,7 +281,6 @@ final class AppController extends ChangeNotifier {
       _client = client;
       _identity = client.helloResult;
       _deviceInfo = {
-        ..._localFlags,
         'server_connected': _identity['server_connected'] == true,
       };
       _events = client.events.listen((event) {
@@ -211,12 +317,20 @@ final class AppController extends ChangeNotifier {
         await Future<void>.delayed(const Duration(milliseconds: 100));
       }
     }
-    final client = await NetClient.connect(profile: profile);
+    // Verify both pipes against the daemon image the launcher would start.
+    // locate() is null when no daemon binary sits beside the app or in the
+    // source tree; verification then still requires nyadesk-net.exe by name.
+    final expectedDaemon = _launcher.locate();
+    final client = await NetClient.connect(
+      profile: profile,
+      expectedDaemonImage: expectedDaemon,
+    );
     return DaemonLink(
       helloResult: client.helloResult,
       events: client.events,
       closed: client.closed,
       videoFrames: client.videoFrames,
+      audioFrames: client.audioFrames,
       call: client.call,
       sendInput: client.sendInput,
       close: client.close,
@@ -241,7 +355,7 @@ final class AppController extends ChangeNotifier {
         if (connected == serverConnected) return;
         _deviceInfo = {..._deviceInfo, 'server_connected': connected};
       } else {
-        _deviceInfo = {...info, ..._localFlags};
+        _deviceInfo = {...info};
         _identity = {..._identity, ...info};
       }
       notifyListeners();
@@ -272,19 +386,52 @@ final class AppController extends ChangeNotifier {
     return client.call(method, params);
   }
 
-  Future<void> connectTo({
+  /// Starts a controller-side session. Returns false when the user cancelled
+  /// the request before it finished (nothing is left pending on the daemon).
+  Future<bool> connectTo({
     required String deviceId,
     String mode = 'control',
     String password = '',
     String pairingCode = '',
   }) async {
-    final result = await call('session.connect', {
-      'device_id': deviceId,
-      'mode': mode,
-      if (password.isNotEmpty) 'password': password,
-      if (pairingCode.isNotEmpty) 'pairing_code': pairingCode,
-    });
+    _connectCancelRequested = false;
+    final Map<String, dynamic> result;
+    try {
+      result = await call('session.connect', {
+        'device_id': deviceId,
+        'mode': mode,
+        if (password.isNotEmpty) 'password': password,
+        if (pairingCode.isNotEmpty) 'pairing_code': pairingCode,
+      });
+    } on Object {
+      _connectCancelRequested = false;
+      rethrow;
+    }
     _note('session.connect -> $result');
+    final id = result['session_id']?.toString();
+    if (id == null || id.isEmpty) return true;
+    _connectSessionId = id;
+    if (_connectCancelRequested) {
+      await cancelConnect();
+      return false;
+    }
+    return true;
+  }
+
+  /// Cancels a controller-side connect that has not finished yet. When the
+  /// `session.connect` RPC is still in flight the cancellation is remembered
+  /// and applied as soon as the daemon returns the session id; otherwise the
+  /// pending session is closed through the controller-owned `session.close`
+  /// RPC, which makes the daemon tell the host the controller cancelled.
+  Future<void> cancelConnect() async {
+    _connectCancelRequested = true;
+    final id = _connectSessionId;
+    if (id == null) return;
+    _connectSessionId = null;
+    _connectCancelRequested = false;
+    final client = _client;
+    await call('session.close', {'session_id': id});
+    if (identical(client, _client)) _note('session.connect cancelled');
   }
 
   /// Writes a settings patch to the daemon and reloads the cached values.
@@ -304,48 +451,83 @@ final class AppController extends ChangeNotifier {
     await refresh();
   }
 
-  /// Mirrors a client-only preference so widgets rebuild immediately.
+  /// Approves the incoming view-only seed request. The daemon only accepts
+  /// `allow: {view, control}` and requires `view`; a settings or native-grant
+  /// ceiling may narrow `control` further on the daemon side.
   ///
-  /// These keys have no daemon field; callers persist them in the UI settings
-  /// store. The daemon must not be asked to store a setting it does not have,
-  /// which is what previously produced a silent NOT_SUPPORTED failure.
-  void setLocalFlag(String key, bool value) {
-    _localFlags[key] = value;
-    _deviceInfo = {..._deviceInfo, key: value};
-    notifyListeners();
-  }
-
-  Future<void> accept() async {
-    final client = _client;
+  /// RPC failures propagate to the caller so the request stays visible and the
+  /// dialog can show the error instead of silently dropping the request.
+  ///
+  /// [allowControl] is the user's choice from the approval dialog: `false`
+  /// grants view only, `true` requests control (still narrowed by the
+  /// request's or this device's control ceiling), and omitting it keeps the
+  /// request's own `allow_control` value.
+  Future<void> accept({bool? allowControl}) async {
     final session = _incoming;
-    final id = session?['session_id'] ?? _sessionState['session_id'];
-    if (id == null) return;
-    await call('session.accept', {'session_id': '$id', 'control': true});
-    if (!identical(client, _client) || !identical(session, _incoming)) return;
+    final id = session?['session_id']?.toString();
+    if (session == null || id == null || id.isEmpty) return;
+    final client = _client;
+    final controlAllowed =
+        session['allow_control'] != false && (allowControl ?? true);
+    await call('session.accept', {
+      'session_id': id,
+      'allow': {'view': true, 'control': controlAllowed},
+    });
+    if (!identical(client, _client)) return;
+    _decidedIncoming.add(id);
+    if (!identical(session, _incoming)) return;
     _incoming = null;
     notifyListeners();
   }
 
+  /// Declines the incoming request. The request is only cleared after the
+  /// daemon acknowledged it, so a failed reject can be retried and reported.
   Future<void> reject() async {
     final session = _incoming;
-    final id = session?['session_id'] ?? _sessionState['session_id'];
+    final id = session?['session_id']?.toString();
+    if (session == null || id == null || id.isEmpty) return;
+    final client = _client;
+    await call('session.reject', {'session_id': id});
+    if (!identical(client, _client)) return;
+    _decidedIncoming.add(id);
+    if (!identical(session, _incoming)) return;
     _incoming = null;
     notifyListeners();
-    if (id == null) return;
-    await call('session.reject', {'session_id': '$id'});
   }
 
+  /// Ends the current session. The host role (this machine is being shared)
+  /// must use `session.stop_sharing`; the controller role uses `session.close`.
+  ///
+  /// The local view is cleared even when the RPC fails (a dead session must not
+  /// linger on screen), and the RPC error is rethrown so the caller can show it.
   Future<void> hangUp() async {
     final client = _client;
     final id = sessionId;
     if (client == null || id == null) return;
-    await call('session.close', {'session_id': id});
-    if (!identical(client, _client) || id != sessionId) return;
-    _sessionState = const {};
-    _lastStats = const {};
-    _monitors = const [];
-    _currentMonitor = 0;
-    notifyListeners();
+    final host = isHostSession;
+    Object? failure;
+    StackTrace? failureStack;
+    try {
+      await call(host ? 'session.stop_sharing' : 'session.close', {
+        'session_id': id,
+      });
+    } on Object catch (error, stack) {
+      failure = error;
+      failureStack = stack;
+    }
+    if (identical(client, _client) && id == sessionId) {
+      _sessionState = const {};
+      _stats.value = const {};
+      _connectSessionId = null;
+      _connectCancelRequested = false;
+      _resetSessionScoped();
+      _note(host ? 'stop sharing requested' : 'session closed');
+      notifyListeners();
+    }
+    if (failure != null) {
+      _note('${host ? 'session.stop_sharing' : 'session.close'} failed: $failure');
+      Error.throwWithStackTrace(failure, failureStack!);
+    }
   }
 
   void _onEvent(DaemonEvent event) {
@@ -353,8 +535,17 @@ final class AppController extends ChangeNotifier {
     final id = data['session_id'];
     switch (event.name) {
       case 'session.incoming':
+        final incomingId = data['session_id']?.toString();
+        if (incomingId != null && _decidedIncoming.contains(incomingId)) {
+          // A duplicate announcement for a request the user already answered
+          // must not resurrect the dialog.
+          break;
+        }
+        if (incomingId != null && incomingId != sessionId) {
+          _resetSessionScoped();
+        }
         _incoming = data;
-        _note('incoming session from ${data['name'] ?? data['device_id']}');
+        _note('incoming session from ${data['from_name'] ?? data['from_device_id'] ?? 'unknown device'}');
       case 'session.state':
         final state = data['state'];
         if (id is! String || id.isEmpty || state is! String || state.isEmpty) {
@@ -362,18 +553,29 @@ final class AppController extends ChangeNotifier {
         }
         final ended =
             state == 'closed' || state == 'failed' || state == 'ended';
-        if (ended && _incoming?['session_id'] == id) _incoming = null;
+        if (ended) {
+          if (_incoming?['session_id'] == id) _incoming = null;
+          _decidedIncoming.remove(id);
+          if (_connectSessionId == id) _connectSessionId = null;
+        }
         if (ended && id != sessionId) break;
-        if (id != sessionId || ended) _lastStats = const {};
+        if (id != sessionId || ended) _stats.value = const {};
+        if (id != sessionId) _resetSessionScoped();
+        if (ended) _resetSessionScoped();
         _sessionState = data;
         _note('session state: $state');
+        if (state == 'connected' && !isHostSession) _onControllerConnected();
       case 'session.stats':
         if (!sessionConnected || id != sessionId) return;
-        _lastStats = data;
+        // Only the stats listenable fires; the rest of the UI stays put.
+        _stats.value = data;
+        return;
       case 'session.control':
         _onControl(data);
       case 'session.permission':
-        _note('permission: ${event.asMap}');
+        _onPermission(data);
+      case 'control_revoked':
+        _revokeControl('local UI revoked control');
       case 'pairing.updated':
         _deviceInfo = {..._deviceInfo, ...event.asMap};
       default:
@@ -384,8 +586,17 @@ final class AppController extends ChangeNotifier {
 
   /// Control bodies the host pushes back, such as its display list.
   void _onControl(Map<String, dynamic> data) {
-    if (data['action'] != 'monitors') {
-      _note('control: ${data['action']}');
+    final action = data['action'];
+    if (action == 'clipboard') {
+      _onRemoteClipboard(data);
+      return;
+    }
+    if (action == 'control_revoked') {
+      _revokeControl('host revoked control');
+      return;
+    }
+    if (action != 'monitors') {
+      _note('control: $action');
       return;
     }
     final raw = data['monitors'];
@@ -434,16 +645,231 @@ final class AppController extends ChangeNotifier {
     if (_log.length > 200) _log.removeLast();
   }
 
+  // ---------------------------------------------------------------------
+  // Permission state (F-15)
+  // ---------------------------------------------------------------------
+
+  void _onPermission(Map<String, dynamic> data) {
+    final id = data['session_id'];
+    if (id is String && id.isNotEmpty && id != sessionId) {
+      return;
+    }
+    final view = data['view'];
+    final control = data['control'];
+    final wasEligible = canView && _controlAllowed;
+    if (view is bool) _viewAllowed = view;
+    if (control is bool) _controlAllowed = control;
+    _note('permission: view=${_viewAllowed ? 'yes' : 'no'} control=${_controlAllowed ? 'yes' : 'no'}');
+    if (!canView || !_controlAllowed) {
+      _stopClipboardTimer();
+    } else if (!wasEligible) {
+      // View or control came (back) online: tell the host and resume sync.
+      _announceClipboardSync();
+      _startClipboardTimer();
+    }
+  }
+
+  void _revokeControl(String why) {
+    _controlAllowed = false;
+    _stopClipboardTimer();
+    _note('permission: $why; session is view-only');
+  }
+
+  // ---------------------------------------------------------------------
+  // Clipboard sync (F-14)
+  // ---------------------------------------------------------------------
+
+  bool get _clipboardEligible =>
+      _clipboardSync && canControl && sessionConnected;
+
+  void _onControllerConnected() {
+    _clipboardSync = kClipboardSyncDefault;
+    _clipboardFromHost = null;
+    _clipboardSeen = null;
+    if (!canControl) return;
+    _announceClipboardSync();
+    _startClipboardTimer();
+  }
+
+  void _announceClipboardSync() {
+    final id = sessionId;
+    if (id == null || !sessionConnected || isHostSession) return;
+    unawaited(
+      _sendControl('clipboard_sync', {'enabled': _clipboardSync}).catchError(
+        (Object error) {
+          _note('clipboard_sync failed: $error');
+        },
+      ),
+    );
+  }
+
+  Future<void> _sendControl(
+    String action, [
+    Map<String, dynamic> extra = const {},
+  ]) {
+    return call('session.control', {
+      'session_id': sessionId,
+      'action': action,
+      ...extra,
+    });
+  }
+
+  /// Enables or disables clipboard sync in the running session. The daemon is
+  /// told first: if the RPC is refused the switch stays where it was.
+  Future<void> setClipboardSync(bool enabled) async {
+    final id = sessionId;
+    if (id == null || !sessionConnected) {
+      throw const DaemonFault('OFFLINE', 'no active session', 'session.control');
+    }
+    await _sendControl('clipboard_sync', {'enabled': enabled});
+    if (id != sessionId) return;
+    _clipboardSync = enabled;
+    if (!enabled) {
+      _stopClipboardTimer();
+    } else {
+      _startClipboardTimer(publishCurrent: true);
+    }
+    _note('clipboard sync ${enabled ? 'enabled' : 'disabled'}');
+    notifyListeners();
+  }
+
+  void _startClipboardTimer({bool publishCurrent = false}) {
+    _clipboardTimer?.cancel();
+    _clipboardTimer = null;
+    if (!_clipboardEligible) return;
+    _clipboardTimer = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (_) => unawaited(_pollClipboard()),
+    );
+    unawaited(_seedClipboard(publishCurrent: publishCurrent));
+  }
+
+  void _stopClipboardTimer() {
+    _clipboardTimer?.cancel();
+    _clipboardTimer = null;
+  }
+
+  /// Records the clipboard as it is when sync starts so an old clipboard
+  /// (possibly a password) is not uploaded just by connecting. When the user
+  /// explicitly enables the switch, the current text is published instead.
+  Future<void> _seedClipboard({required bool publishCurrent}) async {
+    final client = _client;
+    final id = sessionId;
+    try {
+      final raw = await _clipboard.readText();
+      if (!identical(client, _client) || id != sessionId || !_clipboardEligible) {
+        return;
+      }
+      _clipboardSeen = raw;
+      if (!publishCurrent || raw == null || raw.isEmpty) return;
+      if (raw == _clipboardFromHost) return;
+      final text = _clipText(raw);
+      await _sendControl('clipboard', {'text': text});
+      _note('clipboard sent (${text.length} chars)');
+    } on Object catch (error) {
+      _note('clipboard sync failed: $error');
+    }
+  }
+
+  Future<void> _pollClipboard() async {
+    if (_clipboardPollBusy || !_clipboardEligible) return;
+    _clipboardPollBusy = true;
+    final client = _client;
+    final id = sessionId;
+    try {
+      final raw = await _clipboard.readText();
+      if (!identical(client, _client) || id != sessionId) return;
+      if (!_clipboardEligible) return;
+      if (raw == null || raw == _clipboardSeen) return;
+      _clipboardSeen = raw;
+      if (raw.isEmpty || raw == _clipboardFromHost) return;
+      final text = _clipText(raw);
+      await _sendControl('clipboard', {'text': text});
+      _note('clipboard sent (${text.length} chars)');
+    } on Object catch (error) {
+      _note('clipboard sync failed: $error');
+    } finally {
+      _clipboardPollBusy = false;
+    }
+  }
+
+  void _onRemoteClipboard(Map<String, dynamic> data) {
+    final text = data['text'];
+    if (text is! String || text.isEmpty) {
+      _note('control: clipboard without text');
+      return;
+    }
+    if (!_clipboardEligible) {
+      _note('clipboard from host ignored: sync disabled or view-only');
+      return;
+    }
+    if (text == _clipboardFromHost) return;
+    _clipboardFromHost = text;
+    _clipboardSeen = text;
+    unawaited(_applyRemoteClipboard(text));
+  }
+
+  Future<void> _applyRemoteClipboard(String text) async {
+    try {
+      await _clipboard.writeText(text);
+      _note('clipboard from host applied (${text.length} chars)');
+    } on Object catch (error) {
+      _note('clipboard apply failed: $error');
+    }
+  }
+
+  /// Truncates to [kClipboardMaxBytes] UTF-8 bytes on a rune boundary.
+  static String _clipText(String text) {
+    if (utf8.encode(text).length <= kClipboardMaxBytes) return text;
+    final buffer = StringBuffer();
+    var bytes = 0;
+    for (final rune in text.runes) {
+      final size = rune <= 0x7F
+          ? 1
+          : rune <= 0x7FF
+              ? 2
+              : rune <= 0xFFFF
+                  ? 3
+                  : 4;
+      if (bytes + size > kClipboardMaxBytes) break;
+      buffer.writeCharCode(rune);
+      bytes += size;
+    }
+    return buffer.toString();
+  }
+
+  /// Drops everything that belongs to one session: encoder choices, display
+  /// list, permission grant and clipboard state.
+  void _resetSessionScoped() {
+    _monitors = const [];
+    _currentMonitor = 0;
+    _requestedFps = null;
+    _requestedBitrate = null;
+    _requestedResolution = null;
+    _requestedCodec = null;
+    _viewAllowed = true;
+    _controlAllowed = true;
+    _stopClipboardTimer();
+    _clipboardSync = kClipboardSyncDefault;
+    _clipboardSeen = null;
+    _clipboardFromHost = null;
+    _clipboardPollBusy = false;
+  }
+
   void _detach() {
     final client = _client;
     _client = null;
     _signalTimer?.cancel();
     _signalTimer = null;
     _incoming = null;
+    _decidedIncoming.clear();
+    _connectSessionId = null;
+    _connectCancelRequested = false;
     _sessionState = const {};
-    _lastStats = const {};
+    _stats.value = const {};
+    _resetSessionScoped();
     _identity = const {};
-    _deviceInfo = {..._localFlags, 'server_connected': false};
+    _deviceInfo = const {'server_connected': false};
     _events?.cancel();
     _closed?.cancel();
     _events = null;
@@ -477,6 +903,7 @@ final class AppController extends ChangeNotifier {
     _disposed = true;
     _retry?.cancel();
     _detach();
+    _stats.dispose();
     _state = DaemonState.offline;
     if (_connect == null) unawaited(_launcher.stop());
     super.dispose();

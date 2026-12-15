@@ -58,7 +58,7 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 	host.SetLocalPlatform("Android")
 
 	// Keep the host's stored preference constant across all connections.
-	policy := Policy{Codec: codecHEVC, UIOnline: true}
+	policy := Policy{Codec: codecHEVC, UIOnline: true, AllowControl: true}
 	for _, tc := range []struct {
 		name                     string
 		hasHEVC                  bool
@@ -75,7 +75,13 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 			if tc.hasHEVC {
 				offered = append(offered, codecHEVC)
 			}
-			sid, err := controller.Start(uiSignals, host.id.ID, host.id.Fingerprint, "", "view",
+			// F-06: the legacy H.264 fallback is a control-class 'quality'
+			// action; a view-only controller is no longer allowed to send it.
+			mode := "view"
+			if tc.legacyReply {
+				mode = "control"
+			}
+			sid, err := controller.Start(uiSignals, host.id.ID, host.id.Fingerprint, "", mode,
 				"", "Controller", "Test", nil, StartOption{VideoCodecs: offered})
 			if err != nil {
 				t.Fatal(err)
@@ -128,7 +134,11 @@ func TestVideoCodecNegotiationAcrossReconnects(t *testing.T) {
 				t.Fatalf("incoming capture options = %v, want session %s and codec %s in %v", incoming, sid, wantCodec, wantCodecs)
 			}
 
-			if err := host.Accept(sid, quicx.Permission{View: true}); err != nil {
+			allow := quicx.Permission{View: true}
+			if tc.legacyReply {
+				allow.Control = true
+			}
+			if err := host.Accept(sid, allow); err != nil {
 				t.Fatal(err)
 			}
 			answer := receive(hostSignals, "answer")

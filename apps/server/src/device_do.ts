@@ -2,8 +2,9 @@ import { DurableObject } from "cloudflare:workers";
 import { AlarmScheduler } from "./alarm";
 import { hashToken, invalidDeviceToken, readBearer, tokenMatches } from "./auth";
 import { DeviceCredentials } from "./device/credentials";
-import { DeviceSockets } from "./device/sockets";
+import { DeviceSockets, type SignalDelivery } from "./device/sockets";
 import { respond, upgradeRequired } from "./http/protocol";
+import { RelayQuota } from "./relay/quota";
 import type { DeviceStatus, Env, JsonObject } from "./types";
 import { isWebSocketUpgrade } from "./websocket";
 
@@ -11,12 +12,14 @@ export class DeviceDO extends DurableObject<Env> {
   private readonly credentials: DeviceCredentials;
   private readonly sockets: DeviceSockets;
   private readonly alarms: AlarmScheduler;
+  private readonly relayQuota: RelayQuota;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     // One scheduler per DO: challenge expiry and presence expiry share the
     // single alarm and must never overwrite each other's sooner target.
     this.alarms = new AlarmScheduler(ctx.storage);
+    this.relayQuota = new RelayQuota(ctx.storage);
     this.credentials = new DeviceCredentials(
       ctx.storage, (deviceId) => this.sockets.closeSessions(deviceId), this.alarms,
     );
@@ -44,6 +47,19 @@ export class DeviceDO extends DurableObject<Env> {
   /** Token generation probe for relay rooms; callers amortize it instead of checking per packet. */
   matchesTokenHash(tokenHash: string): boolean {
     return this.credentials.matchesTokenHash(tokenHash);
+  }
+
+  /**
+   * Reserves one relay room slot for this device at a join admitted by the
+   * Worker. False means the device holds its room budget or joined too often.
+   */
+  reserveRelay(room: string, leaseMs: number): boolean {
+    return this.relayQuota.reserve(room, Date.now(), leaseMs);
+  }
+
+  /** Renews a live room reservation while relay traffic renews its lease. */
+  extendRelay(room: string, at: number, leaseMs: number): void {
+    this.relayQuota.extend(room, at, leaseMs);
   }
 
   status(): DeviceStatus | null {
@@ -85,8 +101,18 @@ export class DeviceDO extends DurableObject<Env> {
     return this.sockets.disconnect(ws, 1011, "WebSocket error");
   }
 
-  deliverSignal(from: string, relay: string): boolean {
-    return this.sockets.deliverSignal(from, relay);
+  async deliverSignal(from: string, relay: string): Promise<SignalDelivery> {
+    const receipt = this.sockets.deliverSignal(from, relay);
+    if (receipt.evicted.length > 0) {
+      const deviceId = this.credentials.record()?.device_id;
+      if (deviceId) {
+        // A peer removed to make room must hear that this device is offline;
+        // otherwise it keeps showing a stale online state until its TTL lapses.
+        await Promise.allSettled(receipt.evicted.map((peer) =>
+          this.env.DEVICE_DO.getByName(peer).receivePresence(deviceId, false)));
+      }
+    }
+    return receipt.status;
   }
 
   receivePresence(deviceId: string, online: boolean): void {

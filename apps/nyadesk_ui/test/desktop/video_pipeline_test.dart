@@ -24,6 +24,8 @@ class _Decoder implements VideoDecoder {
   @override
   int frames = 0;
   @override
+  DecodeStatus lastStatus = DecodeStatus.noFrame;
+  @override
   bool get isHardware => false;
   @override
   void flush() => log.send('flush');
@@ -31,9 +33,23 @@ class _Decoder implements VideoDecoder {
   void dispose() => log.send('dispose');
   @override
   DecodedVideoFrame? decode(Uint8List nal) {
-    log.send(nal.single);
-    if (nal.single == 0) return null;
+    final id = nal.single;
+    log.send(id);
+    if (id == 200) {
+      // Mirrors Rust rc=2: recoverable, caller must request an IDR.
+      lastStatus = DecodeStatus.needKey;
+      return null;
+    }
+    if (id == 201) {
+      lastStatus = DecodeStatus.error;
+      return null;
+    }
+    if (id == 0) {
+      lastStatus = DecodeStatus.noFrame;
+      return null;
+    }
     frames++;
+    lastStatus = DecodeStatus.frame;
     return DecodedVideoFrame(
       rgba: Uint8List(4),
       width: 1,
@@ -77,6 +93,7 @@ void main() {
       });
       addTearDown(port.close);
       final results = <int>[];
+      var keyframeRequests = 0;
       final done = Completer<void>();
       late final VideoPipeline pipeline;
       pipeline = VideoPipeline(
@@ -92,6 +109,7 @@ void main() {
         },
         onMetrics: (_, _) {},
         onError: done.completeError,
+        onNeedKey: () => keyframeRequests++,
       );
       addTearDown(pipeline.dispose);
       // The worker cannot acknowledge before the first synchronous burst ends.
@@ -116,6 +134,95 @@ void main() {
         'dispose',
       ]);
       expect(results, [1, 2, 3, 4]);
+      // The queue overflowed while frame 0 was in flight; the host was asked
+      // for an IDR once (the later delta is throttled, not a second request).
+      expect(keyframeRequests, 1);
+    },
+  );
+
+  test(
+    'a mid-stream attach asks for an IDR before trusting delta frames',
+    () async {
+      final port = ReceivePort();
+      final messages = <Object?>[];
+      port.listen(messages.add);
+      addTearDown(port.close);
+      var keyframeRequests = 0;
+      final decoded = Completer<int>();
+      final pipeline = VideoPipeline(
+        decoderFactory: _factory(port.sendPort),
+        onFrame: (image, frames, _) {
+          image.dispose();
+          if (!decoded.isCompleted) decoded.complete(frames);
+        },
+        onMetrics: (_, _) {},
+        onError: (error) => fail(error.toString()),
+        onNeedKey: () => keyframeRequests++,
+      );
+      addTearDown(pipeline.dispose);
+      pipeline.add(_packet(10));
+      pipeline.add(_packet(11));
+      // Deltas are dropped before the decoder is even asked to decode one.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(messages.whereType<int>(), isEmpty);
+      expect(keyframeRequests, 1);
+      pipeline.add(_packet(12, flags: 1));
+      expect(await decoded.future.timeout(const Duration(seconds: 5)), 1);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(messages, ['nyadesk-video-decoder', 'flush', 12]);
+      await pipeline.dispose();
+    },
+  );
+
+  test(
+    'rc=2 requests a keyframe, discards queued deltas and resumes on it',
+    () async {
+      final port = ReceivePort();
+      final messages = <Object?>[];
+      port.listen(messages.add);
+      addTearDown(port.close);
+      var keyframeRequests = 0;
+      final results = <int>[];
+      final done = Completer<void>();
+      late final VideoPipeline pipeline;
+      pipeline = VideoPipeline(
+        decoderFactory: _factory(port.sendPort),
+        onFrame: (image, frames, _) {
+          image.dispose();
+          results.add(frames);
+          if (frames == 1) {
+            // A recoverable error followed by two deltas that depend on it.
+            pipeline.add(_packet(200));
+            pipeline.add(_packet(2));
+            pipeline.add(_packet(3));
+          }
+          if (frames == 2) done.complete();
+        },
+        onMetrics: (_, _) {},
+        onError: (error) => fail(error.toString()),
+        onNeedKey: () {
+          keyframeRequests++;
+          // The recoverable-error path clears the queued deltas first; a keyframe
+          // arriving from the host then resumes decoding.
+          pipeline.add(_packet(20));
+          pipeline.add(_packet(30, flags: 1));
+        },
+      );
+      addTearDown(pipeline.dispose);
+      pipeline.add(_packet(1, flags: 1));
+      await done.future.timeout(const Duration(seconds: 5));
+      await pipeline.dispose();
+      expect(keyframeRequests, 1);
+      expect(results, [1, 2]);
+      expect(messages, [
+        'nyadesk-video-decoder',
+        'flush',
+        1,
+        200,
+        'flush',
+        30,
+        'dispose',
+      ]);
     },
   );
 

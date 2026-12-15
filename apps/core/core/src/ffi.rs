@@ -2,8 +2,10 @@
 //! and recycled through the internal frame buffer pool on release.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::{LazyLock, Mutex};
 
 #[cfg(windows)]
 use crate::decode::ffmpeg::FfmpegDecoder;
@@ -28,6 +30,47 @@ fn clear_error() {
 fn set_error(message: impl ToString) {
     let message = message.to_string().replace('\0', "\\0");
     LAST_ERROR.with(|error| *error.borrow_mut() = CString::new(message).ok());
+}
+
+/// D14: exact byte length of every decoded pixel buffer currently owned by C,
+/// keyed by the data pointer. The free entry points take the length from this
+/// registry, never from caller-supplied `len`, `stride` or `height`, so a
+/// wrong or tampered value can no longer rebuild a mis-sized `Vec<u8>` or
+/// read/write outside the allocation.
+static LIVE_DECODE_BUFFERS: LazyLock<Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Hands a decoded pixel buffer to C and records its real length. Empty
+/// buffers are returned as (null, 0) and are not registered.
+fn hand_out_decoded_buffer(buf: Vec<u8>) -> (*mut u8, usize) {
+    let len = buf.len();
+    if len == 0 {
+        return (ptr::null_mut(), 0);
+    }
+    let data = Box::into_raw(buf.into_boxed_slice()).cast::<u8>();
+    LIVE_DECODE_BUFFERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(data as usize, len);
+    (data, len)
+}
+
+/// Reclaims a buffer previously returned by [`hand_out_decoded_buffer`] using
+/// its registered length. Unknown pointers (never returned by this library,
+/// or already freed) are ignored instead of being turned into a `Vec`.
+fn reclaim_decoded_buffer(data: *mut u8) {
+    if data.is_null() {
+        return;
+    }
+    let registered = LIVE_DECODE_BUFFERS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(data as usize));
+    if let Some(len) = registered {
+        let slice = ptr::slice_from_raw_parts_mut(data, len);
+        let vec = Vec::from(unsafe { Box::from_raw(slice) });
+        release_frame_buffer(vec);
+    }
 }
 
 /// Returns a NUL-terminated static version string. Never freed by the caller.
@@ -430,9 +473,7 @@ pub unsafe extern "C" fn nyadesk_decoder_decode_yuv_ex(
             let (data, total_len) = if frame.data.is_empty() {
                 (ptr::null_mut(), 0)
             } else {
-                let n = frame.data.len();
-                let ptr = Box::into_raw(frame.data.into_boxed_slice()).cast::<u8>();
-                (ptr, n)
+                hand_out_decoded_buffer(frame.data)
             };
             let (d3d11_device, d3d11_texture, d3d11_slice, gpu_frame) = match frame.gpu_lease {
                 Some(lease) => (
@@ -497,8 +538,7 @@ pub unsafe extern "C" fn nyadesk_decoder_decode_yuv(
     let annex_b = unsafe { std::slice::from_raw_parts(nal, len) };
     match decoder.decode_yuv_ex(annex_b, CodecHint::Auto, 0, false) {
         Ok(Some(frame)) => {
-            let total_len = frame.data.len();
-            let data = Box::into_raw(frame.data.into_boxed_slice()).cast::<u8>();
+            let (data, total_len) = hand_out_decoded_buffer(frame.data);
             unsafe {
                 out.write(NyadeskYuvFrame {
                     data,
@@ -550,7 +590,7 @@ pub unsafe extern "C" fn nyadesk_decoder_decode(
     let decoded = decoder.decode(annex_b, width, height);
     match decoded {
         Ok(Some(frame)) => {
-            let data = Box::into_raw(frame.rgba.into_boxed_slice()).cast::<u8>();
+            let (data, _) = hand_out_decoded_buffer(frame.rgba);
             unsafe {
                 out.write(NyadeskDecodedFrame {
                     data,
@@ -582,22 +622,16 @@ pub unsafe extern "C" fn nyadesk_decoded_frame_free(frame: *mut NyadeskDecodedFr
         return;
     };
     let buffer = std::mem::take(frame);
-    if !buffer.data.is_null() {
-        let len = buffer.stride as usize * buffer.height as usize;
-        let slice = ptr::slice_from_raw_parts_mut(buffer.data, len);
-        let vec = Vec::from(unsafe { Box::from_raw(slice) });
-        release_frame_buffer(vec);
-    }
+    reclaim_decoded_buffer(buffer.data);
 }
 
 /// Releases an RGBA or YUV buffer returned by `nyadesk_decoder_decode*` back to
-/// the internal frame buffer pool.
+/// the internal frame buffer pool. The registered allocation length is used;
+/// `len` is accepted only for ABI compatibility and is ignored, and pointers
+/// this library did not hand out (or already reclaimed) are ignored.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nyadesk_free_rgba(data: *mut u8, len: usize) {
-    if !data.is_null() && len > 0 {
-        let vec = Vec::from(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(data, len)) });
-        release_frame_buffer(vec);
-    }
+pub unsafe extern "C" fn nyadesk_free_rgba(data: *mut u8, _len: usize) {
+    reclaim_decoded_buffer(data);
 }
 
 /// Destroys the decoder. NULL is accepted. Existing decoded frames keep their
@@ -745,5 +779,66 @@ mod tests {
                 .join()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn decoded_buffer_free_uses_registered_length_not_caller_values() {
+        // Above the 64 KiB pool threshold (decode/h264.rs) with a size no other
+        // test uses, so re-acquiring it proves the full buffer was pooled.
+        let len = 64 * 1024 + 12_345;
+        // RGBA path: a deliberately bogus caller len (1, then usize::MAX)
+        // must not change how the allocation is reclaimed.
+        let buf = vec![7u8; len];
+        let ptr = buf.as_ptr().cast_mut();
+        let (data, handed_len) = hand_out_decoded_buffer(buf);
+        assert_eq!((data, handed_len), (ptr, len));
+        unsafe { nyadesk_free_rgba(data, 1) };
+        assert!(!LIVE_DECODE_BUFFERS
+            .lock()
+            .unwrap()
+            .contains_key(&(data as usize)));
+        let reused = crate::decode::h264::acquire_frame_buffer(len);
+        assert_eq!(reused.capacity(), len, "the full allocation must return to the pool");
+        // Duplicate free of the same pointer is a no-op, never a double free.
+        unsafe { nyadesk_free_rgba(data, usize::MAX) };
+        drop(reused);
+
+        // Frame struct path: tampered stride/height (whose product would
+        // overflow) must not affect the deallocation size either.
+        let buf = vec![9u8; len];
+        let ptr = buf.as_ptr().cast_mut();
+        let (data, _) = hand_out_decoded_buffer(buf);
+        let mut frame = NyadeskDecodedFrame {
+            data,
+            width: 320,
+            height: 64,
+            stride: 1280,
+            pts_us: -1,
+        };
+        frame.stride = u32::MAX - 15;
+        frame.height = u32::MAX;
+        unsafe { nyadesk_decoded_frame_free(&mut frame) };
+        assert!(frame.data.is_null());
+        assert!(!LIVE_DECODE_BUFFERS
+            .lock()
+            .unwrap()
+            .contains_key(&(ptr as usize)));
+        let reused = crate::decode::h264::acquire_frame_buffer(len);
+        assert_eq!(reused.capacity(), len);
+
+        // Pointers never handed out by this library are ignored untouched.
+        let mut stack = [0xABu8; 16];
+        unsafe {
+            nyadesk_free_rgba(stack.as_mut_ptr(), stack.len());
+            nyadesk_free_rgba(ptr::null_mut(), 16);
+        }
+        assert_eq!(stack, [0xABu8; 16]);
+        let mut frame = NyadeskDecodedFrame {
+            data: stack.as_mut_ptr(),
+           ..Default::default()
+        };
+        unsafe { nyadesk_decoded_frame_free(&mut frame) };
+        assert!(frame.data.is_null());
+        assert_eq!(stack, [0xABu8; 16]);
     }
 }

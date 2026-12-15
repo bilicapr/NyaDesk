@@ -1,5 +1,7 @@
 # NyaDesk 架构与代码审查报告
 
+> **历史快照（0.2.62，Qt6 时代）**：审查对象里的 `ui/`、`net/`、`host/`、`CMakeLists.txt` 等路径已随 Qt 客户端和旧布局移除，文中行号与结论只对应当时工作区。现行架构见 [architecture.md](architecture.md)，现行构建与测试见 [testing.md](testing.md) 与 [packaging.md](packaging.md)。
+
 版本基线：`0.2.62`（`CMakeLists.txt:3`、`Cargo.toml:6-8`、`net/cmd/nyadesk-net/main.go:21`、`net/mobile/engine.go:36`、`ui/app.rc`）
 审查对象：`core/`、`host/`、`net/`、`ui/`、`proto/`、`scripts/`、`.github/`
 

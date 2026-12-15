@@ -58,8 +58,7 @@ class _MemoryStore extends UiSettingsStore {
   UiSettings? saved;
 
   @override
-  Future<UiSettings> load() async =>
-      saved ?? UiSettings(captureDir: 'C:/shots');
+  Future<UiSettings> load() async => saved ?? const UiSettings();
 
   @override
   Future<void> save(UiSettings settings) async {
@@ -158,7 +157,7 @@ void main() {
         throwsStateError,
       );
       await store.started.future;
-      final next = prefs.update((v) => v.copyWith(autoStart: true));
+      final next = prefs.update((v) => v.copyWith(closeAction: 'quit'));
       await Future<void>.delayed(Duration.zero);
       expect(store.calls, 1);
       store.gate.complete();
@@ -172,8 +171,7 @@ void main() {
       final restarted = await DesktopPreferences.load(store);
       addTearDown(restarted.dispose);
       expect(restarted.value.appearance, 'dark');
-      expect(restarted.value.captureDir, 'C:/shots');
-      expect(restarted.value.autoStart, isTrue);
+      expect(restarted.value.closeAction, 'quit');
     },
   );
   testWidgets('shared appearance persists locally', (tester) async {
@@ -284,7 +282,10 @@ void main() {
   testWidgets('settings header stays fixed across scroll and tabs', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(980, 420);
+    // F-11 removed four decorative groups from the General tab, so the
+    // previous 420 px tall surface no longer overflows; use a shorter one to
+    // keep exercising the fixed header over a scrollable body.
+    tester.view.physicalSize = const Size(980, 240);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     final (_, controller, _) = await _pumpPage(tester);
@@ -338,14 +339,15 @@ void main() {
     await _pick(tester, '仅临时验证码', '临时 + 固定验证码');
     expect(daemon.patches.last['pairing_mode'], 'both');
 
-    // 常规: client-only toggles land in the local store, never in the daemon.
+    // 常规: the one remaining client-only choice (what closing the window
+    // does, consumed by desktop/main.dart) lands in the local store, never in
+    // the daemon. F-11 removed the five switches that had no consumer.
     final before = daemon.patches.length;
     await tester.tap(find.text('常规'));
     await tester.pumpAndSettle();
-    await tester.tap(find.byType(Switch).first);
-    await tester.pumpAndSettle();
+    await _pick(tester, '隐藏至系统托盘', '退出程序');
     expect(daemon.patches.length, before);
-    expect(store.saved, isNotNull);
+    expect(store.saved?.closeAction, 'quit');
 
     // The controller keeps a 5 s signaling poll armed; dispose it inside the
     // test body so the timer is gone before the framework checks for leaks.

@@ -46,6 +46,69 @@ class _DebugLogPageState extends State<DebugLogPage> {
   String _query = '';
   final _scroll = ScrollController();
   bool _autoScroll = true;
+  bool _keyframeBusy = false;
+
+  /// Asks the daemon to force an IDR on the active session.
+  ///
+  /// `force_idr` is a `session.control` action, not an RPC of its own. The
+  /// button is locked while the request is in flight and both success and
+  /// failure are surfaced: the old fire-and-forget `session.keyframe` call
+  /// ignored its future and could never report anything.
+  Future<void> _forceKeyframe() async {
+    if (_keyframeBusy) return;
+    final controller = widget.controller;
+    final id = controller.sessionId;
+    final t = context.l10n;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (id == null || !controller.canView) {
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(
+            t.pick(
+              'No viewable session: start or accept a session first.',
+              '当前没有可观看的会话，请先发起或接受会话。',
+              '目前沒有可觀看的工作階段，請先發起或接受工作階段。',
+              '閲覧できるセッションがありません。先にセッションを開始または承認してください。',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
+    setState(() => _keyframeBusy = true);
+    try {
+      await controller.call('session.control', {
+        'session_id': id,
+        'action': 'force_idr',
+      });
+      if (messenger != null && messenger.mounted) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              t.pick(
+                'Keyframe requested.',
+                '已请求刷新关键帧。',
+                '已請求重新整理關鍵影格。',
+                'キーフレームを要求しました。',
+              ),
+            ),
+          ),
+        );
+      }
+    } on Object catch (error) {
+      if (messenger != null && messenger.mounted) {
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              '${t.pick('Could not request a keyframe: ', '刷新关键帧失败：', '重新整理關鍵影格失敗：', 'キーフレームを要求できませんでした: ')}${describeDaemonError(error)}',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _keyframeBusy = false);
+    }
+  }
 
   @override
   void dispose() {
@@ -176,7 +239,8 @@ class _DebugLogPageState extends State<DebugLogPage> {
               ),
               const Spacer(),
               TextButton(
-                onPressed: () => widget.controller.call('session.keyframe'),
+                key: const Key('debug-force-keyframe'),
+                onPressed: _keyframeBusy ? null : _forceKeyframe,
                 child: Text(
                   context.l10n.pick('Force keyframe (IDR)', '强制刷新关键帧 (IDR)', '強制重新整理關鍵影格 (IDR)', 'キーフレームを強制 (IDR)'),
                 ),

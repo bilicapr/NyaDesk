@@ -1,5 +1,44 @@
 # 验证记录
 
+## 现行验证入口（Flutter + Rust + Go + Worker）
+
+> 以下命令是当前 Flutter 桌面/移动 + Rust + Go + Worker 架构的真实入口。**本轮（t11 文档修复）只实际执行了 Worker 的 `npm test` 与本地 wrangler `verify`，以及脚本语法检查；其余测试命令本轮未复验**，不得把下面的命令骨架当作已通过的结果。
+
+| 范围 | 命令（工作目录） | 说明 |
+|---|---|---|
+| Worker 类型检查 | `cd apps/server && npm test` | `tsc --noEmit` |
+| Worker 集成验证 | `cd apps/server && npm ci && npx wrangler dev --port 8787 --var PAIRING_TTL_MS:1000 --var RELAY_LEASE_MS:2000 --var RELAY_TOKEN_CHECK_MS:1000 --persist-to <全新目录>`，另开终端 `SIGNAL_URL=http://127.0.0.1:8787 npm run verify` | 见下方「Worker 验证（t10 实测）」 |
+| Rust 核心与被控端 | `cd apps/core && cargo test --workspace` | 含 `nyadesk-core`、`nyadesk-host`；Windows 需 `FFMPEG_DIR` 与 `libclang`；Linux 打包前可先跑 `go test`/`cargo test` |
+| Go 网络模块 | `cd apps/network && go test ./...`；路由附加 `go test -race ./internal/ipc ./cmd/nyadesk-net ./internal/session` | 49 个 `*_test.go`；`go run ./cmd/net-cli selftest` 为端到端模拟信令自测 |
+| Flutter 界面 | `cd apps/nyadesk_ui && flutter test` | `test/` 下约 30 个 Dart 测试与 `fixtures/`：设计/导航/外观、会话控制（`session_control_test.dart`）、设备 ID、桌面设置与页面、`shared/`、移动控制中心等 |
+| 一条命令 | `cd apps/desktop && make test`（Git Bash） | 依次 `test-core`、`test-network`、`test-ui`、`test-server`；可单独 `make test-core` 等；`make help` 列出全部目标 |
+| Android | `cd apps/android && ./scripts/package-debug.ps1` | Kotlin 单测 + `flutter analyze`/`flutter test` + APK；需 JDK 17–23、Flutter 3.44.4、Android SDK/NDK（见 README） |
+| 打包 | `cd apps/desktop && make dist`（Windows Release）／`bash scripts/dist-linux.sh`（Ubuntu 24.04）／`bash scripts/dist-macos.sh`（macOS）／`pwsh scripts/release-all.ps1 -DryRun` | `make dist` = Rust core/host + Rust shell + Go net + `flutter build windows --release` + `dist.sh` + `make-installer.sh`，不再有 Qt/CMake 步骤 |
+
+### Worker 验证（t10 实测，2026-12-15）
+
+在 `apps/server/` 下：
+
+```bash
+npm test    # tsc --noEmit，exit 0
+# 本地 wrangler（后台，全新持久化目录）：
+npx wrangler dev --port 8793 --var PAIRING_TTL_MS:1000 --var RELAY_LEASE_MS:2000 --var RELAY_TOKEN_CHECK_MS:1000 --persist-to .data/verify-final2
+SIGNAL_URL=http://127.0.0.1:8793 node test/verify.mjs
+```
+
+结果：36 行 PASS、0 失败、exit 0（首轮全绿；在此之前曾因复用被上一轮耗尽的 `.data/verify-t10` 持久化目录触发注册全局预算 429，换全新目录后通过）。新增覆盖：自定义码续期配额、配对来源 IP 限流（每 IP 30/分钟）与失败指数退避、设备注册来源限流与失败退避、未认证注册全局预算（600 次/分钟，实测第 397 次后 429）、信令大小/频率限制（300 条/分钟双向）、未知 type 不再写 KV、presence 32 槽淘汰发 `peer_online(false)`、中继每设备 16 房间与 30 次加入/分钟配额。本地 wrangler 曾出现一次 keeper 续租等待超时，复跑通过；线上 Cloudflare 的边缘/DO 行为未验证。
+
+`verify.mjs` 依赖 `support/http.mjs` 在未显式给 `ip` 时为每个请求合成 `CF-Connecting-IP`（测试专用），所以需要在带 `TRUSTED_CLIENT_IP_HEADER` 的本地 wrangler 上运行；复用持久化目录或一分钟内重复运行会撞上 600/min 全局注册/来源桶，务必使用全新 `--persist-to` 目录（或等待窗口过期）。
+
+### 尚未复验的旧入口
+
+- `apps/desktop/scripts/e2e-local.sh`（`make e2e` / `make e2e-input`）：保留 net-cli 数据路径，旧的 `E2E_UI=1`（Qt 截图）已删除并会报错退出；本轮未运行。
+- Linux/macOS 实机打包、Android APK、macOS 远程脚本实机连接：本轮只做了语法/解析检查（`bash -n`、`py_compile`、`pwsh -File ... -DryRun`、`Parser`），未实际构建或运行。
+
+## 历史记录（Qt6 / CMake 时代，M0–M5，已过时）
+
+> 以下各节是 2026-12-06 的 Qt 桌面阶段记录，涉及 `ui/`、`net/`、`host/`、`CMakeLists.txt`、`make e2e-ui`、`make deploy`、Qt 截图等已不存在的路径或目标；保留仅供追溯，不是现行入口。现行入口见上一节。
+
 ## M0 工具链与骨架（2026-12-06）
 
 | 检查 | 命令 | 结果 |

@@ -302,10 +302,32 @@ func TestEngineDeviceInfoSettingsAndNetworkChange(t *testing.T) {
 		t.Fatalf("unexpected device.info: %+v", env.Result)
 	}
 
+	// device.info must expose the same non-secret connection/LAN flags as the CLI daemon.
+	if env.Result["allow_connections"] != true || env.Result["prefer_physical_udp"] != false {
+		t.Fatalf("device.info connection flags = %v/%v, want true/false", env.Result["allow_connections"], env.Result["prefer_physical_udp"])
+	}
+	if _, ok := env.Result["pairing_custom_code"]; ok {
+		t.Fatalf("device.info exposed pairing_custom_code: %+v", env.Result)
+	}
+	if _, ok := env.Result["relay_token"]; ok {
+		t.Fatalf("device.info exposed relay_token: %+v", env.Result)
+	}
+
 	// Update settings and confirm persistence
-	upd := eng.CallJSON(context.Background(), RoleUI, "settings.update", []byte(`{"fps":30,"bitrate_kbps":4000,"codec":"hevc","resolution":"720p","auto_accept":true,"enable_relay":true}`))
+	upd := eng.CallJSON(context.Background(), RoleUI, "settings.update", []byte(`{"fps":30,"bitrate_kbps":4000,"codec":"hevc","resolution":"720p","auto_accept":true,"allow_connections":false,"prefer_physical_udp":true,"enable_relay":true}`))
 	if err := json.Unmarshal(upd, &env); err != nil || !env.OK {
 		t.Fatalf("settings.update failed: %s", upd)
+	}
+	infoRaw := eng.CallJSON(context.Background(), RoleUI, "device.info", []byte(`{}`))
+	var infoEnv struct {
+		OK     bool           `json:"ok"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(infoRaw, &infoEnv); err != nil || !infoEnv.OK {
+		t.Fatalf("device.info after update failed: %s", infoRaw)
+	}
+	if infoEnv.Result["allow_connections"] != false || infoEnv.Result["prefer_physical_udp"] != true {
+		t.Fatalf("device.info after update = allow_connections %v prefer_physical_udp %v, want false/true", infoEnv.Result["allow_connections"], infoEnv.Result["prefer_physical_udp"])
 	}
 
 	// Invalid settings must fail with NOT_SUPPORTED
@@ -351,7 +373,7 @@ func TestEngineDeviceInfoSettingsAndNetworkChange(t *testing.T) {
 	if err := json.Unmarshal(raw2, &env); err != nil || !env.OK {
 		t.Fatalf("second device.info failed: %s", raw2)
 	}
-	if env.Result["codec"] != "hevc" || env.Result["resolution"] != "720p" || env.Result["auto_accept"] != true {
+	if env.Result["codec"] != "hevc" || env.Result["resolution"] != "720p" || env.Result["auto_accept"] != true || env.Result["allow_connections"] != false || env.Result["prefer_physical_udp"] != true {
 		t.Fatalf("settings did not persist: %+v", env.Result)
 	}
 }
@@ -642,5 +664,133 @@ func TestEngineCloseFromCallbackDoesNotDeadlock(t *testing.T) {
 	case <-eng.closeDone:
 	case <-time.After(10 * time.Second):
 		t.Fatal("engine resources were not released after a callback-initiated Close")
+	}
+}
+
+// TestEngineWaitClosedWaitsForInFlightCallback pins the handshake native hosts
+// use before releasing callback-owned memory: Close may return while a
+// dispatcher is still inside a user callback, but WaitClosed must not return
+// until that callback has come back.
+func TestEngineWaitClosedWaitsForInFlightCallback(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	cb := CallbackFuncs{
+		Event: func(_ string, event string, _ []byte) {
+			if event != "network.changed" {
+				return
+			}
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		},
+	}
+	eng, err := Start(Config{
+		DataDir:       t.TempDir(),
+		DisableSignal: true,
+		LogLevel:      "error",
+		LogWriter:     io.Discard,
+	}, cb)
+	if err != nil {
+		t.Fatalf("start engine: %v", err)
+	}
+	eng.NotifyNetworkChanged()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("network.changed callback did not start")
+	}
+
+	closeReturned := make(chan struct{})
+	go func() {
+		eng.Close()
+		close(closeReturned)
+	}()
+	select {
+	case <-closeReturned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Engine.Close blocked on an in-flight callback")
+	}
+
+	waitReturned := make(chan struct{})
+	go func() {
+		eng.WaitClosed()
+		close(waitReturned)
+	}()
+	select {
+	case <-waitReturned:
+		t.Fatal("WaitClosed returned while a callback was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-waitReturned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("WaitClosed did not return after the callback finished")
+	}
+
+	// Idempotent after shutdown, and safe on a nil receiver.
+	eng.WaitClosed()
+	var nilEng *Engine
+	nilEng.WaitClosed()
+}
+
+// TestEngineDeviceInfoDoesNotExposePairingCustomCode pins D36: the custom
+// pairing code is a shared secret and must not be echoed by device.info, even
+// though the engine still accepts it via settings.update and matches it.
+func TestEngineDeviceInfoDoesNotExposePairingCustomCode(t *testing.T) {
+	eng, err := Start(Config{
+		DataDir:       t.TempDir(),
+		DeviceName:    "Pixel-Test",
+		Platform:      "android",
+		DisableSignal: true,
+		LogWriter:     io.Discard,
+	}, newTestRecorder())
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer eng.Close()
+
+	const customCode = "aBc123"
+	if _, fault := eng.Call(context.Background(), RoleUI, "settings.update", json.RawMessage(
+		`{"pairing_mode":"both","pairing_custom_code":"aBc123"}`)); fault != nil {
+		t.Fatalf("save custom code: %+v", fault)
+	}
+	eng.mu.Lock()
+	configured := eng.cfg.PairingCustomCode == customCode
+	eng.mu.Unlock()
+	if !configured {
+		t.Fatal("custom pairing code was not applied to the engine config")
+	}
+
+	raw := eng.CallJSON(context.Background(), RoleUI, "device.info", []byte(`{}`))
+	var env struct {
+		OK     bool           `json:"ok"`
+		Result map[string]any `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("device.info failed: %s", raw)
+	}
+	if env.Result["pairing_mode"] != "both" {
+		t.Fatalf("device.info pairing_mode = %v, want both", env.Result["pairing_mode"])
+	}
+	if _, leaked := env.Result["pairing_custom_code"]; leaked {
+		t.Fatalf("device.info exposed pairing_custom_code: %s", raw)
+	}
+	if env.Result["pairing_custom_code_set"] != true {
+		t.Fatalf("device.info pairing_custom_code_set = %v, want true for a configured custom code", env.Result["pairing_custom_code_set"])
+	}
+	if _, fault := eng.Call(context.Background(), RoleUI, "settings.update", json.RawMessage(`{"pairing_custom_code":""}`)); fault != nil {
+		t.Fatalf("clear custom code: %+v", fault)
+	}
+	raw = eng.CallJSON(context.Background(), RoleUI, "device.info", []byte(`{}`))
+	env.OK, env.Result = false, nil
+	if err := json.Unmarshal(raw, &env); err != nil || !env.OK {
+		t.Fatalf("device.info after clearing failed: %s", raw)
+	}
+	if env.Result["pairing_custom_code_set"] != false {
+		t.Fatalf("device.info pairing_custom_code_set = %v, want false after clearing the custom code", env.Result["pairing_custom_code_set"])
 	}
 }

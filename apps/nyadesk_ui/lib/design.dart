@@ -315,20 +315,41 @@ class _Dot extends StatefulWidget {
 }
 
 class _DotState extends State<_Dot> with SingleTickerProviderStateMixin {
-  late final AnimationController _controller = AnimationController(
-    vsync: this,
-    duration: const Duration(milliseconds: 1600),
-  );
+  // Created only for pulsing dots: a non-pulsing StatusChip never needs a
+  // ticker, and tearing the tree down must not lazily create one in dispose().
+  AnimationController? _controller;
 
   @override
   void initState() {
     super.initState();
-    if (widget.pulse) _controller.repeat();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant _Dot oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.pulse != widget.pulse) _syncTicker();
+  }
+
+  // A StatusChip can switch between idle and pulsing while mounted, so the
+  // controller follows `pulse` instead of being created once for all dots.
+  void _syncTicker() {
+    if (widget.pulse) {
+      _controller ??= AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 1600),
+      );
+      if (!_controller!.isAnimating) _controller!.repeat();
+    } else {
+      _controller?.dispose();
+      _controller = null;
+    }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    _controller?.dispose();
+    _controller = null;
     super.dispose();
   }
 
@@ -340,10 +361,11 @@ class _DotState extends State<_Dot> with SingleTickerProviderStateMixin {
       decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
     );
     if (!widget.pulse) return dot;
+    final controller = _controller!;
     return AnimatedBuilder(
-      animation: _controller,
+      animation: controller,
       builder: (context, child) {
-        final t = _controller.value;
+        final t = controller.value;
         return Stack(
           alignment: Alignment.center,
           children: [

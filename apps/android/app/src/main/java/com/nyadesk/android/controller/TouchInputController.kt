@@ -87,7 +87,8 @@ object TouchpadPointerMath {
  * - **Touchpad mode**: virtual local cursor, relative accelerated movement, tap=left click,
  *   2-finger tap=right click, 3-finger tap=middle click, tap-and-drag=left-button drag,
  *   2-finger scroll=axis-locked wheel, 2-finger pinch=zoom/pan.
- * - **External hardware mouse**: hover move, buttons 1..5, scroll wheel, and API 26+ pointer capture.
+ * - **External hardware mouse**: hover move, buttons 1..5 and scroll wheel while the pointer is
+ *   over the remote surface (pointer capture is intentionally not implemented).
  */
 class TouchInputController(
     context: Context,
@@ -179,6 +180,8 @@ class TouchInputController(
     private var lastFocusY = 0f
     private var twoFingerStart: NormalizedPoint? = null
     private var twoFingerMovedDistance = 0f
+    // Three-finger middle-button gesture: anchored centroid tracking and pointer ownership.
+    private val threeFinger = ThreeFingerDragTracker(touchSlop)
 
     private val scrollAxis = TouchGestureMath.ScrollAxisAccumulator(
         pixelsPerStep = 10f * density,
@@ -306,12 +309,19 @@ class TouchInputController(
                     gestureMode = GestureMode.TWO_FINGER_PENDING
                 } else if (count >= 3) {
                     val focus = pointerCentroid(event)
+                    val continuingThreeFinger = threeFinger.isActive
+                    threeFinger.onPointersDown(count, focus.first, focus.second, now)
                     lastFocusX = focus.first
                     lastFocusY = focus.second
                     lastMoveTimeMs = now
-                    singleTapSequence.reset()
-                    twoFingerTapSequence.reset()
-                    gestureMode = GestureMode.THREE_FINGER_PENDING
+                    if (!continuingThreeFinger) {
+                        singleTapSequence.reset()
+                        twoFingerTapSequence.reset()
+                        gestureMode = GestureMode.THREE_FINGER_PENDING
+                    } else if (threeFinger.isDragging) {
+                        // A further finger joined an in-progress drag: keep the middle button held.
+                        gestureMode = GestureMode.THREE_FINGER_DRAG
+                    }
                 }
                 return true
             }
@@ -328,13 +338,37 @@ class TouchInputController(
                     // Stay neutral until all fingers lift so we don't accidentally click/drag after zoom.
                     gestureMode = GestureMode.NONE
                 }
-                if (remaining < 3 && gestureMode == GestureMode.THREE_FINGER_DRAG) {
-                    // End the middle-button drag as soon as the three-finger grip breaks.
-                    if (controlEnabled) {
-                        flushPendingMove(forceDrop = false)
-                        emitMouseButton(InputEvent.BUTTON_MIDDLE, down = false)
+                if (remaining < 3) {
+                    when (gestureMode) {
+                        GestureMode.THREE_FINGER_PENDING -> {
+                            // The grip broke before a drag started. Resolve the pending gesture here
+                            // instead of letting its state linger until the final finger lifts: moves
+                            // of the remaining fingers must not be swallowed by a stale three-finger
+                            // mode, and a later ACTION_UP must not turn into a middle click.
+                            val elapsed = now - downTimeMs
+                            if (controlEnabled && threeFinger.isPending && elapsed <= tapTimeoutMs + 80L) {
+                                emitClickAt(cursorX, cursorY, InputEvent.BUTTON_MIDDLE)
+                            }
+                            gestureMode = GestureMode.NONE
+                            threeFinger.reset()
+                        }
+                        GestureMode.THREE_FINGER_DRAG -> {
+                            // End the middle-button drag as soon as the three-finger grip breaks.
+                            if (controlEnabled) {
+                                flushPendingMove(forceDrop = false)
+                                emitMouseButton(InputEvent.BUTTON_MIDDLE, down = false)
+                            }
+                            gestureMode = GestureMode.NONE
+                            threeFinger.reset()
+                        }
+                        else -> threeFinger.reset()
                     }
-                    gestureMode = GestureMode.NONE
+                } else if (threeFinger.isActive) {
+                    // Still three or more pointers: re-base the centroid of the remaining pointers
+                    // so the lifted finger does not look like a drag on the next move sample.
+                    val centroid = pointerCentroidExcluding(event, event.actionIndex)
+                    threeFinger.reanchor(centroid.first, centroid.second, now)
+                    lastMoveTimeMs = now
                 }
                 return true
             }
@@ -394,71 +428,17 @@ class TouchInputController(
         return false
     }
 
-    /**
-     * Handles relative hardware mouse motion when Android Pointer Capture (API 26+) is active.
-     */
-    fun onCapturedPointerEvent(event: MotionEvent): Boolean {
-        if (!controlEnabled) return false
-
-        val now = SystemClock.uptimeMillis()
-        when (event.actionMasked) {
-            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
-                val dx = event.x
-                val dy = event.y
-                if (dx != 0f || dy != 0f) {
-                    val rect = coordinateMapper.transformedVideoRect()
-                    val dt = (now - lastMoveTimeMs).coerceIn(2L, 64L)
-                    lastMoveTimeMs = now
-                    val next = TouchpadPointerMath.applyRelativeDelta(
-                        currentX = cursorX,
-                        currentY = cursorY,
-                        dxPx = dx,
-                        dyPx = dy,
-                        referenceWidthPx = if (rect.width > 0f) rect.width else 1280f,
-                        referenceHeightPx = if (rect.height > 0f) rect.height else 720f,
-                        dtMs = dt,
-                        sensitivity = 1.0f,
-                    )
-                    cursorX = next.x
-                    cursorY = next.y
-                    notifyCursorChanged()
-                    enqueueMouseMove(cursorX, cursorY)
-                }
-                syncMouseButtonState(event.buttonState)
-                return true
-            }
-
-            MotionEvent.ACTION_DOWN,
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_BUTTON_PRESS,
-            MotionEvent.ACTION_BUTTON_RELEASE -> {
-                flushPendingMove(forceDrop = false)
-                syncMouseButtonState(event.buttonState)
-                return true
-            }
-
-            MotionEvent.ACTION_SCROLL -> {
-                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL).toDouble()
-                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble()
-                if (hScroll != 0.0 || vScroll != 0.0) {
-                    flushPendingMove(forceDrop = false)
-                    onInputEvent(InputEvent.Wheel(dx = hScroll, dy = vScroll))
-                }
-                return true
-            }
-        }
-        return false
-    }
-
     private fun handleTouchMove(event: MotionEvent, now: Long) {
         if (event.pointerCount >= 3 &&
             (gestureMode == GestureMode.THREE_FINGER_PENDING || gestureMode == GestureMode.THREE_FINGER_DRAG)
         ) {
             val (focusX, focusY) = pointerCentroid(event)
-            val dx = focusX - lastFocusX
-            val dy = focusY - lastFocusY
-            if (gestureMode == GestureMode.THREE_FINGER_PENDING) {
-                if (hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+            // The slop is measured from the gesture anchor, not from the previous sample: a slow
+            // three-finger drag moves a few pixels per frame and must still become a middle-button
+            // drag instead of ending as a middle click.
+            val step = threeFinger.onPointersMove(event.pointerCount, focusX, focusY, now)
+            if (step != null) {
+                if (step.startedDrag) {
                     gestureMode = GestureMode.THREE_FINGER_DRAG
                     if (controlEnabled) {
                         flushPendingMove(forceDrop = false)
@@ -466,9 +446,11 @@ class TouchInputController(
                         emitMouseButton(InputEvent.BUTTON_MIDDLE, down = true)
                     }
                 }
-            }
-            if (gestureMode == GestureMode.THREE_FINGER_DRAG) {
-                moveVirtualCursor(dx, dy, now - lastMoveTimeMs)
+                if (gestureMode == GestureMode.THREE_FINGER_DRAG) {
+                    // The first step covers the travel from the anchor, so the slow pre-threshold
+                    // movement is not lost.
+                    moveVirtualCursor(step.dxPx, step.dyPx, step.dtMs)
+                }
             }
             lastFocusX = focusX
             lastFocusY = focusY
@@ -685,8 +667,9 @@ class TouchInputController(
             }
 
             GestureMode.THREE_FINGER_PENDING -> {
-                // Three-finger tap -> middle click!
-                if (controlEnabled && elapsed <= tapTimeoutMs + 80L) {
+                // Three-finger tap -> middle click. Normally resolved already on ACTION_POINTER_UP
+                // when the grip broke; only a still-pending tracker may still become a tap.
+                if (controlEnabled && threeFinger.isPending && elapsed <= tapTimeoutMs + 80L) {
                     emitClickAt(cursorX, cursorY, InputEvent.BUTTON_MIDDLE)
                 }
             }
@@ -704,6 +687,7 @@ class TouchInputController(
         gestureMode = GestureMode.NONE
         pendingTouchpadTapDrag = false
         maxPointerCount = 0
+        threeFinger.reset()
         scrollAxis.reset()
     }
 
@@ -860,6 +844,7 @@ class TouchInputController(
         gestureMode = GestureMode.NONE
         pendingTouchpadTapDrag = false
         maxPointerCount = 0
+        threeFinger.reset()
         twoFingerStart = null
         singleTapSequence.reset()
         twoFingerTapSequence.reset()
@@ -887,6 +872,21 @@ class TouchInputController(
             sumX += event.getX(index)
             sumY += event.getY(index)
         }
+        return (sumX / count) to (sumY / count)
+    }
+
+    /** Mean position of the pointers that remain when pointer [excludedIndex] lifts. */
+    private fun pointerCentroidExcluding(event: MotionEvent, excludedIndex: Int): Pair<Float, Float> {
+        var sumX = 0f
+        var sumY = 0f
+        var count = 0
+        for (index in 0 until event.pointerCount) {
+            if (index == excludedIndex) continue
+            sumX += event.getX(index)
+            sumY += event.getY(index)
+            count++
+        }
+        if (count == 0) return lastFocusX to lastFocusY
         return (sumX / count) to (sumY / count)
     }
 

@@ -36,7 +36,7 @@ import (
 
 const (
 	// Version matches the desktop nyadesk-net daemon version.
-	Version = "0.3.3"
+	Version = "0.3.4"
 
 	// RoleUI is the controller / viewer role.
 	RoleUI = ipc.UI
@@ -402,6 +402,10 @@ func Start(cfg Config, cb Callbacks) (*Engine, error) {
 // cleanup asynchronously instead of waiting on itself in bgWG.Wait, so it never
 // deadlocks. In that case shutdown continues in the background; closeDone is
 // closed once every resource has been released.
+//
+// Native hosts that own memory referenced by a callback (JNI global refs, C
+// user_data) must call WaitClosed after Close and before freeing those
+// resources. WaitClosed must not be called from inside a callback.
 func (e *Engine) Close() {
 	if e == nil {
 		return
@@ -429,6 +433,17 @@ func (e *Engine) finishClose() {
 	}
 	e.sockets.Close()
 	e.bgWG.Wait()
+}
+
+// WaitClosed blocks until a previous Close has finished shutdown and every
+// callback has returned. Calling it from inside a callback deadlocks, because
+// that callback is itself part of the shutdown the engine is waiting for; the
+// native stop entry points are only ever called by the host's own threads.
+func (e *Engine) WaitClosed() {
+	if e == nil {
+		return
+	}
+	<-e.closeDone
 }
 
 // DeviceID returns the local 9-character Base32 device ID.
@@ -666,11 +681,13 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 			result["stun"] = cfg.STUN
 			result["auto_accept"] = cfg.AutoAccept
 			result["allow_control"] = cfg.AllowControl
+			result["allow_connections"] = cfg.ConnectionsAllowed()
 			result["fps"] = cfg.FPS
 			result["bitrate_kbps"] = cfg.BitrateKbps
 			result["resolution"] = cfg.Resolution
 			result["codec"] = cfg.Codec
 			result["allow_insecure_http"] = cfg.AllowInsecureHTTP
+			result["prefer_physical_udp"] = cfg.PreferPhysicalUDP
 			result["enable_relay"] = cfg.RelayEnabled()
 			result["relay_url"] = cfg.RelayURL
 			// Never echo the credential; surface enough for the UI to warn before a
@@ -681,7 +698,9 @@ func (e *Engine) Call(ctx context.Context, role, method string, params json.RawM
 			result["pairing_expires_at"] = pairExp
 			result["pairing_refresh"] = cfg.PairingRefresh
 			result["pairing_mode"] = cfg.PairingMode
-			result["pairing_custom_code"] = cfg.PairingCustomCode
+			// Non-secret presence flag aligned with cmd/nyadesk-net/rpc.go (D36):
+			// the UI can tell a custom code is configured without echoing it.
+			result["pairing_custom_code_set"] = cfg.PairingCustomCode != ""
 		}
 		return result, nil
 
@@ -1249,11 +1268,13 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 		STUN              *[]string `json:"stun"`
 		AutoAccept        *bool     `json:"auto_accept"`
 		AllowControl      *bool     `json:"allow_control"`
+		AllowConnections  *bool     `json:"allow_connections"`
 		FPS               *int      `json:"fps"`
 		BitrateKbps       *int      `json:"bitrate_kbps"`
 		Resolution        *string   `json:"resolution"`
 		Codec             *string   `json:"codec"`
 		AllowInsecureHTTP *bool     `json:"allow_insecure_http"`
+		PreferPhysicalUDP *bool     `json:"prefer_physical_udp"`
 		EnableRelay       *bool     `json:"enable_relay"`
 		RelayURL          *string   `json:"relay_url"`
 		RelayToken        *string   `json:"relay_token"`
@@ -1279,6 +1300,10 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 	if p.AllowControl != nil {
 		next.AllowControl = *p.AllowControl
 	}
+	if p.AllowConnections != nil {
+		v := *p.AllowConnections
+		next.AllowConnections = &v
+	}
 	if p.FPS != nil {
 		next.FPS = *p.FPS
 	}
@@ -1293,6 +1318,9 @@ func (e *Engine) updateSettings(params json.RawMessage) error {
 	}
 	if p.AllowInsecureHTTP != nil {
 		next.AllowInsecureHTTP = *p.AllowInsecureHTTP
+	}
+	if p.PreferPhysicalUDP != nil {
+		next.PreferPhysicalUDP = *p.PreferPhysicalUDP
 	}
 	if p.EnableRelay != nil {
 		v := *p.EnableRelay

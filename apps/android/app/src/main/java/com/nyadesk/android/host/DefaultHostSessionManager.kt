@@ -55,7 +55,9 @@ class DefaultHostSessionManager(
 
     private val _state = MutableStateFlow(
         HostSessionState(
-            accessibilityEnabled = NyaDeskAccessibilityService.isServiceEnabled(appContext),
+            // F-32 (AND-HOST-04): control is only truly available while the accessibility
+            // service is bound; a Settings entry alone cannot inject input.
+            accessibilityEnabled = NyaDeskAccessibilityService.isConnected.value,
         ),
     )
     override val state: StateFlow<HostSessionState> = _state.asStateFlow()
@@ -64,8 +66,11 @@ class DefaultHostSessionManager(
     @Volatile
     private var activeSession: ActiveHostSessionRecord? = null
     private var activeEncoder: ScreenCaptureEncoder? = null
+    private var encoderProjection: MediaProjection? = null
     private var abrController: AbrController? = null
     private var abrJob: Job? = null
+    private var encoderRetryJob: Job? = null
+    private var encoderRetryAttempt: Int = 0
     private val netFeedbackTracker = NetFeedbackDeltaTracker()
 
     init {
@@ -116,12 +121,17 @@ class DefaultHostSessionManager(
     }
 
     override fun updateAccessibilityStatus(enabled: Boolean) {
-        val available = enabled || NyaDeskAccessibilityService.isConnected.value
-        _state.update { it.copy(accessibilityEnabled = available) }
-        // Without the accessibility service remote control input cannot be injected, so the
-        // effective permission must degrade to view-only immediately (and recover if re-enabled).
+        // F-32 (AND-HOST-04): `enabled` is a static Settings/UI hint (the Flutter bridge
+        // derives it from getEnabledAccessibilityServiceList). It does not prove that the
+        // service is bound, so it is only logged; availability always comes from the live
+        // binding state below. Without a bound service input would be dropped by
+        // InputInjector, so the effective permission must degrade to view-only immediately.
+        Log.d(TAG, "Accessibility status hint=$enabled; using runtime binding state")
         scope.launch {
             mutex.withLock {
+                val available = NyaDeskAccessibilityService.isConnected.value
+                if (!available) inputInjector.releaseAll()
+                _state.update { it.copy(accessibilityEnabled = available) }
                 val session = activeSession ?: return@withLock
                 session.accessibilityEnabled = available
                 applyPermissionLocked(session)
@@ -236,7 +246,9 @@ class DefaultHostSessionManager(
         // Observe AccessibilityService binding state live.
         scope.launch {
             NyaDeskAccessibilityService.isConnected.collect { connected ->
-                val available = connected || NyaDeskAccessibilityService.isServiceEnabled(appContext)
+                // F-32: runtime binding only. The Settings list is a UI hint, never proof
+                // that input injection can succeed.
+                val available = connected
                 if (!connected) {
                     inputInjector.releaseAll()
                 }
@@ -269,6 +281,13 @@ class DefaultHostSessionManager(
                     }
                     val session = activeSession
                     if (projection != null && session != null) {
+                        // F-33 (AND-HOST-03): a re-authorization hands out a new
+                        // MediaProjection token. The encoder is bound to the old token and
+                        // has already been (or is about to be) stopped by its revocation
+                        // callback, so retire it and let applyPermissionLocked rebuild.
+                        if (activeEncoder != null && encoderProjection !== projection) {
+                            stopEncoderAndAbrLocked()
+                        }
                         applyPermissionLocked(session)
                     }
                 }
@@ -606,7 +625,13 @@ class DefaultHostSessionManager(
             return
         }
 
-        if (activeEncoder == null) {
+        // F-33: a stopped encoder can never resume producing frames. Drop the stale
+        // reference (and its ABR state) so the next line rebuilds capture.
+        if (activeEncoder?.isRunning == false) {
+            stopEncoderAndAbrLocked()
+        }
+
+        if (activeEncoder == null && encoderRetryJob?.isActive != true) {
             val projection = HostServiceBridge.mediaProjection.value
             if (projection == null) {
                 Log.w(TAG, "Cannot start capture for session=${session.sessionId}: MediaProjection unavailable")
@@ -620,6 +645,8 @@ class DefaultHostSessionManager(
         session: ActiveHostSessionRecord,
         projection: MediaProjection,
     ) {
+        encoderRetryJob?.cancel()
+        encoderRetryJob = null
         netFeedbackTracker.reset()
         val nowMs = SystemClock.elapsedRealtime()
         val abr = AbrController(
@@ -659,12 +686,52 @@ class DefaultHostSessionManager(
         val started = encoder.start()
         if (started.isFailure) {
             val err = started.exceptionOrNull()?.message ?: "Screen capture startup failed"
+            // F-33 (AND-HOST-05): clean up everything the failed start may have touched
+            // (ABR controller, encoder, projection binding), then retry with backoff. If
+            // the retries are exhausted the session is torn down and closed so the
+            // controller is not left watching a black screen forever.
+            runCatching { encoder.stop() }
+            abrJob?.cancel()
+            abrJob = null
+            abrController = null
+            encoderProjection = null
+            if (activeEncoder === encoder) activeEncoder = null
             _state.update { it.copy(lastError = err) }
+            scheduleEncoderRestartLocked(session, err)
             return
         }
 
         activeEncoder = encoder
+        encoderProjection = projection
+        encoderRetryAttempt = 0
         startAbrLoopLocked(session.sessionId, encoder, abr)
+    }
+
+    /** F-33: bounded retry for a failed encoder start; exhaustion tears the session down. */
+    private fun scheduleEncoderRestartLocked(session: ActiveHostSessionRecord, lastError: String) {
+        if (encoderRetryAttempt >= ENCODER_START_MAX_RETRIES) {
+            Log.e(TAG, "Screen capture failed to start after retries: $lastError")
+            teardownActiveSessionLocked()
+            _state.update { it.copy(activeViewers = emptyList(), lastError = lastError) }
+            HostForegroundService.updateViewerCount(appContext, 0)
+            val failedSessionId = session.sessionId
+            scope.launch { runCatching { transport.closeSession(failedSessionId) } }
+            return
+        }
+        encoderRetryAttempt += 1
+        val delayMs = ENCODER_START_RETRY_BASE_DELAY_MS * encoderRetryAttempt
+        encoderRetryJob?.cancel()
+        encoderRetryJob = scope.launch {
+            delay(delayMs)
+            mutex.withLock {
+                if (activeSession?.sessionId != session.sessionId) return@withLock
+                if (!session.ready() || !session.effectivePermission().view) return@withLock
+                if (activeEncoder != null) return@withLock
+                val projection = HostServiceBridge.mediaProjection.value ?: return@withLock
+                Log.i(TAG, "Retrying capture start for session=${session.sessionId} attempt=$encoderRetryAttempt")
+                startEncoderAndAbrLocked(session, projection)
+            }
+        }
     }
 
     private fun startAbrLoopLocked(
@@ -708,12 +775,16 @@ class DefaultHostSessionManager(
     }
 
     private fun stopEncoderAndAbrLocked() {
+        encoderRetryJob?.cancel()
+        encoderRetryJob = null
+        encoderRetryAttempt = 0
         abrJob?.cancel()
         abrJob = null
         abrController = null
         netFeedbackTracker.reset()
         activeEncoder?.stop()
         activeEncoder = null
+        encoderProjection = null
     }
 
     private fun teardownActiveSessionLocked() {
@@ -747,5 +818,7 @@ class DefaultHostSessionManager(
 
     companion object {
         private const val TAG = "DefaultHostSessionMgr"
+        private const val ENCODER_START_MAX_RETRIES = 3
+        private const val ENCODER_START_RETRY_BASE_DELAY_MS = 500L
     }
 }

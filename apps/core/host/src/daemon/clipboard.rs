@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Interval, MissedTickBehavior};
 
 #[cfg(windows)]
-use crate::ipc;
+use crate::ipc::{self, MAX_CONTROL};
 
 use super::ActiveSession;
 #[cfg(windows)]
@@ -146,21 +146,26 @@ impl ClipboardPoller {
             }
             match read.result {
                 Ok(Some(text)) => {
-                    session.clipboard.last_seq = read.sequence;
                     let hash = hash_clipboard_text(&text);
-                    if session.clipboard.last_hash != Some(hash) {
-                        session.clipboard.last_hash = Some(hash);
-                        self.seq += 1;
-                        let message = json!({
-                            "id": format!("ctrl-clip-{}", self.seq),
-                            "method": "session.control",
-                            "params": {
-                                "session_id": read.session_id.to_string(),
-                                "action": "clipboard",
-                                "text": text,
-                            },
-                        });
-                        let _ = ipc::send_json(writer, message).await;
+                    if session.clipboard.last_hash == Some(hash) {
+                        session.clipboard.last_seq = read.sequence;
+                    } else {
+                        let next_seq = self.seq + 1;
+                        let message = fit_clipboard_message(read.session_id, next_seq, &text);
+                        match ipc::send_json(writer, message).await {
+                            Ok(()) => {
+                                // Only a delivered text advances the dedup state;
+                                // a failed write is retried while it stays current.
+                                self.seq = next_seq;
+                                session.clipboard.last_seq = read.sequence;
+                                session.clipboard.last_hash = Some(hash);
+                            }
+                            Err(error) => tracing::warn!(
+                                session_id = read.session_id,
+                                %error,
+                                "failed to publish clipboard text; will retry while unchanged"
+                            ),
+                        }
                     }
                 }
                 Ok(None) => {
@@ -171,6 +176,43 @@ impl ClipboardPoller {
                 }
             }
         }
+    }
+}
+
+#[cfg(windows)]
+const CLIPBOARD_TEXT_SEND_BUDGET: usize = 48 << 10;
+
+/// Serializes the clipboard update so the complete JSON payload fits the
+/// control frame. The protocol asks senders to cap UTF-8 text at 48 KiB, but
+/// JSON escaping (newlines, quotes, control characters) can still expand it;
+/// in that case shorten further on a UTF-8 character boundary until the
+/// measured payload fits. Never let an oversized text poison `last_hash`.
+#[cfg(windows)]
+fn fit_clipboard_message(session_id: u64, seq: u64, text: &str) -> serde_json::Value {
+    let mut end = text.len().min(CLIPBOARD_TEXT_SEND_BUDGET);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    loop {
+        let message = json!({
+            "id": format!("ctrl-clip-{seq}"),
+            "method": "session.control",
+            "params": {
+                "session_id": session_id.to_string(),
+                "action": "clipboard",
+                "text": &text[..end],
+            },
+        });
+        let size = serde_json::to_vec(&message).map_or(usize::MAX, |bytes| bytes.len());
+        if size <= MAX_CONTROL || end == 0 {
+            return message;
+        }
+        let excess = size - MAX_CONTROL;
+        let mut next = end.saturating_sub(excess.max(1));
+        while next > 0 && !text.is_char_boundary(next) {
+            next -= 1;
+        }
+        end = next;
     }
 }
 
@@ -189,16 +231,39 @@ impl ClipboardState {
         }
     }
 
-    pub(super) fn write_remote_text(&mut self, text: &str) {
-        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_BYTES {
-            let hash = hash_clipboard_text(text);
-            // Record hash optimistically to prevent echo loops,
-            // and perform blocking OpenClipboard/sleep off the async loop.
-            self.last_hash = Some(hash);
-            let owned = text.to_owned();
-            tokio::task::spawn_blocking(move || {
-                let _ = set_clipboard_text(&owned);
-            });
+    /// Writes remote clipboard text on the blocking pool and updates the echo
+    /// hash only when the local clipboard actually accepted it. Empty or
+    /// oversized texts are rejected loudly instead of being dropped silently.
+    pub(super) async fn write_remote_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            tracing::warn!(
+                bytes = text.len(),
+                limit = MAX_CLIPBOARD_BYTES,
+                "remote clipboard text exceeds the local limit; not writing"
+            );
+            return false;
+        }
+        let hash = hash_clipboard_text(text);
+        let owned = text.to_owned();
+        match tokio::task::spawn_blocking(move || set_clipboard_text(&owned)).await {
+            Ok(true) => {
+                self.last_hash = Some(hash);
+                true
+            }
+            Ok(false) => {
+                tracing::warn!(
+                    bytes = text.len(),
+                    "local clipboard rejected remote text; keeping the previous echo hash"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::warn!(%error, "remote clipboard writer task failed");
+                false
+            }
         }
     }
 }
@@ -219,10 +284,11 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        ClipboardPoller, ClipboardRead, ClipboardState, ClipboardSync, hash_clipboard_text,
+        CLIPBOARD_TEXT_SEND_BUDGET, ClipboardPoller, ClipboardRead, ClipboardState, ClipboardSync,
+        MAX_CLIPBOARD_BYTES, hash_clipboard_text,
     };
     use crate::capture::{Clock, NetFeedback};
-    use crate::ipc::{self, CONTROL};
+    use crate::ipc::{self, CONTROL, MAX_CONTROL};
     use crate::session::{Permission, RemoteState, Session};
     use crate::{CaptureOptions, daemon::ActiveSession};
     use tokio::sync::watch;
@@ -345,5 +411,96 @@ mod tests {
         assert_eq!(message["params"]["session_id"], "42");
         assert_eq!(message["params"]["action"], "clipboard");
         assert_eq!(message["params"]["text"], "authorized clipboard text");
+    }
+
+    fn clipboard_read(session: &ActiveSession, text: String, sequence: u32) -> ClipboardRead {
+        ClipboardRead {
+            session_id: session.state.id,
+            generation: session.clipboard_sync.generation(),
+            sequence,
+            result: Ok(Some(text)),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_clipboard_read_is_truncated_to_a_deliverable_frame() {
+        let mut session = controlled_session();
+        let text = "x".repeat(MAX_CLIPBOARD_BYTES);
+        let read = clipboard_read(&session, text.clone(), 1);
+        let mut poller = ClipboardPoller::new();
+        let (mut writer, mut reader) = tokio::io::duplex(256 * 1024);
+        poller
+            .finish_read(&mut writer, Some(&mut session), read)
+            .await;
+
+        let (kind, payload) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, CONTROL);
+        assert!(payload.len() <= MAX_CONTROL, "payload was {} bytes", payload.len());
+        let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        let sent = message["params"]["text"].as_str().unwrap();
+        assert!(!sent.is_empty());
+        assert!(sent.len() <= CLIPBOARD_TEXT_SEND_BUDGET);
+        assert!(text.starts_with(sent), "the prefix must be preserved");
+        assert_eq!(session.clipboard.last_hash, Some(hash_clipboard_text(&text)));
+        assert_eq!(session.clipboard.last_seq, 1);
+    }
+
+    #[tokio::test]
+    async fn clipboard_truncation_accounts_for_json_escaping_and_utf8_boundaries() {
+        let mut session = controlled_session();
+        for (text, sequence) in [
+            ("\n".repeat(MAX_CLIPBOARD_BYTES), 1u32),
+            (format!("{}界", "a".repeat(CLIPBOARD_TEXT_SEND_BUDGET - 1)), 2),
+        ] {
+            let read = clipboard_read(&session, text.clone(), sequence);
+            let mut poller = ClipboardPoller::new();
+            let (mut writer, mut reader) = tokio::io::duplex(256 * 1024);
+            poller
+                .finish_read(&mut writer, Some(&mut session), read)
+                .await;
+            let (_, payload) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+            assert!(payload.len() <= MAX_CONTROL, "payload was {} bytes", payload.len());
+            let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let sent = message["params"]["text"].as_str().unwrap();
+            assert!(text.starts_with(sent));
+            assert!(!sent.is_empty());
+            assert_eq!(session.clipboard.last_hash, Some(hash_clipboard_text(&text)));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_clipboard_send_can_be_retried_without_poisoning_dedup_state() {
+        let mut session = controlled_session();
+        let read = clipboard_read(&session, "retry me".to_owned(), 7);
+        let mut poller = ClipboardPoller::new();
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        drop(reader);
+        poller
+            .finish_read(&mut writer, Some(&mut session), read)
+            .await;
+        assert_eq!(session.clipboard.last_hash, None);
+        assert_eq!(session.clipboard.last_seq, 0);
+        assert_eq!(poller.seq, 0);
+
+        let retry = clipboard_read(&session, "retry me".to_owned(), 7);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        poller
+            .finish_read(&mut writer, Some(&mut session), retry)
+            .await;
+        let (_, payload) = ipc::read_frame(&mut reader).await.unwrap().unwrap();
+        let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(message["params"]["text"], "retry me");
+        assert_eq!(session.clipboard.last_hash, Some(hash_clipboard_text("retry me")));
+        assert_eq!(session.clipboard.last_seq, 7);
+    }
+
+    #[tokio::test]
+    async fn oversized_remote_clipboard_text_is_rejected_without_updating_echo_hash() {
+        let mut state = ClipboardState::new();
+        let before = state.last_seq;
+        let text = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        assert!(!state.write_remote_text(&text).await);
+        assert_eq!(state.last_hash, None);
+        assert_eq!(state.last_seq, before);
     }
 }

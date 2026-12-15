@@ -42,10 +42,20 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   late final SessionInput _input;
   String? _session;
   int? _fps, _kbps;
-  bool get _active =>
+  /// Transport and role gate: a live controller-side session. Host sessions
+  /// are rendered by the dedicated sharing view and never decode or accept input.
+  bool get _transportUp =>
       _session != null &&
       widget.controller.sessionConnected &&
-      widget.controller.sessionId == _session;
+      widget.controller.sessionId == _session &&
+      !widget.controller.isHostSession;
+
+  /// The peer's screen may be watched (view permission still granted).
+  bool get _connected => _transportUp && widget.controller.viewAllowed;
+
+  /// Input and control commands are allowed: connected, view granted and
+  /// control not revoked by `session.permission` / `control_revoked`.
+  bool get _canControl => _connected && widget.controller.controlAllowed;
   ui.Image? _image;
   String? _error;
   int _decoded = 0;
@@ -72,11 +82,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   bool _ballAllowed = true;
   bool _lockOnDisconnect = false;
   bool _privacyScreen = false;
-  bool _clipboardSync = false;
   int _fpsLimit = 60;
   int _bitrateLimit = 14000;
   String _resolution = 'native';
   String _codec = 'h264';
+
+  /// Whether control was available on the previous build, so a revocation is
+  /// noticed exactly once and held input is dropped without sending anything.
+  bool _lastCanControl = false;
 
   /// What this shell can actually do, so the menu never offers a dead entry.
   static const SessionCapabilities _capabilities = SessionCapabilities(
@@ -105,10 +118,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     fullscreen: _fullscreen.on,
     lockOnDisconnect: _lockOnDisconnect,
     privacyScreen: _privacyScreen,
-    clipboardSync: _clipboardSync,
+    clipboardSync: widget.controller.clipboardSyncEnabled,
     networkOverlay: _networkOverlay,
     floatingBall: _ballAllowed,
-    canControl: _active,
+    canControl: _canControl,
   );
 
   @override
@@ -132,28 +145,102 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     if (!_focus.hasFocus) _releaseInput();
   }
 
+  String _pick(String en, String zh, String tw, String ja) =>
+      NyaStrings(Localizations.localeOf(context)).pick(en, zh, tw, ja);
+
+  /// Shows a short error in the shell's snackbar, if the page is still mounted.
+  void _report(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  /// Ends the session from this page. The controller clears the local view
+  /// even when the RPC fails; the failure is still shown instead of escaping
+  /// as an unhandled async error.
+  Future<void> _hangUp() async {
+    final messenger = mounted ? ScaffoldMessenger.maybeOf(context) : null;
+    final prefix = _pick(
+      'Could not end the session cleanly: ',
+      '结束会话时出错：',
+      '結束工作階段時出錯：',
+      'セッションを終了できませんでした: ',
+    );
+    _setFullscreen(false);
+    _releaseInput();
+    try {
+      await widget.controller.hangUp();
+    } on Object catch (error) {
+      final message = prefix + describeDaemonError(error);
+      debugLog('hangUp failed: $error');
+      if (messenger != null && messenger.mounted) {
+        messenger.showSnackBar(SnackBar(content: Text(message)));
+      }
+    }
+  }
+
   /// Sends one control-centre command to the host and reflects it locally.
   ///
   /// Everything that changes the remote encoder goes through
   /// `session.control`; the daemon forwards the whole params object, so the
-  /// fields are the protocol's own names.
+  /// fields are the protocol's own names. Control-class commands are refused
+  /// locally once control permission has been revoked.
   Future<void> _runCommand(SessionCommand command) async {
     final controller = widget.controller;
     final id = controller.sessionId;
-    Future<void> send(Map<String, dynamic> action) async {
-      if (id == null) return;
+    if (!_connected || id == null) return;
+    final controlOnly = switch (command.kind) {
+      'quality' || 'screen.next' || 'screen.index' => true,
+      _ => false,
+    };
+    if (controlOnly && !_canControl) {
+      _report(_pick(
+        'View-only session: control actions are disabled.',
+        '当前为仅观看模式，控制操作已禁用。',
+        '目前為僅觀看模式，控制操作已停用。',
+        '閲覧のみのセッションです。操作は無効になっています。',
+      ));
+      return;
+    }
+    final failedPrefix = _pick(
+      'The remote device refused the action: ',
+      '操作未生效：',
+      '操作未生效：',
+      '操作を適用できませんでした: ',
+    );
+    Future<bool> send(Map<String, dynamic> action) async {
       try {
         await controller.call('session.control', {'session_id': id, ...action});
+        return true;
       } on Object catch (error) {
         debugLog('session.control $action failed: $error');
+        _report(failedPrefix + describeDaemonError(error));
+        return false;
       }
     }
 
     switch (command.kind) {
       case 'quality':
         final value = Map<String, dynamic>.from(command.value! as Map);
+        final before = (_fpsLimit, _bitrateLimit, _resolution, _codec);
         _applyQuality(value);
-        await send({'action': 'quality', ...value});
+        final applied = await send({'action': 'quality', ...value});
+        if (!applied && mounted) {
+          // The host refused the change: the menu must not keep showing it.
+          setState(() {
+            _fpsLimit = before.$1;
+            _bitrateLimit = before.$2;
+            _resolution = before.$3;
+            _codec = before.$4;
+          });
+          controller.noteQuality(
+            fps: before.$1,
+            bitrateKbps: before.$2,
+            resolution: before.$3,
+            codec: before.$4,
+          );
+        }
       case 'screen.next':
         await send({'action': 'screen', 'next': true});
       case 'screen.index':
@@ -165,13 +252,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       case 'window.fullscreen':
         _setFullscreen(!_fullscreen.on);
       case 'video.keyframe':
+        // force_idr is view-level and stays available in a view-only session.
         await send({'action': 'force_idr'});
       case 'session.end':
-        _setFullscreen(false);
-        _releaseInput();
-        await controller.hangUp();
+        await _hangUp();
       case 'input.keyboard':
-        _focus.requestFocus();
+        if (_canControl) _focus.requestFocus();
       case 'file.send':
         // The transfer channel lands with the daemon-side sender; until then the
         // entry is hidden, so this only runs if capabilities said otherwise.
@@ -205,44 +291,71 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   /// Turns a switch on or off, locally and on the host where it applies.
+  /// Host-side switches roll back when the daemon refuses the change;
+  /// clipboard sync is delegated to the controller, which only flips its state
+  /// after the daemon accepted `clipboard_sync`.
   Future<void> _runToggle(SessionToggle toggle, bool value) async {
     final controller = widget.controller;
     final id = controller.sessionId;
+    if (!_connected) return;
+    switch (toggle) {
+      case SessionToggle.networkOverlay:
+        setState(() => _networkOverlay = value);
+        return;
+      case SessionToggle.floatingBall:
+        setState(() => _ballAllowed = value);
+        return;
+      case SessionToggle.touchMode:
+      case SessionToggle.audioMuted:
+        return;
+      case SessionToggle.lockOnDisconnect:
+      case SessionToggle.privacyScreen:
+      case SessionToggle.clipboardSync:
+        break;
+    }
+    if (id == null || !_canControl) return;
+    final failedPrefix = _pick(
+      'The setting was not applied: ',
+      '设置未生效：',
+      '設定未生效：',
+      '設定を適用できませんでした: ',
+    );
+    if (toggle == SessionToggle.clipboardSync) {
+      try {
+        await controller.setClipboardSync(value);
+      } on Object catch (error) {
+        debugLog('clipboard_sync failed: $error');
+        _report(failedPrefix + describeDaemonError(error));
+      }
+      return;
+    }
+    final was = toggle == SessionToggle.lockOnDisconnect
+        ? _lockOnDisconnect
+        : _privacyScreen;
     setState(() {
-      switch (toggle) {
-        case SessionToggle.lockOnDisconnect:
-          _lockOnDisconnect = value;
-        case SessionToggle.privacyScreen:
-          _privacyScreen = value;
-        case SessionToggle.clipboardSync:
-          _clipboardSync = value;
-        case SessionToggle.networkOverlay:
-          _networkOverlay = value;
-        case SessionToggle.floatingBall:
-          _ballAllowed = value;
-        case SessionToggle.touchMode:
-        case SessionToggle.audioMuted:
-          break;
+      if (toggle == SessionToggle.lockOnDisconnect) {
+        _lockOnDisconnect = value;
+      } else {
+        _privacyScreen = value;
       }
     });
-    if (id == null) return;
-    final action = switch (toggle) {
-      SessionToggle.lockOnDisconnect => {
-        'action': 'lock_on_disconnect',
-        'enabled': value,
-      },
-      SessionToggle.privacyScreen => {'action': 'monitor_power', 'off': value},
-      SessionToggle.clipboardSync => {
-        'action': 'clipboard_sync',
-        'enabled': value,
-      },
-      _ => null,
-    };
-    if (action == null) return;
+    final action = toggle == SessionToggle.lockOnDisconnect
+        ? {'action': 'lock_on_disconnect', 'enabled': value}
+        : {'action': 'monitor_power', 'off': value};
     try {
       await controller.call('session.control', {'session_id': id, ...action});
     } on Object catch (error) {
       debugLog('session.control $action failed: $error');
+      if (mounted) {
+        setState(() {
+          if (toggle == SessionToggle.lockOnDisconnect) {
+            _lockOnDisconnect = was;
+          } else {
+            _privacyScreen = was;
+          }
+        });
+      }
+      _report(failedPrefix + describeDaemonError(error));
     }
   }
 
@@ -253,7 +366,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   void _releaseInput() {
     _heldShortcuts.clear();
-    if (_active) {
+    if (_canControl) {
       _input.releaseAll();
     } else {
       _input.reset();
@@ -278,7 +391,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   void _syncStream() {
     final controller = widget.controller;
-    final id = controller.sessionConnected ? controller.sessionId : null;
+    // A host session never decodes the shared screen, and a revoked view grant
+    // tears the decoder down until the daemon restores it.
+    final id = controller.sessionConnected &&
+            controller.viewAllowed &&
+            !controller.isHostSession
+        ? controller.sessionId
+        : null;
     final stream = id == null ? null : controller.videoFrames;
     if (_session == id && identical(_attachedTo, stream)) return;
     _releaseInput();
@@ -287,7 +406,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _attachedTo = stream;
     if (stream == null) return;
     late final VideoPipeline pipeline;
-    bool current() => mounted && identical(_pipeline, pipeline) && _active;
+    bool current() => mounted && identical(_pipeline, pipeline) && _connected;
     void fail(Object error) {
       if (current()) setState(() => _error = error.toString());
     }
@@ -320,6 +439,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         }
       },
       onError: fail,
+      onNeedKey: () {
+        if (current()) unawaited(widget.controller.requestVideoKeyframe());
+      },
     );
     _pipeline = pipeline;
     _video = stream.listen(pipeline.add, onError: fail);
@@ -336,7 +458,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   Offset? _normalise(Offset local) => _layout.toSource(local);
 
   void _sendMouseMove(Offset local) {
-    if (!_active) return;
+    if (!_canControl) return;
     final point = _normalise(local);
     if (point == null || point == _cursor) return;
     _cursor = point;
@@ -351,7 +473,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   void _down(PointerDownEvent event) {
-    if (!_active || _normalise(event.localPosition) == null) return;
+    if (!_canControl || _normalise(event.localPosition) == null) return;
     _focus.requestFocus();
     _sendMouseMove(event.localPosition);
     _input.pointerDown(event.pointer, event.buttons);
@@ -386,13 +508,15 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (!_active) return KeyEventResult.ignored;
+    if (!_connected) return KeyEventResult.ignored;
     if (event is! KeyDownEvent &&
         event is! KeyUpEvent &&
         event is! KeyRepeatEvent) {
       return KeyEventResult.ignored;
     }
     if (_runShortcut(event)) return KeyEventResult.handled;
+    // View-only: the feedback shortcut still works, remote input never does.
+    if (!_canControl) return KeyEventResult.ignored;
     final code = Hid.forKey(event.logicalKey);
     if (code == 0) return KeyEventResult.ignored;
     if (event is! KeyRepeatEvent) _input.key(code, event is KeyDownEvent);
@@ -416,6 +540,20 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final controller = widget.controller;
     _syncStream();
+    // A host session is this device being shared: it gets a status view, never
+    // the controller surface (no decoder, pointer capture, or control centre).
+    if (controller.isHostSession) {
+      return _HostSharingView(controller: controller, onStop: _hangUp);
+    }
+    // Losing control mid-session must immediately drop held keys/buttons and
+    // close the control centre; _releaseInput resets locally when control is
+    // gone, so nothing is forwarded after the revocation.
+    final canControl = _canControl;
+    if (!canControl && _lastCanControl) {
+      _releaseInput();
+      _menuOpen = false;
+    }
+    _lastCanControl = canControl;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
       child: Column(
@@ -426,11 +564,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             hardware: _hardware,
             fps: _fps,
             bitrate: _kbps,
-            onHangUp: () {
-              _setFullscreen(false);
-              _releaseInput();
-              return controller.hangUp();
-            },
+            onHangUp: _hangUp,
           ),
           const SizedBox(height: 14),
           Expanded(
@@ -458,15 +592,15 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                               onExit: _releaseInput,
                               onDown: _down,
                               onDrag: (e) {
-                                if (!_active) return;
+                                if (!_canControl) return;
                                 _input.pointerMove(e.pointer, e.buttons);
                                 _sendMouseMove(e.localPosition);
                               },
                               onUp: (e) {
-                                if (_active) _input.pointerUp(e.pointer);
+                                if (_canControl) _input.pointerUp(e.pointer);
                               },
                               onScroll: (e) {
-                                if (!_active ||
+                                if (!_canControl ||
                                     _normalise(e.localPosition) == null) {
                                   return;
                                 }
@@ -479,27 +613,33 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                             );
                           },
                         ),
-                        if (_networkOverlay && _active)
+                        if (_networkOverlay && _connected)
                           Positioned(
                             left: 12,
                             bottom: 12,
-                            child: SessionNetworkBadge(
-                              latency:
-                                  sessionInt(
-                                    controller.lastStats['rtt_ms'] ??
-                                        controller.lastStats['latency_ms'],
-                                  ) ??
-                                  -1,
-                              fps: _fps,
-                              bitrateKbps: _kbps,
-                              decoder: _hardware ? 'HW' : 'SW',
+                            child: ValueListenableBuilder<
+                              Map<String, dynamic>
+                            >(
+                              valueListenable: controller.statsListenable,
+                              builder: (context, stats, _) =>
+                                  SessionNetworkBadge(
+                                    latency:
+                                        sessionInt(
+                                          stats['rtt_ms'] ??
+                                              stats['latency_ms'],
+                                        ) ??
+                                        -1,
+                                    fps: _fps,
+                                    bitrateKbps: _kbps,
+                                    decoder: _hardware ? 'HW' : 'SW',
+                                  ),
                             ),
                           ),
                         if (sessionBallVisible(
                               allowed: _ballAllowed,
                               fullscreen: _fullscreen.on,
                             ) &&
-                            _active)
+                            _connected)
                           Positioned(
                             right: 14,
                             bottom: 14,
@@ -512,7 +652,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                               },
                             ),
                           ),
-                        if (_menuOpen && _active)
+                        if (_menuOpen && _connected)
                           ControlCentre(
                             groups: buildSessionGroups(
                               capabilities: _capabilities,
@@ -804,46 +944,213 @@ class _SessionBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // F-40: latency has its own listenable, so a 1 Hz stats tick repaints
+    // only this bar instead of rebuilding the shell and every page.
+    return ValueListenableBuilder<Map<String, dynamic>>(
+      valueListenable: controller.statsListenable,
+      builder: (context, stats, _) {
     final t = NyaStrings(Localizations.localeOf(context));
     final state = '${controller.sessionState['state'] ?? 'idle'}';
+    final host = controller.isHostSession;
     final connected = controller.sessionConnected;
-    final stats = controller.lastStats;
     final latency = stats['rtt_ms'] ?? stats['latency_ms'];
+    final viewOnly =
+        connected && !host && controller.viewAllowed && !controller.controlAllowed;
     return Panel(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
       child: Row(
         children: [
-          StatusChip(
-            label: connected ? t.text('connected') : state,
-            color: connected ? context.nya.accent : context.nya.textMuted,
-            pulse: connected,
-          ),
-          const SizedBox(width: 16),
-          _Metric(
-            label: t.pick('Decoded', '解码', '解碼', 'デコード'),
-            value: '$decoded',
-          ),
-          _Metric(label: 'FPS', value: fps == null ? '—' : '$fps'),
-          _Metric(
-            label: t.pick('Bitrate', '码率', '位元率', 'ビットレート'),
-            value: bitrate == null ? '—' : '${bitrate}kbps',
-          ),
-          _Metric(
-            label: t.pick('Latency', '延迟', '延遲', '遅延'),
-            value: latency == null ? '—' : '${latency}ms',
-          ),
-          _Metric(
-            label: t.pick('Decoder', '解码器', '解碼器', 'デコーダー'),
-            value: hardware
-                ? t.pick('Hardware', '硬件', '硬體', 'ハードウェア')
-                : t.pick('Software', '软件', '軟體', 'ソフトウェア'),
-          ),
+          if (host) ...[
+            // The controlled side has no remote decoder stats to show; it only
+            // reports that this device is being shared right now.
+            StatusChip(
+              label: t.pick('Sharing', '被控中', '受控中', '共有中'),
+              color: context.nya.accent,
+              pulse: connected,
+            ),
+            const SizedBox(width: 12),
+            StatusChip(label: state, color: context.nya.textMuted),
+          ] else ...[
+            StatusChip(
+              label: connected ? t.text('connected') : state,
+              color: connected ? context.nya.accent : context.nya.textMuted,
+              pulse: connected,
+            ),
+            if (viewOnly) ...[
+              const SizedBox(width: 10),
+              StatusChip(
+                label: t.pick('View only', '仅观看', '僅觀看', '閲覧のみ'),
+                color: context.nya.textMuted,
+              ),
+            ],
+            const SizedBox(width: 16),
+            _Metric(
+              label: t.pick('Decoded', '解码', '解碼', 'デコード'),
+              value: '$decoded',
+            ),
+            _Metric(label: 'FPS', value: fps == null ? '—' : '$fps'),
+            _Metric(
+              label: t.pick('Bitrate', '码率', '位元率', 'ビットレート'),
+              value: bitrate == null ? '—' : '${bitrate}kbps',
+            ),
+            _Metric(
+              label: t.pick('Latency', '延迟', '延遲', '遅延'),
+              value: latency == null ? '—' : '${latency}ms',
+            ),
+            _Metric(
+              label: t.pick('Decoder', '解码器', '解碼器', 'デコーダー'),
+              value: hardware
+                  ? t.pick('Hardware', '硬件', '硬體', 'ハードウェア')
+                  : t.pick('Software', '软件', '軟體', 'ソフトウェア'),
+            ),
+          ],
           const Spacer(),
           GhostButton(
-            label: t.pick('Disconnect', '断开', '中斷連線', '切断'),
-            icon: Icons.call_end_rounded,
+            label: host
+                ? t.pick('Stop sharing', '停止共享', '停止共享', '共有を停止')
+                : t.pick('Disconnect', '断开', '中斷連線', '切断'),
+            icon: host
+                ? Icons.stop_screen_share_rounded
+                : Icons.call_end_rounded,
             tone: context.nya.danger,
             onPressed: () => onHangUp(),
+          ),
+        ],
+      ),
+    );
+      },
+    );
+  }
+}
+
+/// The controlled device's page: this desktop is sharing its screen.
+///
+/// A host session has no remote picture to decode and never accepts pointer or
+/// keyboard forwarding, so it gets this status view instead of the controller
+/// surface. Ending it goes through `session.stop_sharing` (see
+/// `AppController.hangUp`); `session.close` is controller-only and would fail.
+class _HostSharingView extends StatelessWidget {
+  const _HostSharingView({required this.controller, required this.onStop});
+
+  final AppController controller;
+  final Future<void> Function() onStop;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = NyaStrings(Localizations.localeOf(context));
+    final state = '${controller.sessionState['state'] ?? 'idle'}';
+    final incoming = controller.incoming;
+    final peerName =
+        controller.sessionState['from_name'] ?? incoming?['from_name'];
+    final peerPlatform =
+        controller.sessionState['from_platform'] ?? incoming?['from_platform'];
+    final peer = [
+      if (peerName != null && '$peerName'.isNotEmpty) '$peerName',
+      if (peerPlatform != null && '$peerPlatform'.isNotEmpty) '$peerPlatform',
+    ].join(' · ');
+    return Padding(
+      key: const Key('host-sharing-view'),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+      child: Column(
+        children: [
+          _SessionBar(
+            controller: controller,
+            decoded: 0,
+            hardware: false,
+            fps: null,
+            bitrate: null,
+            onHangUp: onStop,
+          ),
+          const SizedBox(height: 14),
+          Expanded(
+            child: Container(
+              width: double.infinity,
+              decoration: BoxDecoration(
+                color: context.nya.surface,
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: context.nya.border),
+              ),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 460),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 72,
+                        height: 72,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: context.nya.surfaceRaised,
+                          border: Border.all(color: context.nya.borderStrong),
+                        ),
+                        child: Icon(
+                          Icons.screen_share_rounded,
+                          size: 30,
+                          color: context.nya.accent,
+                        ),
+                      ),
+                      const SizedBox(height: 18),
+                      Text(
+                        t.pick(
+                          'Screen is being shared',
+                          '屏幕正在共享',
+                          '螢幕正在共用',
+                          '画面を共有しています',
+                        ),
+                        style: context.nya.title,
+                      ),
+                      if (peer.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          peer,
+                          textAlign: TextAlign.center,
+                          style: context.nya.body.copyWith(
+                            color: context.nya.text,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      Text(
+                        t.pick(
+                          'Another device is viewing or controlling this screen. Only you can end sharing from this device.',
+                          '其他设备正在查看或控制此屏幕。只有在本机才能结束共享。',
+                          '其他裝置正在檢視或控制此螢幕。只有在本機能結束共用。',
+                          '別のデバイスがこの画面を表示または操作しています。共有はこのデバイスからのみ停止できます。',
+                        ),
+                        textAlign: TextAlign.center,
+                        style: context.nya.body.copyWith(
+                          color: context.nya.textMuted,
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+                      StatusChip(
+                        label: t.pick(
+                          'Session state: $state',
+                          '会话状态：$state',
+                          '工作階段狀態：$state',
+                          'セッション状態：$state',
+                        ),
+                        color: context.nya.textMuted,
+                      ),
+                      const SizedBox(height: 20),
+                      GhostButton(
+                        label: t.pick(
+                          'Stop sharing',
+                          '停止共享',
+                          '停止共享',
+                          '共有を停止',
+                        ),
+                        icon: Icons.stop_screen_share_rounded,
+                        tone: context.nya.danger,
+                        onPressed: () => onStop(),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
         ],
       ),

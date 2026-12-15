@@ -1,4 +1,3 @@
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:nyadesk_ui/desktop/data/ui_settings.dart';
 import 'package:nyadesk_ui/desktop/pages/settings_page.dart'
@@ -25,26 +24,19 @@ void main() {
   });
 
   group('UiSettings', () {
-    test('round-trips through JSON', () {
+    test('round-trips the three preferences that have real consumers', () {
       const settings = UiSettings(
         language: 'zh',
         appearance: 'light',
-        autoStart: true,
-        preventSleep: false,
-        clipboardWatch: false,
-        clientLock: true,
         closeAction: 'quit',
-        captureDir: 'D:\\\\shots',
       );
-      final restored = UiSettings.fromJson(settings.toJson());
+      final json = settings.toJson();
+      // F-11: the five decorative switches are gone from the persisted model.
+      expect(json.keys.toSet(), {'language', 'appearance', 'close_action'});
+      final restored = UiSettings.fromJson(json);
       expect(restored.language, 'zh');
       expect(restored.appearance, 'light');
-      expect(restored.autoStart, isTrue);
-      expect(restored.preventSleep, isFalse);
-      expect(restored.clipboardWatch, isFalse);
-      expect(restored.clientLock, isTrue);
       expect(restored.closeAction, 'quit');
-      expect(restored.captureDir, 'D:\\\\shots');
     });
 
     test('tolerates a truncated file', () {
@@ -53,12 +45,30 @@ void main() {
       expect(restored.closeAction, 'tray');
     });
 
+    test('ignores the old decorative keys from an existing file', () {
+      final restored = UiSettings.fromJson(const {
+        'language': 'ja',
+        'appearance': 'dark',
+        'close_action': 'quit',
+        'autostart': true,
+        'prevent_sleep': false,
+        'clipboard_watch': false,
+        'client_lock': true,
+        'capture_dir': 'D:/shots',
+      });
+      expect(restored.language, 'ja');
+      expect(restored.appearance, 'dark');
+      expect(restored.closeAction, 'quit');
+      expect(restored.toJson().containsKey('autostart'), isFalse);
+      expect(restored.toJson().containsKey('capture_dir'), isFalse);
+    });
+
     test('copyWith keeps untouched fields', () {
-      const settings = UiSettings(captureDir: 'C:\\\\shots');
-      final next = settings.copyWith(autoStart: true);
-      expect(next.autoStart, isTrue);
-      expect(next.captureDir, 'C:\\\\shots');
-      expect(next.language, settings.language);
+      const settings = UiSettings(appearance: 'dark');
+      final next = settings.copyWith(language: 'zh');
+      expect(next.language, 'zh');
+      expect(next.appearance, 'dark');
+      expect(next.closeAction, settings.closeAction);
     });
   });
 }

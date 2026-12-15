@@ -35,4 +35,12 @@ final class RunnerTests: XCTestCase {
         XCTAssertEqual(IOSTarget.parse("ab2-cd3-ef4"), IOSTarget(value: "AB2CD3EF4", isCode: false))
         XCTAssertNil(IOSTarget.parse("ab2-cd3-ef0"))
     }
+
+    func testBackgroundDisconnectEndsOnlyAnActiveSessionVisibly() {
+        // Dart's SessionRouter keeps the remote page (and Reconnect button)
+        // for terminal phases; "idle" would remove it. A backgrounded app
+        // with no session must stay idle so the home screen has no stale card.
+        XCTAssertEqual(IOSClient.backgroundPhase(session: "42"), "closed")
+        XCTAssertEqual(IOSClient.backgroundPhase(session: ""), "idle")
+    }
 }

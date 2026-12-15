@@ -20,6 +20,7 @@ type testPairingClient struct {
 	requests     []signal.PairingRequest
 	minted       int
 	consumedCode string
+	mintFailures int
 }
 
 func (c *testPairingClient) CreatePairingOpts(_ context.Context, req signal.PairingRequest) (signal.Pairing, error) {
@@ -27,7 +28,13 @@ func (c *testPairingClient) CreatePairingOpts(_ context.Context, req signal.Pair
 	defer c.mu.Unlock()
 	c.requests = append(c.requests, req)
 	if req.Renew && req.Code == c.consumedCode {
-		return signal.Pairing{}, &signal.Fault{Code: "PAIR_CODE_INVALID", Message: "already consumed"}
+		// The real server answers a renewal of a consumed code with HTTP 410
+		// PAIR_CODE_EXPIRED until the consumed row is purged from the grace table.
+		return signal.Pairing{}, &signal.Fault{Code: "PAIR_CODE_EXPIRED", Message: "Pairing code is no longer valid"}
+	}
+	if !req.Renew && req.Code == "" && c.mintFailures > 0 {
+		c.mintFailures--
+		return signal.Pairing{}, &signal.Fault{Code: "SIGNAL_REJECTED", Message: "temporary failure"}
 	}
 	code := req.Code
 	if code == "" {
@@ -46,6 +53,10 @@ func (c *testPairingClient) history() []signal.PairingRequest {
 func (c *testPairingClient) consume(code string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.consumeLocked(code)
+}
+
+func (c *testPairingClient) consumeLocked(code string) {
 	c.consumedCode = code
 }
 
@@ -233,6 +244,40 @@ func TestPairingReplacesConsumedTemporaryCode(t *testing.T) {
 		synctest.Wait()
 		if requests := h.client.history(); len(requests) != 3 || !requests[1].Renew || requests[2].Renew || h.snapshot().Primary.Code == consumed {
 			t.Fatalf("consumed code was not replaced: %+v", requests)
+		}
+	})
+}
+
+// A renewal rejected with 410 PAIR_CODE_EXPIRED must mint a replacement on the
+// same pass (not wait for the server to purge the consumed row), and the stale
+// code must be cleared from the display if the replacement mint also fails.
+func TestPairingExpiredRenewalRollsBackDisplayAndMintsFresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := startMaintenance(t, config.Settings{})
+		consumed := h.snapshot().Primary.Code
+		h.client.mu.Lock()
+		h.client.consumeLocked(consumed)
+		h.client.mintFailures = 1
+		h.client.mu.Unlock()
+		time.Sleep(shortLease - renewLead)
+		synctest.Wait()
+		requests := h.client.history()
+		if len(requests) != 3 || !requests[1].Renew || requests[2].Renew || requests[2].Code != "" {
+			t.Fatalf("expired renewal did not immediately attempt a fresh mint: %+v", requests)
+		}
+		// The fresh mint failed: the consumed code must no longer be displayed.
+		if got := h.snapshot().Primary; got.Code != "" {
+			t.Fatalf("stale code %q is still displayed after its renewal was refused", got.Code)
+		}
+		// The retry must mint fresh (not renew the dead code) and restore display.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		requests = h.client.history()
+		if len(requests) != 4 || requests[3].Renew || requests[3].Code != "" {
+			t.Fatalf("retry did not mint a fresh code: %+v", requests)
+		}
+		if got := h.snapshot().Primary.Code; got == "" || got == consumed {
+			t.Fatalf("replacement code was not displayed: %q", got)
 		}
 	})
 }

@@ -70,7 +70,7 @@ role（ui/host）关联。
 | method | params | result |
 |---|---|---|
 | `hello` | `{role:"ui"\|"host", profile:string, proto:1, name?:string}` | `{device_id, name, platform, version, server_connected:bool}` |
-| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, fps, bitrate_kbps, resolution, codec, allow_insecure_http, prefer_physical_udp, enable_relay, relay_url, pairing_code, pairing_expires_at, server_connected}` |
+| `device.info` | `{}` | `{device_id, name, platform, version, server_url, stun, auto_accept, allow_control, allow_connections, fps, bitrate_kbps, resolution, codec, allow_insecure_http, prefer_physical_udp, enable_relay, relay_url, relay_token_configured, relay_cross_origin, pairing_code, pairing_expires_at, pairing_refresh, pairing_mode, pairing_custom_code_set, server_connected}` |
 | `pairing.create` | `{}` | `{code:"123456", expires_at:ms}` |
 | `pairing.join` | `{code, password?}` | `{device_id, fingerprint}` |
 | `session.connect` | `{device_id, password?, pairing_code?, mode:"view"\|"control"}` | `{session_id}` |
@@ -79,7 +79,14 @@ role（ui/host）关联。
 | `session.close` | `{session_id}`（仅关闭当前 IPC 角色拥有的会话） | `{}` |
 | `session.stop_sharing` | `{session_id}`（仅本机 UI 可结束本机被控会话） | `{}` |
 | `session.control` | `{session_id, action, ...}`（画质、切屏、锁屏、剪贴板、`force_idr` 等） | `{}` |
-| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, prefer_physical_udp?:bool, enable_relay?:bool, relay_url?:string}` | `{}` |
+| `settings.update` | `{server_url?, stun?:[], auto_accept?:bool, allow_control?:bool, allow_connections?:bool, fps?:1..240, bitrate_kbps?:1..500000, resolution?:"auto"\|"native"\|"1080p"\|"720p"\|"540p", codec?:"h264"\|"hevc", allow_insecure_http?:bool, prefer_physical_udp?:bool, enable_relay?:bool, relay_url?:string, relay_token?:string, pairing_refresh?:string, pairing_mode?:string, pairing_custom_code?:string}` | `{}` |
+
+> **`device.info` 字段说明**（CLI `cmd/nyadesk-net/rpc.go` 与移动端 `mobile/engine.go` 返回同一组字段，已按源码核对）：
+> - `allow_connections`：是否允许其他设备连接本机（默认 `true`，仅在 `settings.update` 显式写入 `false` 后为 `false`）；`prefer_physical_udp`：是否优先物理 UDP 路径。
+> - `relay_token_configured`（bool）与 `relay_cross_origin`（bool）：只报告是否配置了 relay token、当前 relay 地址是否与信令服务器跨源；`relay_token` 本身永不回显。
+> - `pairing_mode`：`temporary` / `custom` / `both`；`pairing_refresh`：`after_session` / `5m` / `1h` / `12h` / `24h` / `off`；`pairing_code` / `pairing_expires_at` 为当前临时码及其过期时间（无有效临时码时为空串 / 0）。
+> - `pairing_custom_code_set`（bool）：是否已配置自定义配对码。**`device.info` 不再返回秘密字符串 `pairing_custom_code`**：自定义码是长期共享秘密，只写不读；是否已设置只看 `pairing_custom_code_set`。当前 CLI 与移动端实现均不返回 `pairing_custom_code`（旧版客户端仍兼容读取该字段，但新服务端只会给出 `pairing_custom_code_set`）。
+> - `settings.update` 可写 `allow_connections`、`prefer_physical_udp`、`relay_token` 以及 `pairing_refresh` / `pairing_mode` / `pairing_custom_code`；`relay_token` 与 `pairing_custom_code` 是只写凭据，不会在 `device.info` 或事件中回显。未提供的字段保持原值，显式 `false` / `[]` 会被应用。
 
 Linux / macOS 桌面端需要两阶段授权：本机 UI 发送 `session.accept` 后，网络进程只记录本机同意的权限上限；等待 `host` 获得桌面授权并对同一请求再次发送 `session.accept` 后，才会发送信令 answer。最终控制权限取本机设置、用户选择和系统实际授予权限的交集。`control_revoked` 仅通知主控端禁用键鼠，实际拦截由被控端执行；屏幕共享授权结束时关闭会话。信令服务器协议不变。
 

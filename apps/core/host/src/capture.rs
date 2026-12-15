@@ -77,7 +77,16 @@ fn compute_net_feedback_sample(
             ..latest
         }
     } else {
-        NetFeedback::default()
+        // No new telemetry sample: there is no new congestion evidence, but
+        // the session's transport did not change either. Dropping the relayed
+        // flag here made the ABR treat an idle relayed session as a direct
+        // one, step up by x1.15 every clean second and walk straight past
+        // the relay ceiling. Keep the transport flag so an idle sample can
+        // never lift a relayed target above RELAY_ABR_CEILING_BPS.
+        NetFeedback {
+            relayed: latest.relayed,
+            ..Default::default()
+        }
     }
 }
 
@@ -473,18 +482,6 @@ fn spawn_capture_thread(
                         Ok(c) => {
                             capture = Some(c);
                             fatal_errors = 0;
-                            if blocked_logged {
-                                tracing::info!(session_id = id, "desktop capture recovered");
-                                blocked_logged = false;
-                                mailbox.set_desktop_blocked(false);
-                                if let Some(tx) = &stats_tx {
-                                    let _ = tx.try_send(json!({
-                                        "session_id": id.to_string(),
-                                        "action": "desktop_state",
-                                        "blocked": false,
-                                    }));
-                                }
-                            }
                         }
                         Err(error) if error.is_transient_desktop_blocked() => {
                             mailbox.set_desktop_blocked(true);
@@ -563,6 +560,23 @@ fn spawn_capture_thread(
                         if let Some(recycled) = mailbox.push_frame(frame, cap_us) {
                             if let Some(cap) = &mut capture {
                                 cap.recycle_frame(recycled);
+                            }
+                        }
+                        // Only report recovery once a real frame has been delivered:
+                        // reopening the pipeline can succeed while the desktop is
+                        // still blocked (e.g. a 0x0 texture while the monitor sleeps),
+                        // and announcing recovery on open alone would flap the
+                        // desktop_state event twice per retry.
+                        if blocked_logged {
+                            tracing::info!(session_id = id, "desktop capture recovered");
+                            blocked_logged = false;
+                            mailbox.set_desktop_blocked(false);
+                            if let Some(tx) = &stats_tx {
+                                let _ = tx.try_send(json!({
+                                    "session_id": id.to_string(),
+                                    "action": "desktop_state",
+                                    "blocked": false,
+                                }));
                             }
                         }
                     }
@@ -706,8 +720,15 @@ fn run_encode_loop(
     while !queue.is_closed() {
         if live_options.has_changed().unwrap_or(false) {
             let next = *live_options.borrow_and_update();
+            // Only a real change of the user's bitrate cap restarts ABR. An
+            // fps / resolution / codec edit must keep the bitrate ABR has
+            // already stepped down to, otherwise every such edit snaps the
+            // encoder back to the user's ceiling and re-triggers congestion.
+            let bitrate_cap_changed = bitrate_cap_changed(&enc_state.options, &next);
             enc_state.apply_options(next);
-            abr.reset(next.bitrate_bps, Instant::now());
+            if bitrate_cap_changed {
+                abr.reset(next.bitrate_bps, Instant::now());
+            }
             queue.request_idr();
         }
         if net_feedback_rx.has_changed().unwrap_or(false) {
@@ -944,6 +965,12 @@ fn run_encode_loop(
     Ok(())
 }
 
+/// Whether a live options edit changes the user's bitrate cap. Only this
+/// should reset ABR; fps / resolution / codec edits keep its history.
+fn bitrate_cap_changed(previous: &CaptureOptions, next: &CaptureOptions) -> bool {
+    previous.bitrate_bps != next.bitrate_bps
+}
+
 struct EncoderState {
     options: CaptureOptions,
     active_bitrate_bps: u32,
@@ -962,13 +989,13 @@ impl EncoderState {
     }
 
     fn apply_options(&mut self, next: CaptureOptions) {
-        if self.options == next && self.active_bitrate_bps == next.bitrate_bps {
+        if self.options == next {
             return;
         }
         let codec_changed = self.options.codec != next.codec;
-        let rate_changed = self.options.fps != next.fps
-            || self.options.bitrate_bps != next.bitrate_bps
-            || self.active_bitrate_bps != next.bitrate_bps;
+        let fps_changed = self.options.fps != next.fps;
+        let bitrate_cap_changed = bitrate_cap_changed(&self.options, &next);
+        let rate_changed = fps_changed || bitrate_cap_changed;
 
         tracing::info!(
             fps = next.fps,
@@ -980,7 +1007,13 @@ impl EncoderState {
             "applying live capture options"
         );
         self.options = next;
-        self.active_bitrate_bps = next.bitrate_bps;
+        // `active_bitrate_bps` is the bitrate actually in use: ABR may have
+        // stepped it below the user's cap. Only an explicit change of the
+        // user's cap resets it; fps / resolution / codec edits keep the
+        // downgraded value so ABR memory survives live option changes.
+        if bitrate_cap_changed {
+            self.active_bitrate_bps = next.bitrate_bps;
+        }
 
         // Only drop the encoder when the codec changes; resolution changes are
         // handled in-place by H264Encoder without re-probing hardware backends.
@@ -989,7 +1022,10 @@ impl EncoderState {
             self.dimensions = None;
         } else if rate_changed {
             if let Some(encoder) = &mut self.encoder {
-                if encoder.reconfigure(next.bitrate_bps, next.fps).is_err() {
+                if encoder
+                    .reconfigure(self.active_bitrate_bps, next.fps)
+                    .is_err()
+                {
                     self.encoder = None;
                 }
             }
@@ -1472,5 +1508,111 @@ mod tests {
     fn relayed_and_direct_samples_use_different_rtt_thresholds() {
         assert_eq!(relay_rtt_congested_ms(true), 3000.0);
         assert_eq!(relay_rtt_congested_ms(false), 250.0);
+    }
+
+    #[test]
+    fn idle_relayed_feedback_keeps_the_relay_ceiling() {
+        // A quiet relayed session sends no new feedback, so the seq stays put
+        // and compute_net_feedback_sample returns an idle sample. It must still
+        // remember the relayed transport: with relayed=false the ABR walked
+        // 2.5M -> 2.875M -> 3.3M ... past the relay ceiling on 3 clean seconds.
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(8_000_000, t0);
+        let relayed = NetFeedback {
+            rtt_ms: 1807.6,
+            write_ms: 205.2,
+            video_queue_len: 1,
+            dropped: 1200,
+            congested: false,
+            relayed: true,
+            seq: 1,
+        };
+        assert_eq!(
+            abr.evaluate(t0, 0, 0, 0, 1900.0, 55, relayed),
+            Some(RELAY_ABR_CEILING_BPS)
+        );
+        let mut last_seq = 1u64;
+        let mut last_dropped = 1200u64;
+        let mut t = t0;
+        for _ in 0..30u64 {
+            t += Duration::from_secs(1);
+            let idle =
+                compute_net_feedback_sample(relayed, &mut last_seq, &mut last_dropped);
+            assert_eq!(idle.seq, 0, "the idle sample carries no fresh telemetry");
+            assert!(idle.relayed, "the idle sample must keep the relayed transport");
+            assert_eq!(
+                abr.evaluate(t, 0, 0, 0, 1900.0, 55, idle),
+                None,
+                "an idle relayed session must not step above its ceiling"
+            );
+        }
+        assert_eq!(abr.current_bitrate_bps, RELAY_ABR_CEILING_BPS);
+        assert_eq!(last_seq, 1, "an unchanged seq is not consumed");
+    }
+
+    fn test_capture_options(fps: u32, bitrate_bps: u32) -> CaptureOptions {
+        CaptureOptions {
+            fps,
+            bitrate_bps,
+            max_width: MAX_WIDTH,
+            max_height: MAX_HEIGHT,
+            fixed_canvas: false,
+            codec: nyadesk_core::encode::h264::Codec::H264,
+            screen: 0,
+        }
+    }
+
+    #[test]
+    fn live_option_edits_preserve_abr_downgrade_until_bitrate_cap_changes() {
+        let options = test_capture_options(60, 8_000_000);
+        let mut state = EncoderState::new(options);
+        // ABR has stepped the encoder down below the user's 8 Mbit/s cap.
+        state.reconfigure_abr(2_000_000);
+        assert_eq!(state.active_bitrate_bps, 2_000_000);
+
+        // fps-only edit: keep the stepped-down target, only change the rate.
+        let fps_edit = CaptureOptions { fps: 30, ..options };
+        assert!(!bitrate_cap_changed(&state.options, &fps_edit));
+        state.apply_options(fps_edit);
+        assert_eq!(state.options.fps, 30);
+        assert_eq!(state.options.bitrate_bps, 8_000_000);
+        assert_eq!(state.active_bitrate_bps, 2_000_000);
+
+        // resolution edit: likewise.
+        let resolution_edit = CaptureOptions {
+            max_width: 1280,
+            max_height: 720,
+            ..fps_edit
+        };
+        assert!(!bitrate_cap_changed(&state.options, &resolution_edit));
+        state.apply_options(resolution_edit);
+        assert_eq!(state.options.max_width, 1280);
+        assert_eq!(state.active_bitrate_bps, 2_000_000);
+
+        // codec edit: rebuilds the encoder later, but keeps ABR's memory.
+        let codec_edit = CaptureOptions {
+            codec: nyadesk_core::encode::h264::Codec::Hevc,
+            ..resolution_edit
+        };
+        assert!(!bitrate_cap_changed(&state.options, &codec_edit));
+        state.apply_options(codec_edit);
+        assert_eq!(state.options.codec, nyadesk_core::encode::h264::Codec::Hevc);
+        assert_eq!(state.active_bitrate_bps, 2_000_000);
+        assert!(state.encoder.is_none());
+
+        // Re-applying identical options is a no-op and must not undo ABR.
+        state.reconfigure_abr(1_500_000);
+        state.apply_options(state.options);
+        assert_eq!(state.active_bitrate_bps, 1_500_000);
+
+        // Only a real change of the user's bitrate cap resets the target.
+        let cap_edit = CaptureOptions {
+            bitrate_bps: 4_000_000,
+            ..state.options
+        };
+        assert!(bitrate_cap_changed(&state.options, &cap_edit));
+        state.apply_options(cap_edit);
+        assert_eq!(state.options.bitrate_bps, 4_000_000);
+        assert_eq!(state.active_bitrate_bps, 4_000_000);
     }
 }

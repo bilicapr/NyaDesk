@@ -145,7 +145,9 @@ func TestRPCSessionOwnership(t *testing.T) {
 		owner, wrong, controlArgs string
 		receiver                  *rpcSessionSink
 	}{
-		{ui, ipc.UI, ipc.Host, `"action":"clipboard","text":"hello","future":{"format":2}`, hostSink},
+		// F-06: both peers ended up view-only, so the only control frames that
+		// may cross the link are view-level ones (force_idr / host_stats).
+		{ui, ipc.UI, ipc.Host, `"action":"force_idr","future":{"format":2}`, hostSink},
 		{host, ipc.Host, ipc.UI, `"action":"host_stats","cap_fps":59.5,"future":{"samples":[1,2]}`, uiSink},
 	} {
 		t.Run(side.owner, func(t *testing.T) {
@@ -159,6 +161,11 @@ func TestRPCSessionOwnership(t *testing.T) {
 				assertRPCFault(t, result, fault, "SIGNAL_REJECTED", "session not connected")
 			}
 
+			if side.owner == ipc.UI {
+				clipboard := fmt.Sprintf(`{"session_id":%q,"action":"clipboard","text":"hello"}`, sid)
+				denied, fault := callTestRPC(t, side.a, side.owner, "session.control", clipboard)
+				assertRPCFault(t, denied, fault, "SIGNAL_REJECTED", "session is view-only; control action denied")
+			}
 			params := fmt.Sprintf(`{"session_id":%q,%s}`, sid, side.controlArgs)
 			if result, fault := callTestRPC(t, side.a, side.owner, "session.control", params); result != (struct{}{}) || fault != nil {
 				t.Fatalf("owner could not send control: %#v, %v", result, fault)

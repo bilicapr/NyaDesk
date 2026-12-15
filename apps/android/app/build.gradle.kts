@@ -5,8 +5,8 @@ plugins {
 }
 
 // Single source of truth consumed by the Flutter Android application and release script.
-val nyadeskVersionName = "0.3.3"
-val nyadeskVersionCode = 31
+val nyadeskVersionName = "0.3.4"
+val nyadeskVersionCode = 32
 extra["nyadeskVersionName"] = nyadeskVersionName
 extra["nyadeskVersionCode"] = nyadeskVersionCode
 

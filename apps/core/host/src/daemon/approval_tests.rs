@@ -674,3 +674,239 @@ async fn file_send_is_auto_accepted_and_reports_the_saved_name() {
     let _ = worker.await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn control_class_actions_require_effective_control_on_the_host() {
+    let cli = Cli::try_parse_from(["nyadesk-host", "--dry-run-input"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+
+    host.control_message(&mut writer, &offer_event("760", true, false))
+        .await
+        .unwrap();
+    let accept = next_control(&mut reader).await;
+    assert_eq!(accept["method"], "session.accept");
+
+    let active = host.session.as_mut().expect("session active");
+    assert!(active.state.accept_reply(true));
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: false,
+    });
+    assert!(active.state.effective().view);
+    assert!(!active.state.effective().control);
+    let before_fps = active.live_options.borrow().fps;
+    let before_bitrate = active.live_options.borrow().bitrate_bps;
+    let before_screen = active.options.screen;
+
+    // A view-only session must not be able to change video quality, switch
+    // screens, or enumerate monitors even if the peer sends control frames.
+    for action in [
+        json!({"session_id": "760", "action": "quality", "fps": 17, "bitrate_kbps": 900}),
+        json!({"session_id": "760", "action": "screen", "next": true}),
+        json!({"session_id": "760", "action": "screen", "index": 1}),
+        json!({"session_id": "760", "action": "list_monitors"}),
+    ] {
+        host.handle_remote_control(&mut writer, &action)
+            .await
+            .unwrap();
+    }
+    let active = host.session.as_ref().expect("session active");
+    assert_eq!(active.live_options.borrow().fps, before_fps);
+    assert_eq!(active.live_options.borrow().bitrate_bps, before_bitrate);
+    assert_eq!(active.options.fps, before_fps);
+    assert_eq!(active.options.screen, before_screen);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), ipc::read_frame(&mut reader))
+            .await
+            .is_err(),
+        "view-only session must not receive a monitors response"
+    );
+
+    let active = host.session.as_mut().expect("session active");
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(active.state.effective().control);
+    host.handle_remote_control(
+        &mut writer,
+        &json!({"session_id": "760", "action": "quality", "fps": 17, "bitrate_kbps": 900}),
+    )
+    .await
+    .unwrap();
+    let active = host.session.as_ref().expect("session active");
+    assert_eq!(active.live_options.borrow().fps, 17);
+    assert_eq!(active.live_options.borrow().bitrate_bps, 900_000);
+    assert_eq!(active.options.fps, 17);
+
+    host.handle_remote_control(
+        &mut writer,
+        &json!({"session_id": "760", "action": "screen", "next": true}),
+    )
+    .await
+    .unwrap();
+    host.handle_remote_control(
+        &mut writer,
+        &json!({"session_id": "760", "action": "list_monitors"}),
+    )
+    .await
+    .unwrap();
+    let monitors = next_control(&mut reader).await;
+    assert_eq!(monitors["method"], "session.control");
+    assert_eq!(monitors["params"]["action"], "monitors");
+    assert_eq!(monitors["params"]["session_id"], "760");
+    assert_eq!(
+        monitors["params"]["current"],
+        host.session.as_ref().unwrap().options.screen
+    );
+    assert!(monitors["params"]["monitors"].is_array());
+
+    host.teardown().await;
+}
+
+#[tokio::test]
+async fn revoking_control_cancels_the_inflight_transfer_and_frees_the_host() {
+    let cli = Cli::try_parse_from(["nyadesk-host", "--dry-run-input"]).unwrap();
+    let mut host = test_host(&cli);
+    let (mut writer, mut reader) = tokio::io::duplex(64 * 1024);
+
+    host.control_message(&mut writer, &offer_event("710", true, false))
+        .await
+        .unwrap();
+    let accept = next_control(&mut reader).await;
+    assert_eq!(accept["method"], "session.accept");
+    let active = host.session.as_mut().expect("session active");
+    assert!(active.state.accept_reply(true));
+    assert!(active.state.state(RemoteState::Connected));
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(active.state.effective().control);
+
+    let root = file_transfer_root();
+    let (files, mut events, worker) = file_transfer::spawn_in(root.clone());
+    host.files = files;
+    let download_dir = root.join("NyaDesk");
+    let content = b"transfer revoked by a local control downgrade";
+    let sha256 = Sha256::digest(content)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+
+    let file_send = |transfer_id: &str, name: &str| {
+        serde_json::to_vec(&json!({
+            "event": "session.control",
+            "data": {
+                "session_id": "710",
+                "action": "file_send",
+                "transfer_id": transfer_id,
+                "name": name,
+                "size": content.len(),
+                "sha256": sha256,
+            }
+        }))
+        .unwrap()
+    };
+    host.control_message(&mut writer, &file_send("tx-revoke", "revoked.bin"))
+        .await
+        .unwrap();
+    let event = next_file_event(&mut events).await;
+    assert!(
+        matches!(event, file_transfer::Event::Accepted { ref transfer_id, .. } if transfer_id == "tx-revoke")
+    );
+    host.handle_file_event(&mut writer, event).await.unwrap();
+    assert_eq!(next_control(&mut reader).await["params"]["action"], "file_accept");
+
+    // Leave a real .part file on disk before the control permission ends.
+    host.files
+        .send(file_transfer::Command::Data {
+            session: 710,
+            chunk: content[..10].to_vec(),
+        })
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let partial = std::fs::read_dir(&download_dir)
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            })
+            .unwrap_or(false);
+        if partial {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "worker never created a .part file");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Withdraw control while keeping view access. The host must clear its
+    // busy marker immediately and tell the worker to abandon the transfer.
+    let active = host.session.as_mut().expect("session active");
+    active.state.update_permission(Permission {
+        view: true,
+        control: false,
+    });
+    assert!(active.state.effective().view);
+    assert!(!active.state.effective().control);
+    host.cancel_transfer_without_control().await;
+    assert!(host.session.as_ref().unwrap().file_transfer.is_none());
+
+    // Late Data/Eof from the revoked transfer must not resurrect it or emit
+    // an event, and the worker must remove the temporary file.
+    host.files
+        .send(file_transfer::Command::Data {
+            session: 710,
+            chunk: b"late data".to_vec(),
+        })
+        .await;
+    host.files
+        .send(file_transfer::Command::Eof { session: 710 })
+        .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let leftovers = std::fs::read_dir(&download_dir)
+            .map(|dir| {
+                dir.filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+                    .count()
+            })
+            .unwrap_or(0);
+        if leftovers == 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "revoked .part file was not cleaned up");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(100), events.recv()).await.is_err());
+    assert!(!download_dir.join("revoked.bin").exists());
+
+    // The host must be reusable after the revocation rather than stuck busy.
+    let active = host.session.as_mut().expect("session active");
+    active.state.update_permission(Permission {
+        view: true,
+        control: true,
+    });
+    assert!(active.state.effective().control);
+    host.control_message(&mut writer, &file_send("tx-after", "after.bin"))
+        .await
+        .unwrap();
+    assert_eq!(
+        host.session.as_ref().unwrap().file_transfer.as_deref(),
+        Some("tx-after")
+    );
+    let event = next_file_event(&mut events).await;
+    assert!(
+        matches!(event, file_transfer::Event::Accepted { ref transfer_id, .. } if transfer_id == "tx-after")
+    );
+    host.handle_file_event(&mut writer, event).await.unwrap();
+    assert_eq!(next_control(&mut reader).await["params"]["action"], "file_accept");
+
+    host.teardown().await;
+    drop(host);
+    drop(events);
+    let _ = worker.await;
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -313,6 +313,47 @@ void main() {
     },
   );
 
+  testWidgets(
+    'iOS background close without a session id keeps Reconnect reachable',
+    (tester) async {
+      final port = FakeNativePort(platform: 'ios');
+      final app = await start(tester, port);
+      port.publish({
+        'controller': {
+          'sessionId': '42',
+          'state': 'connected',
+          'view': true,
+          'control': false,
+        },
+      });
+      // No video frame yet: the waiting-video notice animates continuously,
+      // so advance it explicitly instead of waiting for all frames to settle.
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(
+        find.byType(RemoteSessionPage, skipOffstage: false),
+        findsOneWidget,
+      );
+      // IOSClient ends the session on background with state=closed and no
+      // session id, but keeps its retry credentials. The remote page must
+      // survive that snapshot so the one-tap Reconnect is still offered.
+      port.publish({
+        'controller': {'sessionId': '', 'state': 'closed'},
+      });
+      await tester.pumpAndSettle();
+      expect(app.sessionEnded, isTrue);
+      expect(
+        find.byType(RemoteSessionPage, skipOffstage: false),
+        findsOneWidget,
+      );
+      final reconnect = find.widgetWithText(FilledButton, 'Reconnect');
+      expect(reconnect, findsOneWidget);
+      await tester.tap(reconnect);
+      await tester.pump();
+      expect(port.calls.where((call) => call.$1 == 'retry'), hasLength(1));
+    },
+  );
+
   testWidgets('Android keeps the current pairing code hidden until revealed', (
     tester,
   ) async {

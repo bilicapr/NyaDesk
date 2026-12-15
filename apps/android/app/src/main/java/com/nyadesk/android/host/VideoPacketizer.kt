@@ -244,13 +244,7 @@ class VideoPacketizer(
         // packet, i.e. every frame paid two full-payload copies plus one throwaway
         // allocation. Here the payload is written exactly once.
         val hasPrefix = hasAnnexBStartCode(nalBytes)
-        val headerIdx = when {
-            hasPrefix && nalBytes.size >= 5 &&
-                nalBytes[0] == 0.toByte() && nalBytes[1] == 0.toByte() &&
-                nalBytes[2] == 0.toByte() && nalBytes[3] == 1.toByte() -> 4
-            hasPrefix -> 3
-            else -> 0
-        }
+        val headerIdx = annexBStartCodeLength(nalBytes)
         val firstByte = if (nalBytes.size > headerIdx) nalBytes[headerIdx].toInt() and 0xFF else -1
 
         val slot = preparePacket(
@@ -283,22 +277,34 @@ class VideoPacketizer(
         }
 
         fun hasAnnexBStartCode(bytes: ByteArray, offset: Int = 0): Boolean {
-            if (bytes.size - offset >= 4 &&
+            return annexBStartCodeLength(bytes, offset) > 0
+        }
+
+        /**
+         * Returns the number of bytes of the Annex-B start code at [offset]: 4 for
+         * `00 00 00 01`, 3 for `00 00 01`, or 0 when the buffer does not begin with a start
+         * code. The 4-byte form must be tested first: `00 00 00 01` does not start with
+         * `00 00 01`, and treating it as a 3-byte prefix would leave a zero as the NAL header.
+         */
+        fun annexBStartCodeLength(bytes: ByteArray, offset: Int = 0): Int {
+            if (offset < 0 || offset >= bytes.size) return 0
+            val available = bytes.size - offset
+            if (available >= 4 &&
                 bytes[offset] == 0.toByte() &&
                 bytes[offset + 1] == 0.toByte() &&
                 bytes[offset + 2] == 0.toByte() &&
                 bytes[offset + 3] == 1.toByte()
             ) {
-                return true
+                return 4
             }
-            if (bytes.size - offset >= 3 &&
+            if (available >= 3 &&
                 bytes[offset] == 0.toByte() &&
                 bytes[offset + 1] == 0.toByte() &&
                 bytes[offset + 2] == 1.toByte()
             ) {
-                return true
+                return 3
             }
-            return false
+            return 0
         }
 
         /**
@@ -314,19 +320,8 @@ class VideoPacketizer(
             hasStartCode: Boolean = hasAnnexBStartCode(annexB),
         ): Boolean {
             if (!hasStartCode) return false
-            val headerIdx = when {
-                annexB.size >= 5 &&
-                    annexB[0] == 0.toByte() &&
-                    annexB[1] == 0.toByte() &&
-                    annexB[2] == 0.toByte() &&
-                    annexB[3] == 1.toByte() -> 4
-                annexB.size >= 4 &&
-                    annexB[0] == 0.toByte() &&
-                    annexB[1] == 0.toByte() &&
-                    annexB[2] == 1.toByte() -> 3
-                else -> return false
-            }
-            if (headerIdx >= annexB.size) return false
+            val headerIdx = annexBStartCodeLength(annexB)
+            if (headerIdx == 0 || headerIdx >= annexB.size) return false
             return startsWithParameterSet(annexB[headerIdx].toInt() and 0xFF, codecId, true)
         }
 

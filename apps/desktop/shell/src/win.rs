@@ -8,7 +8,8 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{
-    FALSE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT,
+    RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -21,6 +22,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Registry::{
     RegGetValueW, HKEY, HKEY_CURRENT_USER, RRF_RT_REG_DWORD,
 };
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -32,13 +34,14 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-    DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, LoadImageW, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsIconic, LoadCursorW, LoadImageW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CREATESTRUCTW,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, IDC_ARROW, IMAGE_ICON,
     LR_DEFAULTCOLOR, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXSMICON, SM_CYSMICON,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RETURNCMD,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
@@ -780,6 +783,8 @@ unsafe fn create_session_window(spec: &str) -> Option<HWND> {
             dart_entrypoint_argc: argument_refs.len() as i32,
             dart_entrypoint_argv: argument_refs.as_ptr(),
             gpu_preference: 0,
+            // 1 = FlutterDesktopEngineUiThreadPolicy::kRunOnPlatformThread
+            // (0 = Default, 2 = RunOnSeparateThread in the embedding header).
             ui_thread_policy: 1,
             accessibility_mode: if std::env::var_os("NYADESK_SHELL_ACCESSIBILITY").is_some() {
                 1
@@ -857,9 +862,61 @@ unsafe fn create_session_window(spec: &str) -> Option<HWND> {
     }
 }
 
+const SHELL_WINDOW_CLASS: &str = "NYADESK_SHELL_WINDOW";
+const SHELL_SINGLE_INSTANCE_MUTEX: &str = "Local\\NyaDesk.Shell.SingleInstance";
+
+/// Creates the per-session mutex that marks the primary shell process. `None`
+/// means another instance already owns it; `Some(handle)` must stay alive for
+/// the lifetime of the process (the OS releases it on exit).
+unsafe fn acquire_single_instance(name: &str) -> std::result::Result<Option<HANDLE>, u32> {
+    let name = wide(name);
+    let handle = unsafe { CreateMutexW(null(), FALSE, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(unsafe { GetLastError() });
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        // This is just another handle to the existing mutex, not ownership of
+        // a new instance; release it before leaving.
+        unsafe { CloseHandle(handle) };
+        return Ok(None);
+    }
+    Ok(Some(handle))
+}
+
+/// Brings the primary window back. The primary may still be registering its
+/// window class, so retry briefly before giving up; activation is best effort.
+unsafe fn activate_existing_shell() {
+    let class_name = wide(SHELL_WINDOW_CLASS);
+    for _ in 0..40 {
+        let hwnd = unsafe { FindWindowW(class_name.as_ptr(), null()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 pub fn run() {
     unsafe {
         trace("run: enter");
+        // One shell per user session: a second process would otherwise create
+        // a second tray icon, a second Flutter engine and a second host daemon.
+        let _single_instance = match acquire_single_instance(SHELL_SINGLE_INSTANCE_MUTEX) {
+            Ok(Some(handle)) => handle,
+            Ok(None) => {
+                trace("run: another shell instance is already running");
+                activate_existing_shell();
+                std::process::exit(0);
+            }
+            Err(code) => {
+                eprintln!("nyadesk: single-instance guard could not be created ({code})");
+                std::process::exit(1);
+            }
+        };
         spawn_stall_watchdog();
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
@@ -879,7 +936,7 @@ pub fn run() {
         let controller_engine = api.controller_engine;
         let next_frame = api.next_frame;
         let controller_redraw = api.controller_redraw;
-        let class_name = wide("NYADESK_SHELL_WINDOW");
+        let class_name = wide(SHELL_WINDOW_CLASS);
         let cursor = LoadCursorW(null_mut(), IDC_ARROW);
         let window_class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
@@ -933,11 +990,12 @@ pub fn run() {
             dart_entrypoint_argc: argument_refs.len() as i32,
             dart_entrypoint_argv: argument_refs.as_ptr(),
             gpu_preference: 0,
-            // `RunOnPlatformThread` (0) puts Dart's event loop on the thread that
-            // owns the message loop, so one slow task in Dart freezes the window
-            // and Windows marks it "not responding". `RunOnSeparateThread` (1)
-            // keeps the two apart: the message loop stays live even when Dart is
-            // busy, which is what a desktop shell needs.
+            // Selection 1 is `RunOnPlatformThread` in flutter_windows.h: the Dart
+            // event loop shares the thread owning the message loop, so a slow
+            // Dart task freezes the window and Windows marks it "not responding".
+            // The enum is 0 = Default, 1 = RunOnPlatformThread, 2 =
+            // RunOnSeparateThread. This value is intentional for now; the old
+            // comment had the labels reversed.
             ui_thread_policy: 1,
             // Screen-reader support stays off unless a diagnostic run asks for
             // it; enabling it publishes the whole widget tree over UIA.
@@ -1091,3 +1149,32 @@ fn unused_hkey_ty(_: HKEY) {}
 
 #[allow(dead_code)]
 const _: WINDOW_EX_STYLE = 0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_instance_mutex_allows_only_one_owner() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let name = format!(
+            "Local\\NyaDesk-shell-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let first = unsafe { acquire_single_instance(&name) }
+            .expect("the first guard must be created")
+            .expect("the first guard must own the name");
+        assert!(
+            unsafe { acquire_single_instance(&name) }
+                .expect("opening the existing mutex must succeed")
+                .is_none(),
+            "a second shell must not acquire the guard"
+        );
+        unsafe { CloseHandle(first) };
+        let again = unsafe { acquire_single_instance(&name) }
+            .expect("the guard must be re-creatable")
+            .expect("the name is free once the owner exits");
+        unsafe { CloseHandle(again) };
+    }
+}

@@ -36,24 +36,34 @@ final class VideoPipeline {
     required this.onFrame,
     required this.onMetrics,
     required this.onError,
+    this.onNeedKey,
     this.decoderFactory = _nativeDecoder,
   });
 
   final void Function(ui.Image image, int decoded, bool hardware) onFrame;
   final void Function(int fps, int bitrateKbps) onMetrics;
   final void Function(Object error) onError;
+
+  /// Asks the host for an IDR frame. Called at startup for the first delta,
+  /// at most once per [_keyRequestInterval], after a recoverable decode
+  /// error, and when the pending queue overflowed. The host also throttles
+  /// force_idr, so a second layer of backpressure is harmless.
+  final void Function()? onNeedKey;
   // Must be isolate-sendable. The decoder itself never crosses an isolate.
   final VideoDecoder Function() decoderFactory;
 
   final _meter = VideoMeter();
   final _clock = Stopwatch();
+  final _keyRequestClock = Stopwatch();
+  static const _keyRequestInterval = Duration(seconds: 1);
   Timer? _timer;
   final _pending = Queue<VideoFrame>();
   final _stopped = Completer<void>();
   SendPort? _commands;
   bool _busy = false;
   bool _disposed = false;
-  bool _needKey = false;
+  // A mid-stream attach starts on a delta frame: ask for an IDR immediately.
+  bool _needKey = true;
   int _generation = 0;
 
   void add(Uint8List payload) {
@@ -77,11 +87,32 @@ final class VideoPipeline {
       _needKey = false;
       _pending.clear();
     } else if (_needKey || _pending.length >= 4) {
-      _needKey = true;
+      _requestKeyframe();
       return;
     }
     _pending.add(frame);
     _pump();
+  }
+
+  /// Marks the stream as waiting for a random access point and asks the host
+  /// for an IDR, throttled so a burst of deltas produces a single request per
+  /// interval. With [dropPending] it also discards queued frames whose
+  /// reference chain is already broken.
+  void _requestKeyframe({bool dropPending = false}) {
+    if (_disposed) return;
+    // On queue overflow the queued prefix is still contiguous behind the
+    // frame being decoded, so it is kept and drained; only a broken reference
+    // chain (decode error) makes those frames useless.
+    if (dropPending) _pending.clear();
+    _needKey = true;
+    if (_keyRequestClock.isRunning &&
+        _keyRequestClock.elapsed < _keyRequestInterval) {
+      return;
+    }
+    _keyRequestClock
+      ..reset()
+      ..start();
+    onNeedKey?.call();
   }
 
   void markPresented() {
@@ -152,9 +183,17 @@ final class VideoPipeline {
   }
 
   Future<void> _consume(_Result result) async {
-    final (generation, pixels) = result;
+    final (generation, pixels, status) = result;
     try {
-      if (generation != _generation || pixels == null) return;
+      if (generation != _generation) return;
+      if (status == DecodeStatus.needKey || status == DecodeStatus.error) {
+        // rc 2 (missing reference/corruption) or a decoder error: the
+        // reference chain is broken, so retain the decoder but drop deltas
+        // until a keyframe arrives and ask the host to send one now.
+        _requestKeyframe(dropPending: true);
+        return;
+      }
+      if (pixels == null) return;
       final (data, width, height, decoded, hardware) = pixels;
       final image = await _makeImage(
         data.materialize().asUint8List(),
@@ -181,6 +220,7 @@ final class VideoPipeline {
       _disposed = true;
       _pending.clear();
       _clock.stop();
+      _keyRequestClock.stop();
       if (_timer == null) _stopped.complete();
       _timer?.cancel();
       _commands?.send(null);
@@ -191,7 +231,7 @@ final class VideoPipeline {
 
 typedef _Request = (int, bool, TransferableTypedData);
 typedef _Pixels = (TransferableTypedData, int, int, int, bool);
-typedef _Result = (int, _Pixels?);
+typedef _Result = (int, _Pixels?, DecodeStatus);
 
 VideoDecoder _nativeDecoder() => NyadeskCore.instance.createDecoder();
 
@@ -216,7 +256,7 @@ Future<void> _worker((SendPort, VideoDecoder Function()) args) async {
               decoder.frames,
               decoder.isHardware,
             );
-      reply.send((generation, pixels));
+      reply.send((generation, pixels, decoder.lastStatus));
     }
   } catch (error) {
     reply.send(error.toString());

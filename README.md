@@ -58,7 +58,7 @@ sudo apt install './nyadesk_<版本>_amd64.deb'
 
 ### 安装 Windows 客户端
 
-Windows 便携版需完整解压，`bin/`、Qt 插件目录与同目录 DLL 都要保留，不要只复制 `nyadesk.exe`。正常启动时主程序会自动拉起本机的 `nyadesk-net.exe` 与 `nyadesk-host.exe`。防火墙询问 `nyadesk-net.exe` 时按所在网络策略放行需要的 UDP，不必关闭防火墙。
+Windows 便携版需完整解压，`bin/`、`data/`、`flutter_windows.dll`、`nyadesk_core.dll`、`D3Dcompiler_47.dll` 与同目录的其他 DLL（MSVC 运行库、FFmpeg）都要保留，不要只复制 `nyadesk.exe`。正常启动时主程序会自动拉起本机的 `nyadesk-net.exe` 与 `nyadesk-host.exe`。防火墙询问 `nyadesk-net.exe` 时按所在网络策略放行需要的 UDP，不必关闭防火墙。
 
 ## 第一次远程协助
 
@@ -106,7 +106,7 @@ npm test                      # tsc --noEmit
 npm run verify                # 端到端验证（需先启动 dev）
 ```
 
-单独跑 `npm run verify` 时可用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify` 启动测试实例，使用独立测试数据并缩短配对码过期时间。
+单独跑 `npm run verify` 时可用 `npm run dev -- --var PAIRING_TTL_MS:1000 --persist-to .data/verify` 启动测试实例，使用独立测试数据并缩短配对码过期时间。验证套件末尾会故意耗尽未认证注册的全局预算（600 次/分钟），所以每次请用全新的 `--persist-to` 目录（或等一分钟让计数窗口滑过）再重跑；本地直连会被 `wrangler dev` 记为 `127.0.0.1`，测试里的普通请求会自带合成的基准测试地址来模拟不同客户端来源。
 
 ### 方式三：手动 wrangler 部署
 
@@ -129,7 +129,16 @@ curl http://127.0.0.1:12827/v1/health
 
 设备注册、令牌与 Durable Objects 的 SQLite 状态都在 `apps/server/data`（实际根是 `./data/v3`）。`docker compose down` 不会删它，手动删除才会清空。备份前先 `docker compose stop signal`，再连同 `-wal`/`-shm` 整个目录一起拷，运行中直接拷是 WAL 活动库，可能拿到不一致快照。
 
-按来源地址的配额（30 次/分钟）默认关闭：没有反代覆盖时客户端可以自带 `CF-Connecting-IP` 头，信任它等于放弃限额。由反代覆盖该头的部署需显式声明 `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP`，并让反代写入真实客户端 IP（Nginx：`proxy_set_header CF-Connecting-IP $remote_addr;`；Caddy：`header_up CF-Connecting-IP {remote_host}`）。不设时配对请求只受按设备的限额（10 次/分钟）约束。
+按来源地址限流默认开启：两处 `wrangler.jsonc` 的 `vars.TRUSTED_CLIENT_IP_HEADER` 都是 `CF-Connecting-IP`。Cloudflare 生产边缘会覆盖这个头，那里它是可信的真实客户端地址；**只有 Cloudflare 边缘、或自己会覆盖它的反向代理，才能信任这个头**。Docker 自托管默认 `TRUSTED_CLIENT_IP_HEADER=none`，不信任任何地址头（直连客户端可以伪造），此时只剩按设备/全局的限额；由 Caddy/Nginx 反代覆盖该头的部署才可设置 `TRUSTED_CLIENT_IP_HEADER=CF-Connecting-IP`，并让反代写入真实客户端 IP（Nginx：`proxy_set_header CF-Connecting-IP $remote_addr;`；Caddy：`header_up CF-Connecting-IP {remote_host}`）。`wrangler dev` 会把请求自带的同名头原样透传，本地直连则自动填 `127.0.0.1`，所以本地 dev 仅供测试，不能直接暴露到公网。可信头为 `none`、名字非法或未配置时，按来源的配额自动关闭。
+
+限流一览（除了退避惩罚，均为 60 秒滑动窗口，超限返回 429 `RATE_LIMITED`）：
+
+- 配对创建/查询：按设备 10 次、按来源 30 次；猜码或已消费/过期的码还会计入失败惩罚——设备连续 8 次或来源连续 20 次失败后，从 1 秒起倍增、上限 5 分钟，成功一次清零设备计数。
+- 设备注册 `begin`/`complete`：按来源各 20 次，另有未认证全局 600 次/分钟预算；`complete` 连续失败 10 次后按来源退避。
+- 信令中继：每设备 30 次入房/分钟、最多同时保留 16 个活跃房间；每个房间最多 2 个端点，房满返回 429 `RATE_LIMITED`。
+- 设备 WebSocket：信令发送与接收各 300 条/分钟，超限只回错误不关连接；信令大小仍受 64 KiB 帧上限约束（offer/answer 最多 32 个 candidate，会话 ID/指纹/原因等字段有长度上限）；未知帧类型直接丢弃，不再写 KV；presence 每分钟最多新增 64 个订阅，表满 32 时淘汰最早过期项，并向被淘汰的一方补发 `peer_online:false`。
+
+6 位配对码的格式与既有客户端流程保持不变（生成码仍由 shard 随机分配，自定义码续期也计入配额）。按来源限流依赖上面的可信地址头：若攻击者能从大量不同地址发起请求，只能靠全局预算和设备侧退避兜底，这属于残余风险。
 
 健康检查只探 `/v1/health`（进程存活），不校验 DO 存储；存储只读或损坏时它仍可能报 healthy，排查时请直接打一次注册/配对接口。
 
@@ -201,7 +210,7 @@ apps/
 
 | 依赖 | 要求 |
 | --- | --- |
-| Flutter | 3.35+（Dart 3.9+），先 `flutter config --enable-windows-desktop --enable-linux-desktop --enable-macos-desktop` |
+| Flutter | 3.44+（Dart 3.12.2+，以 `apps/nyadesk_ui/pubspec.yaml` 的 `environment` 为准），先 `flutter config --enable-windows-desktop --enable-linux-desktop --enable-macos-desktop` |
 | 平台工具链 | Windows：Visual Studio 2022 的「使用 C++ 的桌面开发」；Linux：`clang` `cmake` `ninja-build` `pkg-config` `libgtk-3-dev` `libblkid-dev` `liblzma-dev`；macOS：Xcode 命令行工具与 CocoaPods |
 | Rust | stable 工具链（`x86_64-pc-windows-msvc` / `x86_64-unknown-linux-gnu` / `aarch64-apple-darwin`） |
 | Go | 与 `apps/network/go.mod` 匹配的版本 |
@@ -278,22 +287,25 @@ flutter build ios --debug --no-codesign --no-pub # 未签名真机构建
 
 ## 测试与打包
 
-在 `apps/desktop/` 下运行：
+在 `apps/desktop/` 下运行（Git Bash；`cargo`、`go`、`flutter` 在 `PATH` 中）：
 
 | 命令 | 用途 |
 | --- | --- |
-| `make test` | 运行 Rust 工作区和 Go 模块的测试。 |
-| `make e2e` | 本机启动 Worker、两个网络进程和一个被控进程，验证配对、连接协商、QUIC 和视频帧接收。 |
-| `make e2e-ui` | 用 Qt 客户端发起连接，保存主窗口与远程窗口截图；先执行 `make deploy`。 |
-| `make e2e-input` | 验证输入事件能到达被控端（被控进程只记录，不注入本机）。 |
-| `make dist` | Windows 构建安装版和便携版；Ubuntu 24.04 构建 `.deb`。 |
+| `make test` | 依次运行 `cargo test --workspace`（`apps/core`）、`go test ./...`（`apps/network`）、`flutter test`（`apps/nyadesk_ui`）与 `npm test`（`apps/server` 的 `tsc --noEmit`）；也可用 `make test-core` / `test-network` / `test-ui` / `test-server` 单跑。 |
+| `make dist` | Windows **Release**：`cargo build --locked --release -p nyadesk-core -p nyadesk-host` 与 Rust 壳 `shell/`、`go build -trimpath -ldflags "-s -w"` 生成 `nyadesk-net.exe`、`flutter build windows --release`，再由 `scripts/dist.sh` 打 ZIP、`scripts/make-installer.sh` 打安装器。 |
+| `make e2e` | 本机启动 Worker、两个网络进程和一个被控进程，用 `net-cli` 验证配对、连接协商、QUIC 与视频帧接收（`scripts/e2e-local.sh`）。 |
+| `make e2e-input` | 同上并加 `--dry-run-input` / `--input-test`，只验证输入事件到达被控端（被控进程只记录，不注入本机）。 |
+| `make linux` / `make macos` | 调用 `scripts/dist-linux.sh` / `scripts/dist-macos.sh`，脚本自建全部产物（见下文）。 |
+| `make installer` | 只运行 `scripts/make-installer.sh`（需要已有 `dist/NyaDesk`）。 |
+| `make server-dev` | 在 `apps/server` 运行 `npm run dev`（wrangler，端口 8787）。 |
 
-运行 `make e2e*` 前，先在 `apps/server/` 执行 `npm ci`，退出占用 `8787` 的本地开发服务，并保持 Windows 图形会话登录且解锁。测试日志和截图写入 `logs/e2e/`。
+`scripts/e2e-local.sh` 里旧的 `E2E_UI=1` 分支（Qt 客户端截图）已随 Qt 客户端一起删除，现在传入会直接报错退出；UI 回归请用 `flutter test` 与 Flutter 应用实机检查。历史说明：e2e 的两个入口本轮未复验，运行前需在 `apps/server/` 执行 `npm ci`，退出占用 `8787` 的本地开发服务，并保持 Windows 图形会话登录且解锁；测试日志写入 `logs/e2e/`。运行 `make test` 前请确认 `PATH` 上有 Rust、Go、Flutter 与 Node。
 
 | 产物 | 内容 |
 | --- | --- |
-| `dist/NyaDesk-Setup-<版本>.exe` | Inno Setup 离线安装包。 |
+| `dist/NyaDesk-Setup-<版本>.exe` | Inno Setup 离线安装包（Windows x64）。 |
 | `dist/NyaDesk-win64-<版本>.zip` | Windows x64 便携包。 |
+| `dist/NyaDesk-<版本>-macos-<arch>.dmg` / `.zip` | macOS 包（由 `dist-macos.sh` / Mac 构建机产出）。 |
 | `dist/nyadesk_<版本>_amd64.deb` | Ubuntu 24.04 x64 安装包。 |
 
 ### 一条命令打全平台（推荐）
@@ -302,7 +314,6 @@ flutter build ios --debug --no-codesign --no-pub # 未签名真机构建
 
 ```powershell
 # 全平台（Windows 本机 + WSL 里的 Ubuntu 包 + Mac 构建机上的 macOS 包 + Android APK）
-$env:MAC_PASS = '<Mac 构建机密码>'
 pwsh apps/desktop/scripts/release-all.ps1
 
 # 只打其中几个 / 只看计划
@@ -317,29 +328,25 @@ pwsh apps/desktop/scripts/release-all.ps1 -Publish
 
 | 平台 | 入口 | 依赖与跳过条件 |
 | --- | --- | --- |
-| Windows | 脚本内联：go + cargo + cmake(MSVC) + windeployqt → `dist.sh` → `make-installer.sh` | 需要 `QTDIR`（或 `-QtDir`）、Git Bash、Inno Setup |
+| Windows | 脚本内联：`go`（`apps/network`）→ `cargo`（`apps/core` 的 core/host）→ `cargo`（`apps/desktop/shell` 的 `nyadesk.exe`）→ `flutter build windows --release` → `dist.sh` → `make-installer.sh` | 需要 `go`、`cargo`、Flutter（`-FlutterPath`，默认 `C:\flutter\bin\flutter.bat`）、Git Bash、Inno Setup 6（`ISCC.exe` 在 `PATH` 或默认安装目录）。不再需要 `QTDIR`/`-QtDir`/CMake/`windeployqt`。 |
 | Ubuntu 24.04 x64 | `scripts/build-linux-wsl.sh`（在 WSL 里跑） | 需要名为 `Debian-13` 的 WSL 发行版（`-WslDistro` 可改），能应答 `wsl -- true`；缺的 apt 包会自动装 |
-| macOS x86_64 | `scripts/build-macos-remote.py` | 需要 `MAC_PASS`，且 `MAC_HOST`（默认 `192.168.31.234`）的 22 端口可连；连不上按「跳过」处理 |
-| Android | `scripts/build-go-net.ps1` + `package-debug.ps1` | 需要 Flutter（`-FlutterPath`） |
+| macOS `<arch>` | `scripts/build-macos-remote.py` | 需要 `python`（含 `paramiko`）与 SSH **密钥** 认证：`--identity`/`MAC_IDENTITY`（默认 `~/.ssh/id_ed25519`、`id_ecdsa`、`id_rsa`，否则用 ssh-agent；口令只由 ssh-agent 或 `MAC_KEY_PASSPHRASE` 提供）。主机密钥必须已在 `~/.ssh/known_hosts`（或 `--known-hosts`/`MAC_KNOWN_HOSTS`）；首次连接用 `MAC_HOST_FINGERPRINT=SHA256:...` 显式钉住。不再读取 `MAC_PASS`。`MAC_HOST` 默认 `192.168.31.234`；不可达、主机密钥不可信或登录被拒按「跳过」处理，产物按 `uname -m` 命名，下载后本地比对远端 SHA-256 才落盘 |
+| Android | `scripts/build-go-net.ps1` + `package-debug.ps1` | 需要 Flutter（`-FlutterPath`）、JDK、Android SDK |
 
-脚本按 `CMakeLists.txt` 里的版本号归档产物，写到 `dist/BUILD-REPORT-<版本>.txt`（含每个包的字节数与 SHA-256）。退出码：`0` 全部成功，`1` 有失败，`2` 全部被跳过。`-Publish` 调用的 `scripts/publish-release.ps1` 先建草稿、逐个上传并复核，全部 `uploaded` 后才发布，只附加本轮真实产出的文件。
+脚本按 `apps/desktop/VERSION` 里的版本号（当前 `0.3.4`）归档产物，写到 `dist/BUILD-REPORT-<版本>.txt`（含每个包的字节数与 SHA-256）。退出码：`0` 全部成功，`1` 有失败，`2` 全部被跳过。`-Publish` 调用的 `scripts/publish-release.ps1` 先建草稿、逐个上传并复核，全部 `uploaded` 后才发布，只附加本轮真实产出的文件。
 
 ### 为非开发机打包 Release 版
 
-`make dist CONFIG=Release` 不会调整所有步骤：它仍把两个守护进程放在 `target/debug/`，并以 `--debug` 部署 Qt。面向非开发机分发时显式构建 Release 产物（在 `apps/desktop/` 下）：
+`make dist` 现在本身就是 Release 流程：Rust（core/host 与壳）用 `--release`，Go 用 `-trimpath -ldflags "-s -w"`，Flutter 用 `flutter build windows --release`，`dist.sh` 从 `apps/nyadesk_ui/build/windows/x64/runner/Release` 取引擎并按 `CONFIG=Release` 打包，`make-installer.sh` 生成安装器。不再需要 `CONFIG=Release` 覆盖、`windeployqt` 或手工补 `target/release`。直接运行：
 
 ```bash
-make ui CONFIG=Release
-cargo build --release -p nyadesk-host
-(cd net && go build -o ../target/release/nyadesk-net.exe ./cmd/nyadesk-net)
-"$(cygpath -u "$QTDIR")/bin/windeployqt.exe" --release --no-translations ./build/ui/Release/nyadesk.exe
-CONFIG=Release bash scripts/dist.sh
-bash scripts/make-installer.sh
+cd apps/desktop
+make dist
 ```
 
 ### 打包 Ubuntu 24.04 x64 安装版
 
-在 Ubuntu 24.04 x64 上安装源码构建依赖及 `dpkg-dev`、`file`，使用发行版 Qt 6，在 `apps/desktop/` 下运行 `make dist` 或 `bash scripts/dist-linux.sh`。脚本构建 Release 程序、运行本地 IPC 测试并生成 `dist/nyadesk_<版本>_amd64.deb`。GitHub Actions 的 Unix desktop 工作流也会生成并验证此安装包。
+在 Ubuntu 24.04 x64 上准备 Flutter Linux 桌面构建依赖（`clang` `cmake` `ninja-build` `pkg-config` `libgtk-3-dev` `libblkid-dev` `liblzma-dev`）、Rust、Go 与 `dpkg-dev`、`file`，在 `apps/desktop/` 下运行 `bash scripts/dist-linux.sh`（不再需要 Qt 6 或 `make dist`）。脚本构建 Release 程序、组装 Flutter bundle 与 Go/Rust 进程并由 `dpkg-shlibdeps` 计算依赖，生成 `dist/nyadesk_<版本>_amd64.deb`。GitHub Actions 的 Unix desktop 工作流也会生成并验证此安装包。
 
 ## 常见问题
 
@@ -350,7 +357,7 @@ bash scripts/make-installer.sh
 | 提示配对码无效或已过期 | 请被控端确认当前验证码，必要时点 **立即刷新**。若控制端在 **收藏设备** 保存过验证码，也要更新或清除旧值。 |
 | 连接成功但不能操作 | 先确认被控端没有选择 **仅观看**。Windows 锁屏、UAC 安全桌面和权限更高的程序可能限制采集或输入；客户端运行在登录后的图形会话中，不是系统服务。 |
 | 黑屏、卡顿或画质不稳定 | 保持被控端桌面解锁，尝试切回 H.264 并降低分辨率、帧率或码率。在远程窗口查看延迟、解码帧率和 **调试** 日志。 |
-| 本地守护进程未连接或提示缺少 DLL | 便携版应完整解压；源码构建确认已生成 `target/debug/nyadesk-net.exe` 并执行 `make deploy`，同时检查 `FFMPEG_DIR` 和 `PATH`。非开发机应使用 Release 构建。 |
+| 本地守护进程未连接或提示缺少 DLL | 便携版应完整解压；源码构建请在 `apps/desktop/` 执行 `make dist`（或至少构建 `apps/desktop/shell` 的 `nyadesk.exe`、`apps/core` 的 `nyadesk-host.exe` 与 `apps/network` 的 `nyadesk-net.exe`，把两个 exe 放到 `nyadesk.exe` 同目录或 `NYADESK_BIN_DIR` 指定的目录），并检查 `FFMPEG_DIR` 和 `PATH`。非开发机应使用 Release 构建。 |
 
 ### 配置和日志位置
 

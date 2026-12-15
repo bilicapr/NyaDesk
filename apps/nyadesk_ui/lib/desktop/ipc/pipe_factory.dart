@@ -8,7 +8,9 @@ import 'pipe_unix.dart';
 /// connections. The Windows probe uses the named-pipe API, the Unix probe
 /// dials the runtime socket; both answer the same question.
 Future<bool> daemonChannelListening(String profile) {
-  if (Platform.isWindows) return Future<bool>.value(daemonPipeListening(profile));
+  if (Platform.isWindows) {
+    return Future<bool>.value(daemonPipeListening(profile));
+  }
   return _unixListening(unixDaemonSocketPath(profile));
 }
 
@@ -31,4 +33,12 @@ Future<bool> _unixListening(String path) async {
 Future<DaemonPipeApi> connectDaemonPipe(String profile) {
   if (Platform.isWindows) return DaemonPipe.connect(profile);
   return UnixDaemonPipe.connect(profile);
+}
+
+/// Opens the daemon media channel for [profile]. The daemon only broadcasts
+/// Video/Audio/File frames on this second connection; the control pipe never
+/// carries them (see apps/network/internal/ipc/router.go).
+Future<DaemonPipeApi> connectDaemonMediaPipe(String profile) {
+  if (Platform.isWindows) return DaemonPipe.connect(profile, media: true);
+  return UnixDaemonPipe.connect(profile, media: true);
 }

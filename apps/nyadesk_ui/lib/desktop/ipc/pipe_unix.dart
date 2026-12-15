@@ -16,13 +16,29 @@ const int maxSocketPathBytes = 103;
 String unixDaemonSocketPath(String profile) {
   final runtime = Platform.environment['XDG_RUNTIME_DIR'];
   if (runtime != null && _usableRuntimeDir(runtime)) {
-    final media = '$runtime/nyadesk/$profile/net-media.sock';
-    if (media.length <= maxSocketPathBytes) {
+    if (_fitsRuntime(runtime, profile)) {
       return '$runtime/nyadesk/$profile/net.sock';
     }
   }
   return '/tmp/nyadesk-${_effectiveUid()}/$profile/net.sock';
 }
+
+/// Resolves the media socket for [profile] with the same rules as the daemon:
+/// the XDG path is only used when the longer media socket name still fits.
+String unixDaemonMediaSocketPath(String profile) {
+  final runtime = Platform.environment['XDG_RUNTIME_DIR'];
+  if (runtime != null && _usableRuntimeDir(runtime)) {
+    if (_fitsRuntime(runtime, profile)) {
+      return '$runtime/nyadesk/$profile/net-media.sock';
+    }
+  }
+  return '/tmp/nyadesk-${_effectiveUid()}/$profile/net-media.sock';
+}
+
+/// Both sockets share the XDG directory, so the media name decides whether it
+/// fits in `sun_path`; the Go daemon uses exactly the same test.
+bool _fitsRuntime(String runtime, String profile) =>
+    '$runtime/nyadesk/$profile/net-media.sock'.length <= maxSocketPathBytes;
 
 bool _usableRuntimeDir(String runtime) {
   if (!runtime.startsWith('/') || runtime.contains('/../') || runtime == '/') {
@@ -74,8 +90,13 @@ final class UnixDaemonPipe implements DaemonPipeApi {
     String profile, {
     Duration timeout = const Duration(seconds: 15),
     String? pathOverride,
+    bool media = false,
   }) async {
-    final path = pathOverride ?? unixDaemonSocketPath(profile);
+    final path =
+        pathOverride ??
+        (media
+            ? unixDaemonMediaSocketPath(profile)
+            : unixDaemonSocketPath(profile));
     final deadline = DateTime.now().add(timeout);
     Object? lastError;
     while (DateTime.now().isBefore(deadline)) {
@@ -100,7 +121,8 @@ final class UnixDaemonPipe implements DaemonPipeApi {
   final String path;
 
   late final StreamSubscription<Uint8List> _subscription;
-  final StreamController<IpcFrame> _frames = StreamController<IpcFrame>.broadcast();
+  final StreamController<IpcFrame> _frames =
+      StreamController<IpcFrame>.broadcast();
   final StreamController<Object> _errors = StreamController<Object>.broadcast();
   final List<int> _pending = <int>[];
   bool _closed = false;
@@ -110,6 +132,11 @@ final class UnixDaemonPipe implements DaemonPipeApi {
 
   @override
   Stream<Object> get errors => _errors.stream;
+
+  /// Unix sockets carry no kernel-attested peer image; the private runtime
+  /// directory is the trust boundary here.
+  @override
+  PipeServerIdentity? get serverIdentity => null;
 
   @override
   Future<void> send(int kind, List<int> payload) async {
@@ -139,7 +166,8 @@ final class UnixDaemonPipe implements DaemonPipeApi {
       if (_pending.length < IpcLimits.headerSize) return;
       // Wire format: u32 little-endian length (kind byte included), u8 kind,
       // then the payload — the same layout the Go FrameReader uses.
-      final length = _pending[0] |
+      final length =
+          _pending[0] |
           (_pending[1] << 8) |
           (_pending[2] << 16) |
           (_pending[3] << 24);

@@ -11,6 +11,15 @@ import { bearerJsonRoute, jsonRoute } from "./route";
 
 export const beginRegistration = jsonRoute(async ({ request, env, body }) => {
   const ip = trustedClientIp(request, env);
+  // Registration is unauthenticated: every request spends the shared global
+  // budget and, when the deployment vouches for an address header, that
+  // address's per-step budget before any device storage is touched.
+  const rate = env.PAIRING_DO.getByName("rate");
+  const guard = await rate.guardRegistration("begin", ip);
+  if (!guard.ok) {
+    auditLog("register_begin", "fail", { ip, reason: guard.error.code });
+    return respond(guard);
+  }
   const { device_id } = body;
   const claimed = typeof device_id === "string" ? device_id : undefined;
   if (!isDeviceId(device_id)) {
@@ -29,12 +38,23 @@ export const beginRegistration = jsonRoute(async ({ request, env, body }) => {
     return respond(fail("AUTH_FAILED", "Public key does not match device ID", 400));
   }
   const result = await env.DEVICE_DO.getByName(device_id).begin(device_id, body.pubkey_b64);
-  if (!result.ok) auditLog("register_begin", "fail", { device: device_id, ip, reason: result.error.code });
+  if (!result.ok) {
+    auditLog("register_begin", "fail", { device: device_id, ip, reason: result.error.code });
+    // A capacity refusal is ours, not the caller's fault; only rejected
+    // attempts feed the address backoff.
+    if (result.error.code !== "RATE_LIMITED") await rate.registrationFailed(ip);
+  }
   return respond(result);
 });
 
 export const completeRegistration = jsonRoute(async ({ request, env, body }) => {
   const ip = trustedClientIp(request, env);
+  const rate = env.PAIRING_DO.getByName("rate");
+  const guard = await rate.guardRegistration("complete", ip);
+  if (!guard.ok) {
+    auditLog("register_complete", "fail", { ip, reason: guard.error.code });
+    return respond(guard);
+  }
   const { device_id, challenge_b64, signature_b64, name, platform } = body;
   const claimed = typeof device_id === "string" ? device_id : undefined;
   if (!isDeviceId(device_id)) {
@@ -49,7 +69,10 @@ export const completeRegistration = jsonRoute(async ({ request, env, body }) => 
     return respond(fail("AUTH_FAILED", "Invalid registration response", 400));
   }
   const result = await env.DEVICE_DO.getByName(device_id).complete(device_id, body);
-  if (!result.ok) auditLog("register_complete", "fail", { device: device_id, ip, reason: result.error.code });
+  if (!result.ok) {
+    auditLog("register_complete", "fail", { device: device_id, ip, reason: result.error.code });
+    await rate.registrationFailed(ip);
+  }
   return respond(result);
 });
 

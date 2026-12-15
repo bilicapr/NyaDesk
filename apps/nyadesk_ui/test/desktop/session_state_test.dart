@@ -44,7 +44,7 @@ class _Daemon {
 }
 
 void main() {
-  testWidgets('polls signaling independently of IPC and keeps local flags', (
+  testWidgets('polls signaling independently of IPC and keeps daemon values', (
     tester,
   ) async {
     final daemon = _Daemon();
@@ -52,15 +52,17 @@ void main() {
     await controller.start();
     expect(controller.online, isTrue);
     expect(controller.serverConnected, isFalse);
-    controller.setLocalFlag('allow_connections', true);
+    // F-11: allow_connections is owned by the daemon's device.info now; the
+    // UI no longer overlays a local value on top of it.
+    expect(controller.deviceInfo['allow_connections'], isFalse);
     daemon.signal = true;
     await tester.pump(const Duration(seconds: 5));
     expect(controller.serverConnected, isTrue);
-    expect(controller.deviceInfo['allow_connections'], isTrue);
+    expect(controller.deviceInfo['allow_connections'], isFalse);
     daemon.signal = false;
     await controller.refresh();
     expect(controller.serverConnected, isFalse);
-    expect(controller.deviceInfo['allow_connections'], isTrue);
+    expect(controller.deviceInfo['allow_connections'], isFalse);
     controller.dispose();
     await tester.pump(const Duration(seconds: 10));
     expect(daemon.reads, 3);

@@ -117,6 +117,7 @@ type Policy struct {
 	UIOnline                bool
 	HostUnavailable         bool // desktop daemon has no local host to handle an incoming offer
 	RequireDesktopAuth      bool // this host must wait for app and native desktop consent
+	DisallowIncoming        bool // settings allow_connections is off: reject new offers
 	RelayEnabled            bool
 	RelayURL                string
 }
@@ -177,6 +178,9 @@ func (m *Manager) handleSignal(s Signaler, from string, number uint64, p signal.
 		}
 		if policy.HostUnavailable {
 			return "对方的被控端未运行，无法接收远程协助"
+		}
+		if policy.DisallowIncoming {
+			return "对方已关闭允许远程协助"
 		}
 		if !device.ValidFingerprint(p.CertFingerprint) {
 			m.log.Warn("offer rejected", "session_id", p.SessionID, "peer", from,

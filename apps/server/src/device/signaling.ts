@@ -33,25 +33,40 @@ function isSignalMessage(value: unknown): value is SignalMessage {
 }
 
 function isCandidate(value: unknown): boolean {
-  return isObject(value) && typeof value.addr === "string" && value.addr.length > 0 &&
+  return isObject(value) && typeof value.addr === "string" && value.addr.length > 0 && value.addr.length <= MAX_CANDIDATE_ADDR &&
     (value.family === "ipv4" || value.family === "ipv6") &&
     (value.type === "srflx" || value.type === "host");
 }
 
+const MAX_CANDIDATES = 32;
+const MAX_CANDIDATE_ADDR = 64;
+const MAX_SESSION_ID_LENGTH = 128;
+const MAX_REASON_LENGTH = 256;
+const MAX_FINGERPRINT_LENGTH = 128;
+
+function isShortString(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length <= max;
+}
+
 export function isSignalPayload(value: unknown): value is JsonObject {
-  if (!isObject(value) || typeof value.session_id !== "string" || value.session_id.length === 0) return false;
+  // Field-level bounds keep every payload shape cheap to validate and forward:
+  // a session ID is a short token, a fingerprint is hex, a rejection reason is
+  // a short sentence. The 64 KiB frame cap still bounds all other fields.
+  if (!isObject(value) || !isShortString(value.session_id, MAX_SESSION_ID_LENGTH) || value.session_id.length === 0 ||
+      /\s/.test(value.session_id)) return false;
   switch (value.kind) {
     case "offer":
     case "answer":
-      return Array.isArray(value.candidates) && value.candidates.every(isCandidate) &&
-        typeof value.cert_fingerprint === "string" &&
+      return Array.isArray(value.candidates) && value.candidates.length <= MAX_CANDIDATES &&
+        value.candidates.every(isCandidate) &&
+        isShortString(value.cert_fingerprint, MAX_FINGERPRINT_LENGTH) &&
         (value.kind === "answer" || typeof value.password_required === "boolean");
     case "candidate":
       return isCandidate(value.candidate);
     case "relay":
       return true;
     case "reject":
-      return typeof value.reason === "string";
+      return isShortString(value.reason, MAX_REASON_LENGTH);
     default:
       return false;
   }

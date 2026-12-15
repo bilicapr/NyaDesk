@@ -1,8 +1,12 @@
 # Build every NyaDesk package from one command.
 #
-# Windows is assembled here; Ubuntu, macOS and Android are delegated to their own
-# builders and skipped with a stated reason when the build host is unreachable, so
-# a release run never stalls on a machine that is off or on another network.
+# Windows is assembled here from the real toolchain: Go (apps/network), Rust
+# (apps/core workspace + apps/desktop/shell) and Flutter (apps/nyadesk_ui -> the
+# Rust shell is installed by the Flutter Windows build), then dist.sh packs the
+# ZIP and make-installer.sh builds the Inno Setup installer. Ubuntu, macOS and
+# Android are delegated to their own builders and skipped with a stated reason
+# when the build host is unreachable, so a release run never stalls on a machine
+# that is off or on another network.
 #
 #   pwsh apps/desktop/scripts/release-all.ps1                  # everything reachable
 #   pwsh apps/desktop/scripts/release-all.ps1 -Targets windows,android
@@ -26,7 +30,6 @@ param(
     [string]$MacProxy = '',
     [string]$HttpProxy = '',
     [string]$FlutterPath = 'C:\flutter\bin\flutter.bat',
-    [string]$QtDir = '',
     [string]$JdkDir = '',
     [switch]$NoBump,
     [switch]$SkipTests,
@@ -98,17 +101,14 @@ Write-Host "NyaDesk $version -> $distDir`n" -ForegroundColor Cyan
 # ---------------------------------------------------------------- windows
 function Test-WindowsBuildable {
     $missing = @()
-    foreach ($tool in 'go', 'cargo', 'cmake') {
+    foreach ($tool in 'go', 'cargo') {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { $missing += $tool }
     }
-    if (-not $script:QtDir) {
-        $script:QtDir = if ($env:QTDIR) { $env:QTDIR } elseif ($env:QT_PREFIX) { $env:QT_PREFIX } else {
-            (Get-ItemProperty 'HKCU:\Environment' -ErrorAction SilentlyContinue).QTDIR
-        }
+    if (-not (Test-Path -LiteralPath $FlutterPath)) {
+        $missing += "Flutter (pass -FlutterPath, currently $FlutterPath)"
     }
-    if (-not $script:QtDir -or -not (Test-Path -LiteralPath (Join-Path $script:QtDir 'bin\windeployqt.exe'))) {
-        $missing += 'Qt kit (pass -QtDir or set QTDIR)'
-    }
+    if (-not (Get-Command bash -ErrorAction SilentlyContinue) -and
+        -not (Test-Path -LiteralPath 'E:\Program Files\Git\bin\bash.exe')) { $missing += 'Git Bash' }
     return $missing
 }
 
@@ -132,15 +132,19 @@ function Build-Windows {
     $missing = Test-WindowsBuildable
     if ($missing.Count -gt 0) { Add-Result windows 'skipped' -Detail ("missing " + ($missing -join ', ')); return }
 
-    $env:QTDIR = $QtDir
-    $env:QT_PREFIX = $QtDir
-    # dist.sh only copies what is already beside the UI, so deploy Qt first.
-    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/nyadesk-net.exe', './cmd/nyadesk-net') (Join-Path $repoRoot 'network')
-    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/net-cli.exe', './cmd/net-cli') (Join-Path $repoRoot 'network')
-    Invoke-Logged 'cargo' @('build', '-p', 'nyadesk-host', '--release') (Join-Path $repoRoot 'core')
-    Invoke-Logged 'cmake' @('-S', '.', '-B', 'build', '-G', 'Visual Studio 17 2022', '-A', 'x64', "-DCMAKE_PREFIX_PATH=$QtDir") $desktop
-    Invoke-Logged 'cmake' @('--build', 'build', '--config', 'Release') $desktop
-    Invoke-Logged (Join-Path $QtDir 'bin\windeployqt.exe') @('--release', '--no-translations', 'build/ui/Release/nyadesk.exe') $desktop
+    $networkDir = Join-Path $repo 'apps\network'
+    $coreDir = Join-Path $repo 'apps\core'
+    $uiDir = Join-Path $repo 'apps\nyadesk_ui'
+    # dist.sh expects core/target/release/nyadesk-net.exe, nyadesk-host.exe and
+    # nyadesk_core.dll; the Go daemon and the Rust core/host come from here.
+    # ../../core/target/release is relative to apps/network.
+    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/nyadesk-net.exe', './cmd/nyadesk-net') $networkDir
+    Invoke-Logged 'go' @('build', '-trimpath', '-ldflags', '-s -w', '-o', '../../core/target/release/net-cli.exe', './cmd/net-cli') $networkDir
+    Invoke-Logged 'cargo' @('build', '--locked', '--release', '-p', 'nyadesk-core', '-p', 'nyadesk-host') $coreDir
+    # The Flutter Windows build installs the already-built Rust shell from
+    # apps/desktop/shell/target/release/nyadesk.exe into the runner bundle.
+    Invoke-Logged 'cargo' @('build', '--locked', '--release', '--manifest-path', (Join-Path $desktop 'shell\Cargo.toml')) $desktop
+    Invoke-Logged $FlutterPath @('build', 'windows', '--release') $uiDir
 
     $gitBash = 'E:\Program Files\Git\bin\bash.exe'
     if (-not (Test-Path -LiteralPath $gitBash)) { $gitBash = (Get-Command bash -ErrorAction SilentlyContinue).Source }
@@ -149,7 +153,11 @@ function Build-Windows {
     Invoke-Logged $gitBash @('-lc', "cd '$posix' && CONFIG=Release bash scripts/dist.sh") $desktop
     $iscc = (Get-Command ISCC -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
-        foreach ($p in 'E:\Users\Administrator\InnoSetup\ISCC.exe', 'E:\Program Files (x86)\Inno Setup 6\ISCC.exe') {
+        $isccCandidates = @()
+        foreach ($base in $env:ProgramFiles, ${env:ProgramFiles(x86)}, 'E:\Users\Administrator\InnoSetup') {
+            if ($base) { $isccCandidates += (Join-Path $base 'Inno Setup 6\ISCC.exe'); $isccCandidates += (Join-Path $base 'ISCC.exe') }
+        }
+        foreach ($p in $isccCandidates) {
             if (Test-Path -LiteralPath $p) { $iscc = $p; break }
         }
     }
@@ -197,12 +205,14 @@ function Build-Linux {
 
 # ------------------------------------------------------------------ macos
 function Build-MacOS {
-    if (-not $env:MAC_PASS) {
-        Add-Result macos 'skipped' -Detail 'MAC_PASS is not set (the Mac build VM needs a password for SSH)'
-        return
-    }
+    # SSH authentication is key-based (--identity / MAC_IDENTITY, default ~/.ssh/id_ed25519,
+    # or the ssh-agent). The host key must be in ~/.ssh/known_hosts or --known-hosts
+    # (MAC_KNOWN_HOSTS); for a first connection pin SHA256:... via MAC_HOST_FINGERPRINT.
+    # No plaintext password is read here or by build-macos-remote.py.
     $py = Get-Command python -ErrorAction SilentlyContinue
     if (-not $py) { Add-Result macos 'skipped' -Detail 'python (with paramiko) is needed to drive the Mac'; return }
+    & $py.Source -c 'import paramiko' 2>$null
+    if ($LASTEXITCODE -ne 0) { Add-Result macos 'skipped' -Detail 'paramiko is not installed for python (pip install paramiko)'; return }
     $script = Join-Path $PSScriptRoot 'build-macos-remote.py'
     $macArgs = @('--host', $MacHost, '--user', $MacUser, '--root', $repo, '--version', $version)
     if ($MacProxy) { $macArgs += @('--proxy', $MacProxy) }
@@ -210,13 +220,12 @@ function Build-MacOS {
     & $py.Source $script @macArgs
     switch ($LASTEXITCODE) {
         0 { }
-        3 { Add-Result macos 'skipped' -Detail "$MacHost is unreachable or refused the login"; return }
+        3 { Add-Result macos 'skipped' -Detail "$MacHost is unreachable, its SSH host key is not trusted, or key login was refused"; return }
         default { Add-Result macos 'failed' -Detail "build-macos-remote.py exited with $LASTEXITCODE"; return }
     }
-    $artifacts = @(
-        (Join-Path $distDir "NyaDesk-$version-macos-x86_64.dmg"),
-        (Join-Path $distDir "NyaDesk-$version-macos-x86_64.zip")
-    ) | Where-Object { Test-Path -LiteralPath $_ }
+    $artifacts = @(Get-ChildItem -LiteralPath $distDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "NyaDesk-$version-macos-*.dmg" -or $_.Name -like "NyaDesk-$version-macos-*.zip" } |
+        Sort-Object Name | Select-Object -ExpandProperty FullName)
     if ($artifacts.Count -eq 0) { Add-Result macos 'failed' -Detail 'the remote build reported success but no bundle came back'; return }
     Add-Result macos 'ok' -Artifacts $artifacts
 }
@@ -299,9 +308,9 @@ foreach ($target in $Targets) {
 
 if ($DryRun) {
     Write-Host "plan for $version`: $($Targets -join ', ')" -ForegroundColor Cyan
-    Write-Host "  windows: go + cargo + cmake(MSVC) + windeployqt, then dist.sh and make-installer.sh"
+    Write-Host "  windows: go (network) + cargo (core/host + shell) + flutter build windows --release, then dist.sh and make-installer.sh"
     Write-Host "  linux:   WSL $WslDistro, scripts/build-linux-wsl.sh"
-    Write-Host "  macos:   ssh $MacUser@$MacHost, scripts/build-macos-remote.py"
+    Write-Host "  macos:   ssh key $MacUser@$MacHost, scripts/build-macos-remote.py"
     Write-Host "  android: build-go-net.ps1 + package-debug.ps1 with $FlutterPath"
     if ($Publish) { Write-Host '  publish: scripts/publish-release.ps1' }
     return

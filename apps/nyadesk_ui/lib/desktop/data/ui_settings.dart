@@ -4,63 +4,43 @@ import 'dart:io';
 
 /// Client-side preferences that the daemon does not own.
 ///
-/// Everything in [UiSettings] is applied by this app only: the daemon has no
-/// field for a window close action, an appearance mode or an autostart entry.
-/// They are still persisted so a switch does not silently forget itself after
-/// a restart. Daemon-owned knobs (resolution, fps, pairing mode, ...) live in
-/// the daemon's settings.json and are written through `settings.update`.
+/// The daemon owns remote-control policy (pairing, permissions, inbound
+/// connections, video quality) and persists it through `settings.update`.
+/// This file holds only preferences the desktop UI itself consumes:
+/// - [language] / [appearance]: MaterialApp locale and theme mode;
+/// - [closeAction]: read by the window close handler in `desktop/main.dart`.
+///
+/// F-11: controls without a native implementation (autostart, sleep
+/// prevention, clipboard invitation watching, capture folder, client lock)
+/// were removed from both the UI and this model instead of being persisted
+/// as decorative switches. Unknown keys in older files are ignored on read.
 class UiSettings {
   const UiSettings({
     this.language = 'system',
     this.appearance = 'system',
-    this.autoStart = false,
-    this.preventSleep = true,
-    this.clipboardWatch = true,
-    this.clientLock = false,
     this.closeAction = 'tray',
-    this.captureDir = '',
   });
 
   final String language;
   final String appearance;
-  final bool autoStart;
-  final bool preventSleep;
-  final bool clipboardWatch;
-  final bool clientLock;
   final String closeAction;
-  final String captureDir;
 
   UiSettings copyWith({
     String? language,
     String? appearance,
-    bool? autoStart,
-    bool? preventSleep,
-    bool? clipboardWatch,
-    bool? clientLock,
     String? closeAction,
-    String? captureDir,
   }) {
     return UiSettings(
       language: language ?? this.language,
       appearance: appearance ?? this.appearance,
-      autoStart: autoStart ?? this.autoStart,
-      preventSleep: preventSleep ?? this.preventSleep,
-      clipboardWatch: clipboardWatch ?? this.clipboardWatch,
-      clientLock: clientLock ?? this.clientLock,
       closeAction: closeAction ?? this.closeAction,
-      captureDir: captureDir ?? this.captureDir,
     );
   }
 
   Map<String, dynamic> toJson() => {
     'language': language,
     'appearance': appearance,
-    'autostart': autoStart,
-    'prevent_sleep': preventSleep,
-    'clipboard_watch': clipboardWatch,
-    'client_lock': clientLock,
     'close_action': closeAction,
-    'capture_dir': captureDir,
   };
 
   static UiSettings fromJson(Object? raw) {
@@ -70,29 +50,12 @@ class UiSettings {
       return value is String && value.isNotEmpty ? value : fallback;
     }
 
-    bool flag(String key, bool fallback) {
-      final value = raw[key];
-      return value is bool ? value : fallback;
-    }
-
     const defaults = UiSettings();
     return UiSettings(
       language: text('language', defaults.language),
       appearance: text('appearance', defaults.appearance),
-      autoStart: flag('autostart', defaults.autoStart),
-      preventSleep: flag('prevent_sleep', defaults.preventSleep),
-      clipboardWatch: flag('clipboard_watch', defaults.clipboardWatch),
-      clientLock: flag('client_lock', defaults.clientLock),
       closeAction: text('close_action', defaults.closeAction),
-      captureDir: text('capture_dir', defaultCaptureDir()),
     );
-  }
-
-  /// Default screenshot folder, matching where the shell saves captures.
-  static String defaultCaptureDir() {
-    final profile = Platform.environment['USERPROFILE'];
-    if (profile == null || profile.isEmpty) return '';
-    return '$profile\\Pictures';
   }
 }
 
@@ -115,12 +78,12 @@ class UiSettingsStore {
     try {
       final file = File(_path);
       if (!await file.exists()) {
-        return UiSettings(captureDir: UiSettings.defaultCaptureDir());
+        return const UiSettings();
       }
       return UiSettings.fromJson(jsonDecode(await file.readAsString()));
     } on Object {
       // A malformed file must not break the settings page.
-      return UiSettings(captureDir: UiSettings.defaultCaptureDir());
+      return const UiSettings();
     }
   }
 

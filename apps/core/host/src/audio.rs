@@ -124,6 +124,72 @@ pub use fallback::AudioWorker;
 #[cfg(windows)]
 pub use windows_impl::AudioWorker;
 
+/// Completion gate shared between the audio capture thread and `stop`.
+/// `Mutex<bool>` + `Condvar` (not `std::sync::mpsc::Receiver`, which is not
+/// `Sync`) so `Host` stays `Send + Sync` for `tokio::spawn`.
+#[cfg(windows)]
+struct FinishSignal {
+    done: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+impl FinishSignal {
+    fn new() -> Self {
+        Self {
+            done: std::sync::Mutex::new(false),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Called by the capture thread right before it exits.
+    fn signal(&self) {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done = true;
+        self.ready.notify_all();
+    }
+
+    /// Wait up to `timeout` for `signal`; returns whether it arrived.
+    fn wait(&self, timeout: std::time::Duration) -> bool {
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *done {
+            return true;
+        }
+        let (done, _) = self
+            .ready
+            .wait_timeout(done, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *done
+    }
+}
+
+/// Wait at most `timeout` for the capture thread to signal completion.
+///
+/// Returns `true` when the thread finished and was joined. Returns `false`
+/// when it is still stuck (for example inside a WASAPI call that never
+/// returns): the handle is then dropped, detaching the thread so session
+/// teardown and permission updates can proceed without it.
+#[cfg(windows)]
+fn join_with_timeout(
+    finished: Option<Arc<FinishSignal>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    timeout: std::time::Duration,
+) -> bool {
+    let finished = finished.map_or(true, |gate| gate.wait(timeout));
+    if let Some(thread) = thread
+        && finished
+    {
+        let _ = thread.join();
+    }
+    finished
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
@@ -132,6 +198,8 @@ mod windows_impl {
     pub struct AudioWorker {
         enabled: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
+        /// Signalled by the capture thread right before it exits.
+        finished: Option<Arc<FinishSignal>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -139,12 +207,17 @@ mod windows_impl {
         pub fn start(session_id: u64, enabled: bool, tx: mpsc::Sender<AudioPacket>) -> Self {
             let enabled = Arc::new(AtomicBool::new(enabled));
             let stop = Arc::new(AtomicBool::new(false));
+            let finished = Arc::new(FinishSignal::new());
+            let finished_for_thread = Arc::clone(&finished);
             let thread = {
                 let enabled = Arc::clone(&enabled);
                 let stop = Arc::clone(&stop);
                 match std::thread::Builder::new()
                     .name("nyadesk-audio".into())
-                    .spawn(move || capture_loop(session_id, enabled, stop, tx))
+                    .spawn(move || {
+                        capture_loop(session_id, enabled, stop, tx);
+                        finished_for_thread.signal();
+                    })
                 {
                     Ok(thread) => Some(thread),
                     Err(error) => {
@@ -156,6 +229,7 @@ mod windows_impl {
             Self {
                 enabled,
                 stop,
+                finished: Some(finished),
                 thread,
             }
         }
@@ -164,11 +238,12 @@ mod windows_impl {
             self.enabled.store(enabled, Ordering::Relaxed);
         }
 
-        pub fn stop(mut self) {
+        /// Signal the capture thread to stop and wait at most `timeout` for it
+        /// to exit. Returns `false` when the driver is wedged and the thread
+        /// had to be detached; teardown must not block on it forever.
+        pub fn stop(mut self, timeout: std::time::Duration) -> bool {
             self.stop.store(true, Ordering::Release);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
+            super::join_with_timeout(self.finished.take(), self.thread.take(), timeout)
         }
     }
 
@@ -390,7 +465,9 @@ mod fallback {
             self.enabled.store(enabled, Ordering::Relaxed);
         }
 
-        pub fn stop(self) {}
+        pub fn stop(self, _timeout: std::time::Duration) -> bool {
+            true
+        }
     }
 }
 
@@ -501,7 +578,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        worker.stop();
+        assert!(worker.stop(std::time::Duration::from_secs(2)));
         let packet = packet.expect("WASAPI loopback produced no audio packets");
         assert_eq!(packet.framed[4], AUDIO_KIND);
         assert_eq!(
@@ -509,5 +586,47 @@ mod tests {
             IPC_HEADER_LEN + 8 + 4 + AUDIO_HEADER_LEN + FRAME_BYTES
         );
         assert_eq!(&packet.framed[5..13], &7u64.to_le_bytes());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn join_with_timeout_joins_prompt_threads_and_detaches_stuck_ones() {
+        // A thread that exits promptly is joined and reported as stopped.
+        let done = Arc::new(FinishSignal::new());
+        let done_for_thread = Arc::clone(&done);
+        let prompt = std::thread::spawn(move || {
+            done_for_thread.signal();
+        });
+        assert!(join_with_timeout(
+            Some(done),
+            Some(prompt),
+            std::time::Duration::from_secs(1)
+        ));
+
+        // A thread wedged in a driver call must not hold the caller past the
+        // timeout; the handle is dropped (detached) instead of joined.
+        let stuck_gate = Arc::new(FinishSignal::new());
+        let release = Arc::new(AtomicBool::new(false));
+        let release_for_thread = Arc::clone(&release);
+        let stuck = std::thread::spawn(move || {
+            while !release_for_thread.load(Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let started = std::time::Instant::now();
+        let stopped = join_with_timeout(
+            Some(Arc::clone(&stuck_gate)),
+            Some(stuck),
+            std::time::Duration::from_millis(50),
+        );
+        let elapsed = started.elapsed();
+        assert!(!stopped, "a stuck thread must be reported as not stopped");
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "stop waited {elapsed:?} for a stuck thread"
+        );
+        assert!(!stuck_gate.wait(std::time::Duration::from_millis(1)));
+        release.store(true, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

@@ -17,12 +17,20 @@ export async function requestJson(path, options) {
   return { status: response.status, headers: response.headers, body: await response.json() };
 }
 
+// Local wrangler dev reports every direct request from 127.0.0.1, so without an
+// explicit address all tests would share one per-source quota. Tests that are not
+// about a shared source simulate distinct clients with benchmark-range addresses.
+function syntheticIp() {
+  return `198.18.${Math.floor(Math.random() * 256)}.${Math.floor(Math.random() * 256)}`;
+}
+
 export function api(path, body, token, ip) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
-  // Tests that would otherwise exhaust the shared IP quota can use their own address.
-  if (ip) headers["CF-Connecting-IP"] = ip;
+  // Rate-limit tests pass their own address; ip === null keeps the header absent.
+  const address = ip === undefined ? syntheticIp() : ip;
+  if (address) headers["CF-Connecting-IP"] = address;
   return requestJson(path, {
     method: body === undefined ? "GET" : "POST", headers,
     body: body === undefined ? undefined : JSON.stringify(body),

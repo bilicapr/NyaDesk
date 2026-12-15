@@ -5,6 +5,7 @@ import { api, failure, rejectedUpgrade, success, webSocketUrl } from "./support/
 import { identity, begin, completion, register } from "./support/devices.mjs";
 import { verifyHttp } from "./verify_http.mjs";
 import { verifyRelay } from "./verify_relay.mjs";
+import { verifyLimits } from "./verify_limits.mjs";
 
 const socketUrl = webSocketUrl("/v1/ws");
 const sockets = [];
@@ -311,6 +312,10 @@ async function verify() {
   failure(await customRequest({ renew: "true" }), 400, "SIGNAL_REJECTED");
   failure(await customRequest({ renew: true }), 400, "PAIR_CODE_INVALID");
   console.log("PASS malformed custom pairing options are rejected");
+
+  // Abuse limits run last: the final check exhausts the shared registration
+  // budget for this minute, so nothing may register afterwards.
+  await verifyLimits();
 }
 
 try {

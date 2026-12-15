@@ -129,22 +129,9 @@ PIDS="$PIDS $!"
 wait_log "$LOG/netb.log" "signaling ready"
 
 if [ "${E2E_UI:-0}" = "1" ]; then
-  UI="$ROOT/build/ui/Debug/nyadesk.exe"
-  if [ ! -f "$UI" ]; then
-    echo "[e2e] missing $UI; run 'make ui' first" >&2
-    exit 1
-  fi
-  echo "[e2e] launching Qt UI (autoconnect $DEV_A)"
-  SCREEN=$(cygpath -w "$LOG/ui.png")
-  MAIN_SCREEN=$(cygpath -w "$LOG/ui-main.png")
-  NYADESK_PROFILE=e2eb NYADESK_AUTOCONNECT="$DEV_A" NYADESK_SCREENSHOT="$SCREEN" \
-    NYADESK_MAIN_SCREENSHOT="$MAIN_SCREEN" QT_ASSUME_STDERR_HAS_CONSOLE=1 \
-    "$UI" > "$LOG/ui.log" 2>&1 &
-  PIDS="$PIDS $!"
-  sleep 10
-  powershell -NoProfile -Command 'Get-Process nyadesk -ErrorAction SilentlyContinue | Select-Object Id,MainWindowTitle | Format-Table -AutoSize' | tee "$LOG/ui-windows.log"
-  echo "[e2e] screenshots: $LOG/ui.png (remote), $LOG/ui-main.png (layout)"
-  echo "[e2e] UI session running"
+  echo "[e2e] E2E_UI was dropped together with the Qt client. This script only covers the" >&2
+  echo "[e2e] net-cli data path; drive the Flutter app in ../nyadesk_ui manually for UI checks." >&2
+  exit 2
 else
   PAIR_CODE=$("$ROOT/../core/target/debug/net-cli" pairing-create --profile e2ea)
   if [ -z "$PAIR_CODE" ]; then

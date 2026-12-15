@@ -1,4 +1,5 @@
 import type { AlarmScheduler } from "../alarm";
+import { RateLimit } from "../rate_limit";
 import { FIVE_MINUTES_MS, type Env } from "../types";
 
 const PEERS_KEY = "peers";
@@ -6,6 +7,12 @@ const PEERS_KEY = "peers";
 // cap. Entries are always refreshed (never accumulated) per peer ID.
 const MAX_ACTIVE_PEERS = 32;
 const REFRESH_WINDOW_MS = 1000;
+// A peer becomes a subscriber by sending a signal to this device. Only new
+// subscriptions spend this budget; refreshing an existing one is free. The
+// budget is twice the table size, so filling the table is possible but churn
+// stays bounded, and every eviction (at capacity) tells the evicted peer that
+// this device is offline instead of silently leaving a stale online state.
+const NEW_SUBSCRIPTIONS_PER_MINUTE = 64;
 
 /**
  * Tracks which devices must hear about this device's online state.
@@ -19,14 +26,29 @@ const REFRESH_WINDOW_MS = 1000;
 export class DevicePresence {
   private peers?: Record<string, number>;
   private flushTimer?: ReturnType<typeof setTimeout>;
+  private readonly subscriptions: RateLimit;
 
   constructor(
-    private readonly kv: DurableObjectStorage["kv"],
+    private readonly storage: DurableObjectStorage,
     private readonly devices: Env["DEVICE_DO"],
     private readonly alarms: AlarmScheduler,
-  ) {}
+  ) {
+    this.subscriptions = new RateLimit(storage);
+  }
 
-  track(peerId: string): void {
+  /** Whether `track(peerId)` would be accepted now; records nothing. */
+  canTrack(peerId: string, now: number): boolean {
+    if ((this.readPeers()[peerId] ?? 0) > now) return true;
+    return this.subscriptions.wouldAllow([{ scope: "presence-new", limit: NEW_SUBSCRIPTIONS_PER_MINUTE }], now);
+  }
+
+  /**
+   * Subscribes `peerId` for this device's online state. Returns the peers
+   * evicted to make room (empty when an existing subscription was refreshed),
+   * or null when the new-subscription budget is exhausted. Evicted peers are
+   * no longer stored, so the caller must tell each one the device is offline.
+   */
+  track(peerId: string): string[] | null {
     const now = Date.now();
     const peers = this.readPeers();
     const expiry = now + FIVE_MINUTES_MS;
@@ -39,17 +61,25 @@ export class DevicePresence {
         if (elapsed >= REFRESH_WINDOW_MS) this.writeEntries(peers);
         else this.flushTimer ??= setTimeout(() => this.writeEntries(this.readPeers()), REFRESH_WINDOW_MS);
       }
-    } else {
-      // Persist new subscriptions and evictions immediately. Only sort when full.
-      const active = this.activePeers(now);
-      if (active.length >= MAX_ACTIVE_PEERS) {
-        active.sort((a, b) => b[1] - a[1]);
-        active.length = MAX_ACTIVE_PEERS - 1;
-      }
-      active.unshift([peerId, expiry]);
-      this.writeEntries(Object.fromEntries(active));
+      void this.alarms.schedule(expiry).catch(() => {});
+      return [];
     }
+    const verdict = this.subscriptions.take(
+      { buckets: [{ scope: "presence-new", limit: NEW_SUBSCRIPTIONS_PER_MINUTE }] }, now,
+    );
+    if (!verdict.allowed) return null;
+    // Persist new subscriptions and evictions immediately. Only sort when full.
+    const active = this.activePeers(now);
+    const evicted: string[] = [];
+    if (active.length >= MAX_ACTIVE_PEERS) {
+      // Keep the entries with the latest expiry; the dropped one is the oldest.
+      active.sort((a, b) => b[1] - a[1]);
+      for (const [peer] of active.splice(MAX_ACTIVE_PEERS - 1)) evicted.push(peer);
+    }
+    active.unshift([peerId, expiry]);
+    this.writeEntries(Object.fromEntries(active));
     void this.alarms.schedule(expiry).catch(() => {});
+    return evicted;
   }
 
   async broadcast(deviceId: string, online: boolean, peers = this.activePeers(Date.now()).map(([peer]) => peer)): Promise<void> {
@@ -82,11 +112,11 @@ export class DevicePresence {
   }
 
   private readPeers(): Record<string, number> {
-    return this.peers ??= this.kv.get<Record<string, number>>(PEERS_KEY) ?? {};
+    return this.peers ??= this.storage.kv.get<Record<string, number>>(PEERS_KEY) ?? {};
   }
 
   private writeEntries(peers: Record<string, number>): void {
-    this.kv.put(PEERS_KEY, peers);
+    this.storage.kv.put(PEERS_KEY, peers);
     this.peers = peers;
     if (this.flushTimer !== undefined) {
       clearTimeout(this.flushTimer);

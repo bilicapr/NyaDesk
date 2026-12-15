@@ -122,16 +122,24 @@ final class Win32Window implements ShellWindow {
   void onClosing(bool Function(bool forced) callback) {
     if (!isValid) return;
     _closeRequested = callback;
-    _chainedProc = _callWindowProc;
+    // Installing the same window procedure again would save our own
+    // `_shellWindowProc` as the previous procedure and recurse forever when it
+    // is chained (and re-assigning the former late final also threw).
+    // Installing is idempotent per window; repeat calls only replace the hook.
+    _chainedProc ??= _callWindowProc;
     _shellProc ??= NativeCallable<_WndProcNative>.isolateLocal(
       _shellWindowProc,
       exceptionalReturn: 0,
     );
-    _previousProc = _setTitleBar(
+    if (_previousProcs.containsKey(_hwnd)) return;
+    final previous = _setTitleBar(
       _hwnd,
       _gwlWndProc,
       _shellProc!.nativeFunction.address,
     );
+    // Record the entry even if SetWindowLongPtrW failed (0): repeating
+    // onClosing must never install our own procedure as the "previous" one.
+    _previousProcs[_hwnd] = previous;
   }
 
   /// Windows 11 rounded corners (DWMWCP_ROUND).
@@ -466,11 +474,14 @@ final class Win32Window implements ShellWindow {
 /// Process-wide window-procedure state: the shell owns a single window, and the
 /// native callback must stay reachable (and therefore alive) for its lifetime.
 NativeCallable<_WndProcNative>? _shellProc;
-int _previousProc = 0;
+final Map<int, int> _previousProcs = <int, int>{};
 bool Function(bool forced)? _closeRequested;
-late final _CallProcDart _chainedProc;
+_CallProcDart? _chainedProc;
 
 int _shellWindowProc(int hwnd, int message, int wParam, int lParam) {
+  final previous = _previousProcs[hwnd];
+  final chainedProc = _chainedProc;
+  if (previous == null || previous == 0 || chainedProc == null) return 0;
   if (message == Win32Window._wmClose) {
     // The tray menu's Quit posts WM_CLOSE with a non-zero wParam, so that path
     // can never be turned into a hide; a plain WM_CLOSE is the close button,
@@ -478,9 +489,9 @@ int _shellWindowProc(int hwnd, int message, int wParam, int lParam) {
     final forced = wParam != 0;
     final hook = _closeRequested;
     if (hook != null && hook(forced)) return 0;
-    return _chainedProc(_previousProc, hwnd, message, wParam, lParam);
+    return chainedProc(previous, hwnd, message, wParam, lParam);
   }
-  return _chainedProc(_previousProc, hwnd, message, wParam, lParam);
+  return chainedProc(previous, hwnd, message, wParam, lParam);
 }
 
 typedef _WndProcNative = IntPtr Function(IntPtr, Uint32, UintPtr, IntPtr);

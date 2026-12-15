@@ -19,6 +19,12 @@ use super::Host;
 #[cfg(windows)]
 use super::desktop::update_input_monitors;
 
+/// Upper bound for stopping the system-audio worker during teardown. The
+/// capture thread itself gives up after `AUDIO_STOP_TIMEOUT` and is detached if
+/// a WASAPI call is wedged; the async side has a small grace period on top so
+/// `stop_capture` can never hang on the audio path.
+const AUDIO_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
+
 /// Initial quality cap for sessions carried by the QUIC relay (`transport ==
 /// "relay"`): measured relay throughput is ~1 Mbps, and starting at the UI's
 /// 8 Mbps made the first keyframe take a second to write while ABR needed
@@ -200,7 +206,19 @@ impl Host<'_> {
         if let Some(worker) = self.audio.take() {
             // Join the WASAPI thread off the async loop; a wedged audio driver
             // must not stall session teardown or permission updates.
-            let _ = tokio::task::spawn_blocking(move || worker.stop()).await;
+            let join = tokio::task::spawn_blocking(move || worker.stop(AUDIO_STOP_TIMEOUT));
+            match tokio::time::timeout(AUDIO_STOP_TIMEOUT + std::time::Duration::from_millis(250), join)
+                .await
+            {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    tracing::warn!("audio capture thread did not stop in time; detaching it")
+                }
+                Ok(Err(error)) => tracing::warn!(%error, "audio capture stop task failed"),
+                Err(_) => {
+                    tracing::warn!("audio capture stop task timed out; continuing teardown")
+                }
+            }
         }
         if let Some(mut worker) = self.capture.take() {
             worker.stop(&self.active_queue);

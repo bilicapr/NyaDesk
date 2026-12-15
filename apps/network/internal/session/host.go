@@ -118,6 +118,10 @@ func (m *Manager) acceptDirectOrRelay(
 	}
 	directCtx, cancelDirect := context.WithCancel(ctx)
 	defer cancelDirect()
+	// The relay attempt gets its own cancellable context so a waiter that
+	// returns because the direct path won does not leave a relay dial running.
+	relayCtx, cancelRelay := context.WithCancel(ctx)
+	defer cancelRelay()
 	directCh := make(chan result, 1)
 	go func() {
 		h, err := pending.Accept(directCtx)
@@ -139,7 +143,7 @@ func (m *Manager) acceptDirectOrRelay(
 		start := time.Now()
 		m.log.Info("host accepting session over QUIC relay", "session_id", e.id,
 			"relay_url", e.relayURL, "peer", e.peer)
-		rctx, rcancel := context.WithTimeout(ctx, 18*time.Second)
+		rctx, rcancel := context.WithTimeout(relayCtx, 18*time.Second)
 		defer rcancel()
 		pc, _, err := rd.DialRelay(rctx, e.relayURL, e.id, "host", e.peer)
 		if err != nil {
@@ -179,6 +183,37 @@ func (m *Manager) acceptDirectOrRelay(
 			ch <- result{h: h, clean: clean, err: err}
 		}()
 	}
+
+	// Whichever path loses the race must not leak: the winning channel is set
+	// to nil when its result is consumed, so any channel still non-nil here is
+	// the loser (or an attempt still in flight after cancellation). Drain it
+	// asynchronously and close the handshake it produced, including the relay
+	// transport cleanup. The goroutines are bounded by the buffered channels.
+	defer func() {
+		if directCh != nil {
+			ch := directCh
+			go func() {
+				res := <-ch
+				// Handshake is a value type with no validity probe; a nil error
+				// is the contract that it carries a live connection worth closing.
+				if res.err == nil {
+					res.h.Close()
+				}
+			}()
+		}
+		if relayCh != nil {
+			ch := relayCh
+			go func() {
+				res := <-ch
+				if res.err == nil {
+					res.h.Close()
+					if res.clean != nil {
+						res.clean()
+					}
+				}
+			}()
+		}
+	}()
 
 	probeFailed := false
 	var probeErr error

@@ -186,8 +186,18 @@ func (m *Maintenance) Run(ctx context.Context, log *slog.Logger, snapshot func()
 				req.Code, req.Renew = s.Primary.Code, true
 			}
 			res, err := create(ctx, s.Client, req)
-			if err != nil && req.Renew && signal.ErrorCode(err) == "PAIR_CODE_INVALID" {
-				// The old code was consumed or purged; mint a replacement.
+			if err != nil && req.Renew && pairingCodeGone(err) {
+				// The old code was consumed, purged or expired (a consumed code
+				// answers a renewal with 410 PAIR_CODE_EXPIRED until its grace row
+				// is cleaned up). It can never be renewed again: roll back the
+				// stale display first so a failed re-mint never leaves a dead code
+				// shown, then mint a replacement immediately.
+				if !store(s, signal.Pairing{}, false) {
+					continue
+				}
+				s.Primary = signal.Pairing{}
+				log.Info("pairing code is no longer renewable; minting a replacement",
+					"code", signal.ErrorCode(err))
 				res, err = create(ctx, s.Client, s.Policy.NewRequest())
 			}
 			if err != nil {
@@ -212,6 +222,18 @@ func (m *Maintenance) Run(ctx context.Context, log *slog.Logger, snapshot func()
 			// Stale server timestamps must not lead to a tight retry loop.
 			reset(renewLead)
 		}
+	}
+}
+
+// pairingCodeGone reports whether a renewal was refused because the old code
+// can no longer be renewed. The server answers a consumed/expired code with
+// 410 PAIR_CODE_EXPIRED; a purged row answers 404 PAIR_CODE_INVALID.
+func pairingCodeGone(err error) bool {
+	switch signal.ErrorCode(err) {
+	case "PAIR_CODE_INVALID", "PAIR_CODE_EXPIRED":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -21,9 +21,10 @@ const DOWNLOAD_SUBDIR: &str = "NyaDesk";
 const COMMAND_QUEUE: usize = 64;
 const EVENT_QUEUE: usize = 32;
 const MAX_COLLISION_SUFFIX: u32 = 9_999;
-const TEMP_STEM_BUDGET: usize = 240;
+const MAX_TEMP_CREATION_ATTEMPTS: usize = 16;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TEMP_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub enum Command {
     Start {
@@ -359,7 +360,12 @@ async fn handle(
             }
         }
         Command::Eof { session } => {
-            let Some(active) = transfer.take().filter(|t| t.session == session) else {
+            // A stray EOF from another session must leave the active transfer
+            // untouched; only take ownership after confirming the session.
+            if !transfer.as_ref().is_some_and(|t| t.session == session) {
+                return;
+            }
+            let Some(active) = transfer.take() else {
                 return;
             };
             let transfer_id = active.transfer_id.clone();
@@ -434,10 +440,35 @@ impl Transfer {
         tokio::fs::create_dir_all(&download_dir)
             .await
             .map_err(|error| format!("create download directory: {error}"))?;
-        let temp_path = download_dir.join(temp_name(&name));
-        let file = tokio::fs::File::create(&temp_path)
-            .await
-            .map_err(|error| format!("create temporary file: {error}"))?;
+        // The temporary name is random and created with create_new (O_EXCL /
+        // CREATE_NEW), so a pre-planted file or symlink can neither be followed
+        // nor overwritten. Retry only on an actual name collision.
+        let mut created = None;
+        let mut last_error = None;
+        for _ in 0..MAX_TEMP_CREATION_ATTEMPTS {
+            let candidate = download_dir.join(temp_name());
+            match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+                .await
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(format!("create temporary file: {error}")),
+            }
+        }
+        let Some((temp_path, file)) = created else {
+            return Err(format!(
+                "create temporary file: too many name collisions: {}",
+                last_error.map_or_else(|| "unknown error".to_owned(), |error| error.to_string())
+            ));
+        };
         Ok(Self {
             session,
             transfer_id,
@@ -485,19 +516,33 @@ impl Transfer {
             return Err(format!("flush file: {error}"));
         }
         drop(self.file);
-        let saved_name = match unique_name(&self.download_dir, &self.name).await {
-            Ok(name) => name,
-            Err(reason) => {
-                let _ = tokio::fs::remove_file(&self.temp_path).await;
-                return Err(reason);
+        let (stem, extension) = split_name(&self.name);
+        // Publish with a same-directory hard link: it fails with AlreadyExists
+        // instead of replacing a file or symlink that appeared at the target,
+        // eliminating the check-then-rename race.
+        for suffix in 0..=MAX_COLLISION_SUFFIX {
+            let candidate = if suffix == 0 {
+                self.name.clone()
+            } else {
+                suffix_name(stem, extension, suffix)
+            };
+            let target = self.download_dir.join(&candidate);
+            match tokio::fs::hard_link(&self.temp_path, &target).await {
+                Ok(()) => {
+                    if let Err(error) = tokio::fs::remove_file(&self.temp_path).await {
+                        tracing::warn!(%error, "could not remove linked temporary file");
+                    }
+                    return Ok(candidate);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&self.temp_path).await;
+                    return Err(format!("save file: {error}"));
+                }
             }
-        };
-        let target = self.download_dir.join(&saved_name);
-        if let Err(error) = tokio::fs::rename(&self.temp_path, &target).await {
-            let _ = tokio::fs::remove_file(&self.temp_path).await;
-            return Err(format!("save file: {error}"));
         }
-        Ok(saved_name)
+        let _ = tokio::fs::remove_file(&self.temp_path).await;
+        Err("too many files with the same name".into())
     }
 
     async fn discard(self) {
@@ -510,29 +555,21 @@ fn download_root() -> Option<PathBuf> {
     dirs::download_dir().or_else(dirs::home_dir)
 }
 
-fn temp_name(name: &str) -> String {
-    let mut end = name.len().min(TEMP_STEM_BUDGET);
-    while !name.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!(".nyadesk-{}.part", &name[..end])
-}
+/// Random, unguessable temporary file name. `RandomState` is seeded from OS
+/// entropy by the standard library, so no extra dependency is needed.
+fn temp_name() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
 
-async fn unique_name(dir: &Path, name: &str) -> std::result::Result<String, String> {
-    if tokio::fs::symlink_metadata(dir.join(name)).await.is_err() {
-        return Ok(name.to_owned());
+    let counter = NEXT_TEMP_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut token = String::with_capacity(32);
+    for _ in 0..2 {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u32(std::process::id());
+        hasher.write_u64(counter);
+        token.push_str(&format!("{:016x}", hasher.finish()));
     }
-    let (stem, extension) = split_name(name);
-    for suffix in 1..=MAX_COLLISION_SUFFIX {
-        let candidate = suffix_name(stem, extension, suffix);
-        if tokio::fs::symlink_metadata(dir.join(&candidate))
-            .await
-            .is_err()
-        {
-            return Ok(candidate);
-        }
-    }
-    Err("too many files with the same name".into())
+    format!(".nyadesk-{token}.part")
 }
 
 fn split_name(name: &str) -> (&str, Option<&str>) {
@@ -952,10 +989,10 @@ mod tests {
             .unwrap();
         assert!(matches!(next_event(&mut events).await, Event::Accepted { .. }));
         // Only the second transfer's temporary file may remain.
-        assert_eq!(
-            temp.entries(),
-            vec![".nyadesk-two.bin.part".to_owned()]
-        );
+        let entries = temp.entries();
+        assert_eq!(entries.len(), 1, "unexpected entries: {entries:?}");
+        assert!(entries[0].starts_with(".nyadesk-") && entries[0].ends_with(".part"));
+        assert!(!entries[0].contains("two.bin"));
         drop(commands);
         task.await.unwrap();
     }
@@ -999,7 +1036,145 @@ mod tests {
             Event::Accepted { session: 43, .. }
         ));
         // The cancelled a.bin partial download is gone; only b.bin's remains.
-        assert_eq!(temp.entries(), vec![".nyadesk-b.bin.part".to_owned()]);
+        let entries = temp.entries();
+        assert_eq!(entries.len(), 1, "unexpected entries: {entries:?}");
+        assert!(entries[0].starts_with(".nyadesk-") && entries[0].ends_with(".part"));
+        assert!(!entries[0].contains("b.bin"));
+        drop(commands);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn eof_from_another_session_leaves_the_active_transfer_intact() {
+        let temp = TempDir::new();
+        let (commands, mut events, task) = worker(&temp, IDLE_TIMEOUT);
+        let content = b"a transfer that another session must not end";
+        commands
+            .send(start_command("kept.bin", content.len() as u64, digest(content)))
+            .await
+            .unwrap();
+        assert!(matches!(next_event(&mut events).await, Event::Accepted { .. }));
+        let split = content.len() / 2;
+        commands
+            .send(Command::Data {
+                session: 42,
+                chunk: content[..split].to_vec(),
+            })
+            .await
+            .unwrap();
+        commands.send(Command::Eof { session: 43 }).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.recv())
+                .await
+                .is_err(),
+            "a foreign EOF must neither finish nor cancel the transfer"
+        );
+        assert_eq!(temp.entries().len(), 1, "partial data must be preserved");
+
+        commands
+            .send(Command::Data {
+                session: 42,
+                chunk: content[split..].to_vec(),
+            })
+            .await
+            .unwrap();
+        commands.send(Command::Eof { session: 42 }).await.unwrap();
+        match next_event(&mut events).await {
+            Event::Done { saved_name, .. } => assert_eq!(saved_name, "kept.bin"),
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert_eq!(std::fs::read(temp.downloads().join("kept.bin")).unwrap(), content);
+        assert_eq!(temp.entries(), vec!["kept.bin".to_owned()]);
+        drop(commands);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn temporary_files_use_random_names_not_the_destination_name() {
+        let temp = TempDir::new();
+        let (commands, mut events, task) = worker(&temp, IDLE_TIMEOUT);
+        commands
+            .send(start_command("two.bin", 3, [0u8; 32]))
+            .await
+            .unwrap();
+        assert!(matches!(next_event(&mut events).await, Event::Accepted { .. }));
+        let entries = temp.entries();
+        assert_eq!(entries.len(), 1, "unexpected entries: {entries:?}");
+        let staged = &entries[0];
+        assert!(staged.starts_with(".nyadesk-") && staged.ends_with(".part"), "{staged}");
+        assert_eq!(staged.len(), ".nyadesk-".len() + 32 + ".part".len());
+        assert!(!staged.contains("two.bin"));
+        assert_ne!(staged, &temp_name(), "names must not repeat");
+        drop(commands);
+        task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn planted_symlinks_are_neither_followed_nor_overwritten() {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new();
+        std::fs::create_dir_all(temp.downloads()).unwrap();
+        let victim = temp.0.join("victim.txt");
+        std::fs::write(&victim, b"victim").unwrap();
+        // The old predictable temporary path and the requested destination are
+        // both attacker-planted symlinks pointing at unrelated data.
+        symlink(&victim, temp.downloads().join(".nyadesk-two.bin.part")).unwrap();
+        symlink(&victim, temp.downloads().join("two.bin")).unwrap();
+
+        let (commands, mut events, task) = worker(&temp, IDLE_TIMEOUT);
+        let content = b"new content";
+        commands
+            .send(start_command("two.bin", content.len() as u64, digest(content)))
+            .await
+            .unwrap();
+        assert!(matches!(next_event(&mut events).await, Event::Accepted { .. }));
+        let entries = temp.entries();
+        let staged: Vec<&String> = entries
+            .iter()
+            .filter(|name| {
+                name.starts_with(".nyadesk-")
+                    && name.ends_with(".part")
+                    && name.as_str() != ".nyadesk-two.bin.part"
+            })
+            .collect();
+        assert_eq!(staged.len(), 1, "unexpected entries: {entries:?}");
+        assert!(
+            std::fs::symlink_metadata(temp.downloads().join(staged[0]))
+                .unwrap()
+                .file_type()
+                .is_file(),
+            "the temporary file must be a fresh regular file"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+
+        commands
+            .send(Command::Data {
+                session: 42,
+                chunk: content.to_vec(),
+            })
+            .await
+            .unwrap();
+        commands.send(Command::Eof { session: 42 }).await.unwrap();
+        match next_event(&mut events).await {
+            Event::Done { saved_name, .. } => assert_eq!(saved_name, "two (1).bin"),
+            other => panic!("unexpected event {other:?}"),
+        }
+        assert_eq!(std::fs::read(temp.downloads().join("two (1).bin")).unwrap(), content);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(
+            std::fs::symlink_metadata(temp.downloads().join("two.bin"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(temp.downloads().join(".nyadesk-two.bin.part"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         drop(commands);
         task.await.unwrap();
     }

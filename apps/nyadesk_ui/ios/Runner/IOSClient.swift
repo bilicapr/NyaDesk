@@ -182,12 +182,24 @@ final class IOSClient {
         }
     }
 
-    private func disconnect(clearRetry: Bool) {
+    /// Phase reported to Dart when the app backgrounds an active session.
+    /// "closed" keeps the remote page (and its Reconnect action) alive in
+    /// Dart's SessionRouter; "idle" would dismiss it. The retry credentials in
+    /// `last` are retained separately so `retry` can reconnect from here.
+    static func backgroundPhase(session: String) -> String {
+        session.isEmpty ? "idle" : "closed"
+    }
+
+    /// Releases the active session. A background disconnect ends the session
+    /// visibly (`closed`) without clearing `last`, so the foregrounded app
+    /// offers Reconnect instead of silently dropping the remote page.
+    private func disconnect(clearRetry: Bool, background: Bool = false) {
+        let endedPhase = background ? Self.backgroundPhase(session: session) : "idle"
         releaseInputs()
         let previous = session
         session = ""
         peer = ""
-        phase = "idle"
+        phase = endedPhase
         view = false
         control = false
         sessionError = nil
@@ -207,7 +219,7 @@ final class IOSClient {
             if !active { self.releaseInputs() }
             self.foreground = active
             if disconnectOnBackground {
-                self.disconnect(clearRetry: true)
+                self.disconnect(clearRetry: false, background: true)
             } else if active && !wasForeground {
                 self.engine.networkChanged()
                 try? self.refresh()

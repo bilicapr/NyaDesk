@@ -32,6 +32,8 @@ func TestProbePacket(t *testing.T) {
 }
 
 func TestProbeSeesPeerProbeSentBeforeRoundStarted(t *testing.T) {
+	// Loopback candidates are accepted only with the selftest opt-in.
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	a, err := Listen("ipv4", 0)
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +96,7 @@ func TestProbeSeesPeerProbeSentBeforeRoundStarted(t *testing.T) {
 }
 
 func TestProbeRoundOverSharedIPv4Socket(t *testing.T) {
+	t.Setenv("NYADESK_ALLOW_LOOPBACK_CANDIDATES", "1")
 	a, err := Listen("ipv4", 0)
 	if err != nil {
 		t.Fatal(err)

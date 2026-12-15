@@ -21,6 +21,7 @@ type settingsPatch struct {
 	STUN              *[]string `json:"stun"`
 	AutoAccept        *bool     `json:"auto_accept"`
 	AllowControl      *bool     `json:"allow_control"`
+	AllowConnections  *bool     `json:"allow_connections"`
 	FPS               *int      `json:"fps"`
 	BitrateKbps       *int      `json:"bitrate_kbps"`
 	Resolution        *string   `json:"resolution"`
@@ -58,6 +59,10 @@ func (p settingsPatch) apply(next config.Settings) config.Settings {
 	}
 	if p.AllowControl != nil {
 		next.AllowControl = *p.AllowControl
+	}
+	if p.AllowConnections != nil {
+		v := *p.AllowConnections
+		next.AllowConnections = &v
 	}
 	if p.FPS != nil {
 		next.FPS = *p.FPS
@@ -114,6 +119,11 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 	routeChanged := next.PreferPhysicalUDP != a.cfg.PreferPhysicalUDP
 	stunChanged := !slices.Equal(next.STUN, a.cfg.STUN)
 	sm := a.sessions.Load()
+	// Refuse before touching the UDP sockets or on-disk settings when the
+	// session manager can no longer take ownership of a new network path.
+	if routeChanged && sm != nil && !sm.NetworkReplaceable() {
+		return errors.New("session manager is shutting down")
+	}
 	var sockets punch.Sockets
 	var transport *quicx.Transport
 	if routeChanged && sm != nil {
@@ -141,11 +151,16 @@ func (a *daemon) updateSettings(p settingsPatch) error {
 		return errors.New("could not save settings")
 	}
 	if transport != nil {
-		if !sm.ReplaceNetwork(sockets, transport) {
-			return errors.New("session manager is shutting down")
+		if sm.ReplaceNetwork(sockets, transport) {
+			transport = nil // transferred to the session manager
+			a.log.Info("p2p udp routing updated for new sessions", "prefer_physical_udp", next.PreferPhysicalUDP)
+		} else {
+			// The manager stopped between the pre-check and Save. The settings
+			// are already on disk: still commit them to a.cfg so memory cannot
+			// diverge from disk, and let the deferred cleanup close the new
+			// sockets/transport that nobody adopted.
+			a.log.Warn("session manager stopped before applying UDP routing")
 		}
-		transport = nil // transferred to the session manager
-		a.log.Info("p2p udp routing updated for new sessions", "prefer_physical_udp", next.PreferPhysicalUDP)
 	}
 	if sm != nil && (routeChanged || stunChanged) {
 		sm.RefreshSTUN(next.STUN)

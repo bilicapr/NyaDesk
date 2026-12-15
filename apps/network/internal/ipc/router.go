@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"time"
@@ -48,6 +49,7 @@ func (s *Server) read(p *peer) {
 		if _, err := r.Peek(1); err != nil {
 			return
 		}
+		p.touch()
 		if err := p.conn.SetReadDeadline(time.Now().Add(s.ioTimeout)); err != nil {
 			return
 		}
@@ -164,14 +166,33 @@ func (s *Server) handshake(p *peer, r *bufio.Reader) bool {
 	// immediately, but can never be delivered ahead of that acknowledgement.
 	attached := func() bool {
 		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.closed || p.ctx.Err() != nil || !p.send(Control, reply) {
+		if s.closed || p.ctx.Err() != nil {
+			s.mu.Unlock()
 			return false
 		}
+		if !p.media && s.controlPeersLocked(h.Role) >= maxControlPeersPerRole {
+			old := s.oldestControlPeerLocked(h.Role)
+			if old != nil && time.Since(time.Unix(0, old.lastSeen.Load())) >= minControlEvictIdle {
+				// Replace a silent control peer of the same role. Its reader is
+				// released by p.close and remove() drops it from the map.
+				old.close()
+				s.logReject(p.conn.RemoteAddr(), errors.New("replaced idle "+h.Role+" control peer"))
+			} else {
+				s.mu.Unlock()
+				s.rejectHandshake(p, req.ID, h.Role)
+				return false
+			}
+		}
+		if !p.send(Control, reply) {
+			s.mu.Unlock()
+			return false
+		}
+		p.touch()
 		p.role = h.Role
 		if !p.media {
 			s.adjustControlCount(p.role, 1)
 		}
+		s.mu.Unlock()
 		return true
 	}()
 	if attached && !p.media {
@@ -181,6 +202,15 @@ func (s *Server) handshake(p *peer, r *bufio.Reader) bool {
 		}
 	}
 	return attached
+}
+
+// rejectHandshake tells an over-quota control peer why it was refused before
+// closing its pipe. The caller holds no Server.mu, so a slow reader cannot
+// stall unrelated peers; the write is bounded by ioTimeout.
+func (s *Server) rejectHandshake(p *peer, id, role string) {
+	busy, _ := marshalResponse(id, nil, &Fault{"PEER_LIMIT", "too many active " + role + " connections"})
+	_ = s.writeFrame(p.conn, Control, busy)
+	s.logReject(p.conn.RemoteAddr(), errors.New("too many active "+role+" connections"))
 }
 
 func parseRequest(data []byte) (Request, *Fault) {

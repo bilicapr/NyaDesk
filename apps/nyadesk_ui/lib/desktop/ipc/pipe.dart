@@ -34,34 +34,71 @@ const int _waitObject0 = 0;
 // A write may legitimately queue behind the daemon's next read, but it must not
 // park the lead isolate forever: after this the pipe is treated as dead.
 const int _writeWaitMs = 3000;
+// After CancelIoEx the kernel still owns the request until it reports the
+// cancellation through the event. This bounds that final drain wait.
+const int _writeCancelWaitMs = 2000;
+// PROCESS_QUERY_LIMITED_INFORMATION (Vista+): enough to read the image path.
+const int _processQueryLimitedInformation = 0x1000;
 // Guard for the acknowledgement itself: a writer isolate that died without
 // answering must not leave the caller's future pending forever.
 const Duration _writeAckTimeout = Duration(seconds: 6);
 
-typedef _CreateFileNative = IntPtr Function(
-    Pointer<Utf16>, Uint32, Uint32, Pointer<Void>, Uint32, Uint32, IntPtr);
-typedef _CreateFileDart = int Function(
-    Pointer<Utf16>, int, int, Pointer<Void>, int, int, int);
+typedef _CreateFileNative =
+    IntPtr Function(
+      Pointer<Utf16>,
+      Uint32,
+      Uint32,
+      Pointer<Void>,
+      Uint32,
+      Uint32,
+      IntPtr,
+    );
+typedef _CreateFileDart =
+    int Function(Pointer<Utf16>, int, int, Pointer<Void>, int, int, int);
 
-typedef _ReadFileNative = Int32 Function(
-    IntPtr, Pointer<Uint8>, Uint32, Pointer<Uint32>, Pointer<_Overlapped>);
-typedef _ReadFileDart = int Function(
-    int, Pointer<Uint8>, int, Pointer<Uint32>, Pointer<_Overlapped>);
+typedef _ReadFileNative =
+    Int32 Function(
+      IntPtr,
+      Pointer<Uint8>,
+      Uint32,
+      Pointer<Uint32>,
+      Pointer<_Overlapped>,
+    );
+typedef _ReadFileDart =
+    int Function(
+      int,
+      Pointer<Uint8>,
+      int,
+      Pointer<Uint32>,
+      Pointer<_Overlapped>,
+    );
 
-typedef _WriteFileNative = Int32 Function(
-    IntPtr, Pointer<Uint8>, Uint32, Pointer<Uint32>, Pointer<_Overlapped>);
-typedef _WriteFileDart = int Function(
-    int, Pointer<Uint8>, int, Pointer<Uint32>, Pointer<_Overlapped>);
+typedef _WriteFileNative =
+    Int32 Function(
+      IntPtr,
+      Pointer<Uint8>,
+      Uint32,
+      Pointer<Uint32>,
+      Pointer<_Overlapped>,
+    );
+typedef _WriteFileDart =
+    int Function(
+      int,
+      Pointer<Uint8>,
+      int,
+      Pointer<Uint32>,
+      Pointer<_Overlapped>,
+    );
 
-typedef _GetOverlappedNative = Int32 Function(
-    IntPtr, Pointer<_Overlapped>, Pointer<Uint32>, Int32);
-typedef _GetOverlappedDart = int Function(int, Pointer<_Overlapped>,
-    Pointer<Uint32>, int);
+typedef _GetOverlappedNative =
+    Int32 Function(IntPtr, Pointer<_Overlapped>, Pointer<Uint32>, Int32);
+typedef _GetOverlappedDart =
+    int Function(int, Pointer<_Overlapped>, Pointer<Uint32>, int);
 
-typedef _CreateEventNative = IntPtr Function(
-    Pointer<Void>, Int32, Int32, Pointer<Utf16>);
-typedef _CreateEventDart = int Function(
-    Pointer<Void>, int, int, Pointer<Utf16>);
+typedef _CreateEventNative =
+    IntPtr Function(Pointer<Void>, Int32, Int32, Pointer<Utf16>);
+typedef _CreateEventDart =
+    int Function(Pointer<Void>, int, int, Pointer<Utf16>);
 
 typedef _CloseHandleNative = Int32 Function(IntPtr);
 typedef _CloseHandleDart = int Function(int);
@@ -78,12 +115,32 @@ typedef _WaitNamedPipeDart = int Function(Pointer<Utf16>, int);
 typedef _GetLastErrorNative = Uint32 Function();
 typedef _GetLastErrorDart = int Function();
 
+typedef _GetNamedPipeServerProcessIdNative =
+    Int32 Function(IntPtr, Pointer<Uint32>);
+typedef _GetNamedPipeServerProcessIdDart = int Function(int, Pointer<Uint32>);
+
+typedef _OpenProcessNative = IntPtr Function(Uint32, Int32, Uint32);
+typedef _OpenProcessDart = int Function(int, int, int);
+
+typedef _QueryFullProcessImageNameNative =
+    Int32 Function(IntPtr, Uint32, Pointer<Uint16>, Pointer<Uint32>);
+typedef _QueryFullProcessImageNameDart =
+    int Function(int, int, Pointer<Uint16>, Pointer<Uint32>);
+
 /// A live connection to the Go daemon's control pipe.
 final class DaemonPipe implements DaemonPipeApi {
-  DaemonPipe._(this._handle, this._frames, this._receivePort, this._errors,
-      this._closeHandle, this._cancelIo);
+  DaemonPipe._(
+    this._handle,
+    this._frames,
+    this._receivePort,
+    this._errors,
+    this._closeHandle,
+    this._cancelIo,
+    this._server,
+  );
 
   final int _handle;
+  final PipeServerIdentity _server;
   final StreamController<IpcFrame> _frames;
   final ReceivePort _receivePort;
   final StreamController<Object> _errors;
@@ -106,39 +163,72 @@ final class DaemonPipe implements DaemonPipeApi {
   @override
   Stream<Object> get errors => _errors.stream;
 
+  /// PID and image path of the process that owns the server end of this pipe,
+  /// read from the kernel handle before a single byte is exchanged.
+  @override
+  PipeServerIdentity get serverIdentity => _server;
+
   static Future<DaemonPipe> connect(
     String profile, {
     Duration timeout = const Duration(seconds: 15),
+    bool media = false,
   }) async {
     final kernel32 = DynamicLibrary.open('kernel32.dll');
-    final createFile = kernel32.lookupFunction<_CreateFileNative,
-        _CreateFileDart>('CreateFileW');
-    final waitNamedPipe = kernel32.lookupFunction<_WaitNamedPipeNative,
-        _WaitNamedPipeDart>('WaitNamedPipeW');
-    final getLastError =
-        kernel32.lookupFunction<_GetLastErrorNative, _GetLastErrorDart>(
-            'GetLastError');
+    final createFile = kernel32
+        .lookupFunction<_CreateFileNative, _CreateFileDart>('CreateFileW');
+    final waitNamedPipe = kernel32
+        .lookupFunction<_WaitNamedPipeNative, _WaitNamedPipeDart>(
+          'WaitNamedPipeW',
+        );
+    final getLastError = kernel32
+        .lookupFunction<_GetLastErrorNative, _GetLastErrorDart>('GetLastError');
     final closeHandle = kernel32
         .lookupFunction<_CloseHandleNative, _CloseHandleDart>('CloseHandle');
-    final cancelIo = kernel32
-        .lookupFunction<_CancelIoNative, _CancelIoDart>('CancelIoEx');
+    final cancelIo = kernel32.lookupFunction<_CancelIoNative, _CancelIoDart>(
+      'CancelIoEx',
+    );
 
-    final path = daemonPipePath(profile);
+    final path = media ? daemonMediaPipePath(profile) : daemonPipePath(profile);
     final deadline = DateTime.now().add(timeout);
     var lastError = 0;
 
     while (DateTime.now().isBefore(deadline)) {
       final name = path.toNativeUtf16();
-      final handle = createFile(name, _genericRead | _genericWrite, 0, nullptr,
-          _openExisting, _fileFlagOverlapped, 0);
+      final handle = createFile(
+        name,
+        _genericRead | _genericWrite,
+        0,
+        nullptr,
+        _openExisting,
+        _fileFlagOverlapped,
+        0,
+      );
       malloc.free(name);
 
       if (handle != _invalidHandle) {
+        final PipeServerIdentity identity;
+        try {
+          identity = _namedPipeServerIdentity(
+            handle,
+            getLastError,
+            closeHandle,
+          );
+        } on Object {
+          closeHandle(handle);
+          rethrow;
+        }
         final receivePort = ReceivePort();
         final frames = StreamController<IpcFrame>.broadcast();
         final errors = StreamController<Object>.broadcast();
         final pipe = DaemonPipe._(
-            handle, frames, receivePort, errors, closeHandle, cancelIo);
+          handle,
+          frames,
+          receivePort,
+          errors,
+          closeHandle,
+          cancelIo,
+          identity,
+        );
 
         receivePort.listen((message) {
           if (message is (int, TransferableTypedData)) {
@@ -194,8 +284,9 @@ final class DaemonPipe implements DaemonPipeApi {
             _WriterArgs(handle, writerBoot.sendPort),
             debugName: 'nyadesk-pipe-writer',
           );
-          final ready =
-              await writerBoot.first.timeout(const Duration(seconds: 5));
+          final ready = await writerBoot.first.timeout(
+            const Duration(seconds: 5),
+          );
           if (ready is SendPort) writerPort = ready;
         } on Object {
           // Fall through: a pipe without a writer cannot handshake.
@@ -242,17 +333,20 @@ final class DaemonPipe implements DaemonPipeApi {
     final writer = _writerPort;
     if (writer == null) {
       return Future<void>.error(
-          const PipeException('pipe writer is not running'));
+        const PipeException('pipe writer is not running'),
+      );
     }
     final id = ++_writeSeq;
     final completer = Completer<void>();
     _writes[id] = completer;
-    writer.send(_WriterRequest(
-      id,
-      kind,
-      TransferableTypedData.fromList([Uint8List.fromList(payload)]),
-      _receivePort.sendPort,
-    ));
+    writer.send(
+      _WriterRequest(
+        id,
+        kind,
+        TransferableTypedData.fromList([Uint8List.fromList(payload)]),
+        _receivePort.sendPort,
+      ),
+    );
     return completer.future.timeout(
       _writeAckTimeout,
       onTimeout: () {
@@ -299,6 +393,79 @@ final class PipeException implements Exception {
 /// Control pipe the daemon for [profile] listens on.
 String daemonPipePath(String profile) => r'\\.\pipe\nyadesk-net-' + profile;
 
+/// Media pipe the daemon for [profile] broadcasts Video/Audio/File frames on.
+/// Must match `daemonPipePath(profile)+"-media"` in the Go daemon.
+String daemonMediaPipePath(String profile) =>
+    '${daemonPipePath(profile)}-media';
+
+/// Asks the kernel which process owns the server end of [handle] and where its
+/// image lives. A client can lie about nothing here: the PID comes from the
+/// pipe object itself, and the image path from that process's token.
+PipeServerIdentity _namedPipeServerIdentity(
+  int handle,
+  _GetLastErrorDart getLastError,
+  _CloseHandleDart closeHandle,
+) {
+  final kernel32 = DynamicLibrary.open('kernel32.dll');
+  final getServerPid = kernel32
+      .lookupFunction<
+        _GetNamedPipeServerProcessIdNative,
+        _GetNamedPipeServerProcessIdDart
+      >('GetNamedPipeServerProcessId');
+  final openProcess = kernel32
+      .lookupFunction<_OpenProcessNative, _OpenProcessDart>('OpenProcess');
+  final queryImage = kernel32
+      .lookupFunction<
+        _QueryFullProcessImageNameNative,
+        _QueryFullProcessImageNameDart
+      >('QueryFullProcessImageNameW');
+
+  final pid = calloc<Uint32>();
+  try {
+    if (getServerPid(handle, pid) == 0) {
+      throw PipeException(
+        'cannot identify the daemon pipe server (win32 error ${getLastError()})',
+        getLastError(),
+      );
+    }
+    final process = openProcess(_processQueryLimitedInformation, 0, pid.value);
+    if (process == 0) {
+      final error = getLastError();
+      throw PipeException(
+        'cannot open daemon process ${pid.value} to verify its image '
+        '(win32 error $error)',
+        error,
+      );
+    }
+    try {
+      const capacity = 32768;
+      final buffer = calloc<Uint16>(capacity);
+      final size = calloc<Uint32>()..value = capacity;
+      try {
+        if (queryImage(process, 0, buffer, size) == 0) {
+          final error = getLastError();
+          throw PipeException(
+            'cannot read the image path of daemon process ${pid.value} '
+            '(win32 error $error)',
+            error,
+          );
+        }
+        return PipeServerIdentity(
+          pid.value,
+          buffer.cast<Utf16>().toDartString(length: size.value),
+        );
+      } finally {
+        calloc.free(buffer);
+        calloc.free(size);
+      }
+    } finally {
+      closeHandle(process);
+    }
+  } finally {
+    calloc.free(pid);
+  }
+}
+
 /// Whether a daemon already has the pipe listening.
 ///
 /// Uses `WaitNamedPipeW` with a zero timeout: unlike opening the pipe it never
@@ -306,8 +473,10 @@ String daemonPipePath(String profile) => r'\\.\pipe\nyadesk-net-' + profile;
 /// attached and then left.
 bool daemonPipeListening(String profile) {
   final kernel32 = DynamicLibrary.open('kernel32.dll');
-  final wait = kernel32.lookupFunction<_WaitNamedPipeNative,
-      _WaitNamedPipeDart>('WaitNamedPipeW');
+  final wait = kernel32
+      .lookupFunction<_WaitNamedPipeNative, _WaitNamedPipeDart>(
+        'WaitNamedPipeW',
+      );
   final name = daemonPipePath(profile).toNativeUtf16();
   final connected = wait(name, 0);
   malloc.free(name);
@@ -347,79 +516,143 @@ final class _WriterRequest {
 /// synchronous send loop would produce. A `null` request releases the isolate.
 void _writerMain(_WriterArgs args) {
   final kernel32 = DynamicLibrary.open('kernel32.dll');
-  final writeFile =
-      kernel32.lookupFunction<_WriteFileNative, _WriteFileDart>('WriteFile');
-  final getOverlapped = kernel32.lookupFunction<_GetOverlappedNative,
-      _GetOverlappedDart>('GetOverlappedResult');
+  final writeFile = kernel32.lookupFunction<_WriteFileNative, _WriteFileDart>(
+    'WriteFile',
+  );
+  final getOverlapped = kernel32
+      .lookupFunction<_GetOverlappedNative, _GetOverlappedDart>(
+        'GetOverlappedResult',
+      );
   final getLastError = kernel32
       .lookupFunction<_GetLastErrorNative, _GetLastErrorDart>('GetLastError');
   final createEvent = kernel32
       .lookupFunction<_CreateEventNative, _CreateEventDart>('CreateEventW');
-  final waitForSingleObject = kernel32.lookupFunction<_WaitSingleNative,
-      _WaitSingleDart>('WaitForSingleObject');
+  final waitForSingleObject = kernel32
+      .lookupFunction<_WaitSingleNative, _WaitSingleDart>(
+        'WaitForSingleObject',
+      );
   final closeHandle = kernel32
       .lookupFunction<_CloseHandleNative, _CloseHandleDart>('CloseHandle');
+  final cancelIo = kernel32.lookupFunction<_CancelIoNative, _CancelIoDart>(
+    'CancelIoEx',
+  );
 
   final requests = ReceivePort();
-  final overlapped = calloc<_Overlapped>();
-  final written = calloc<Uint32>();
-  final event = createEvent(nullptr, 1, 0, nullptr);
-  overlapped.ref.hEvent = event;
   args.boot.send(requests.sendPort);
+  // Once a write fails or times out the stream is out of sync: every later
+  // request (the pipe stays open for reads) is refused instead of risking a
+  // second write on a broken channel.
+  var stopped = false;
+  // Set when even the cancellation could not be confirmed. The kernel may
+  // still own that request's memory, so it is deliberately leaked instead of
+  // being freed or reused underneath it.
+  var abandoned = false;
 
   requests.listen((message) {
     if (message == null) {
-      malloc.free(written);
-      calloc.free(overlapped);
-      closeHandle(event);
       requests.close();
       return;
     }
     if (message is! _WriterRequest) return;
+    if (stopped) {
+      message.reply.send((
+        message.id,
+        false,
+        'pipe writer stopped after an earlier write failure',
+      ));
+      return;
+    }
 
     String? failure;
     final frame = encodeFrame(
-        message.kind, message.payload.materialize().asUint8List());
+      message.kind,
+      message.payload.materialize().asUint8List(),
+    );
+    // Each request owns its buffer, OVERLAPPED and event. Nothing is reused:
+    // a timed-out request can never race a later write through shared state.
     final buffer = malloc<Uint8>(frame.length);
+    final overlapped = calloc<_Overlapped>();
+    final written = calloc<Uint32>();
+    final event = createEvent(nullptr, 1, 0, nullptr);
+    overlapped.ref.hEvent = event;
     try {
       buffer.asTypedList(frame.length).setRange(0, frame.length, frame);
       var offset = 0;
       while (offset < frame.length) {
         written.value = 0;
         final ok = writeFile(
-            args.handle, buffer + offset, frame.length - offset, written, overlapped);
+          args.handle,
+          buffer + offset,
+          frame.length - offset,
+          written,
+          overlapped,
+        );
         // Same rule as the reader: the overlapped result, not the thread's last
         // error, says whether the write is still in flight.
-        if (ok == 0 && getOverlapped(args.handle, overlapped, written, 0) == 0) {
+        if (ok == 0 &&
+            getOverlapped(args.handle, overlapped, written, 0) == 0) {
           final error = getLastError();
           if (error != _errorIoIncomplete &&
               error != _errorIoPending &&
               error != 0) {
-            failure = 'write failed (win32 error $error, '
+            failure =
+                'write failed (win32 error $error, '
                 'want=${frame.length - offset}, handle=${args.handle}, '
                 'written=${written.value})';
+            stopped = true;
             break;
           }
           final signalled = waitForSingleObject(event, _writeWaitMs);
-          final completed = signalled == _waitObject0 &&
+          final completed =
+              signalled == _waitObject0 &&
               getOverlapped(args.handle, overlapped, written, 0) != 0;
           if (!completed) {
-            failure = 'write did not complete (win32 error '
-                '${getLastError()}, signalled=$signalled, '
-                'handle=${args.handle})';
+            // The kernel still owns the request. Ask for exactly this
+            // OVERLAPPED to be canceled, then wait until it reports the
+            // cancellation on the request's own event. Only a confirmed
+            // completion lets the finally block release the memory below.
+            final cancelOk = cancelIo(args.handle, overlapped);
+            final cancelError = cancelOk == 0 ? getLastError() : 0;
+            final drained =
+                waitForSingleObject(event, _writeCancelWaitMs) == _waitObject0;
+            final finalResult = getOverlapped(
+              args.handle,
+              overlapped,
+              written,
+              0,
+            );
+            final completionError = getLastError();
+            final stillPending =
+                finalResult == 0 &&
+                (completionError == _errorIoPending ||
+                    completionError == _errorIoIncomplete);
+            if (!drained || stillPending) abandoned = true;
+            failure =
+                'write did not complete within ${_writeWaitMs}ms and was '
+                'canceled (win32 error $completionError, '
+                'cancel=${cancelOk == 0 ? 'failed $cancelError' : 'requested'}, '
+                'signalled=$signalled, drained=$drained, handle=${args.handle})';
+            stopped = true;
             break;
           }
         }
         if (written.value <= 0) {
           failure = 'write made no progress';
+          stopped = true;
           break;
         }
         offset += written.value;
       }
     } on Object catch (error) {
       failure = 'writer crashed: $error';
+      stopped = true;
     } finally {
-      malloc.free(buffer);
+      if (!abandoned) {
+        malloc.free(buffer);
+        calloc.free(written);
+        calloc.free(overlapped);
+        closeHandle(event);
+      }
     }
     message.reply.send((message.id, failure == null, failure));
   });
@@ -429,12 +662,15 @@ void _writerMain(_WriterArgs args) {
 /// on a quiet pipe. Reads are byte-exact: a partial read keeps looping.
 void _readerMain(_ReaderArgs args) {
   final kernel32 = DynamicLibrary.open('kernel32.dll');
-  final readFile =
-      kernel32.lookupFunction<_ReadFileNative, _ReadFileDart>('ReadFile');
+  final readFile = kernel32.lookupFunction<_ReadFileNative, _ReadFileDart>(
+    'ReadFile',
+  );
   final createEvent = kernel32
       .lookupFunction<_CreateEventNative, _CreateEventDart>('CreateEventW');
-  final getOverlapped = kernel32.lookupFunction<_GetOverlappedNative,
-      _GetOverlappedDart>('GetOverlappedResult');
+  final getOverlapped = kernel32
+      .lookupFunction<_GetOverlappedNative, _GetOverlappedDart>(
+        'GetOverlappedResult',
+      );
   final getLastError = kernel32
       .lookupFunction<_GetLastErrorNative, _GetLastErrorDart>('GetLastError');
 
@@ -461,7 +697,9 @@ void _readerMain(_ReaderArgs args) {
       // reader tears the pipe down.
       if (getOverlapped(handle, overlapped, read, 0) == 0) {
         final error = getLastError();
-        if (error != _errorIoIncomplete && error != _errorIoPending && error != 0) {
+        if (error != _errorIoIncomplete &&
+            error != _errorIoPending &&
+            error != 0) {
           lastReadError = error;
           return -1;
         }
@@ -479,8 +717,11 @@ void _readerMain(_ReaderArgs args) {
       var offset = 0;
       var broken = false;
       while (offset < IpcLimits.headerSize) {
-        final got =
-            pump(args.handle, header + offset, IpcLimits.headerSize - offset);
+        final got = pump(
+          args.handle,
+          header + offset,
+          IpcLimits.headerSize - offset,
+        );
         if (got <= 0) {
           broken = true;
           break;
@@ -495,7 +736,8 @@ void _readerMain(_ReaderArgs args) {
       }
 
       final view = header.asTypedList(IpcLimits.headerSize);
-      final total = view[0] | (view[1] << 8) | (view[2] << 16) | (view[3] << 24);
+      final total =
+          view[0] | (view[1] << 8) | (view[2] << 16) | (view[3] << 24);
       final kind = view[4];
       if (total < 1 || total > IpcLimits.maxFrame) {
         args.port.send('protocol: bad frame length $total');
@@ -509,8 +751,7 @@ void _readerMain(_ReaderArgs args) {
         var done = 0;
         var failed = false;
         while (done < payloadLength) {
-          final got =
-              pump(args.handle, buffer + done, payloadLength - done);
+          final got = pump(args.handle, buffer + done, payloadLength - done);
           if (got <= 0) {
             failed = true;
             break;
@@ -534,7 +775,8 @@ void _readerMain(_ReaderArgs args) {
     malloc.free(read);
     calloc.free(overlapped);
     kernel32.lookupFunction<_CloseHandleNative, _CloseHandleDart>(
-        'CloseHandle')(event);
+      'CloseHandle',
+    )(event);
   }
 }
 

@@ -38,6 +38,7 @@ class _AssistPageState extends State<AssistPage> {
   String _connectStatus = '';
   bool _connectFailed = false;
   bool _busy = false;
+  bool _cancelling = false;
   bool _refreshing = false;
   int _spinTurns = 0;
   List<String> _recent = const [];
@@ -53,15 +54,35 @@ class _AssistPageState extends State<AssistPage> {
   }
 
   Future<void> _reloadRecent() async {
-    final recent = await _recentStore.load();
-    if (!mounted) return;
-    setState(() => _recent = recent);
+    try {
+      final recent = await _recentStore.load();
+      if (!mounted) return;
+      setState(() => _recent = recent);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not read recent connections: ',
+                '无法读取最近连接：', '無法讀取最近連線：', '最近の接続履歴を読み込めませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   Future<void> _reloadFavorites() async {
-    final saved = await _favorites.load();
-    if (!mounted) return;
-    setState(() => _starred = {for (final device in saved) device.id});
+    try {
+      final saved = await _favorites.load();
+      if (!mounted) return;
+      setState(() => _starred = {for (final device in saved) device.id});
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not read favourites: ',
+                '无法读取收藏设备：', '無法讀取收藏裝置：', 'お気に入りを読み込めませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   @override
@@ -71,6 +92,12 @@ class _AssistPageState extends State<AssistPage> {
   }
 
   Future<void> _connect() async {
+    // One shared guard for both the button and the Enter key: while a request
+    // is being started (or is still waiting for the host's approval) a second
+    // submit must not open another session.
+    if (_busy || _cancelling || widget.controller.awaitingOutboundApproval) {
+      return;
+    }
     final target = _partner.text.trim().toUpperCase();
     if (target.isEmpty) {
       setState(() {
@@ -83,11 +110,22 @@ class _AssistPageState extends State<AssistPage> {
     // A saved favourite carries its code, which is what lets a connect skip the
     // remote approval prompt; devices the user never saved go the prompt route.
     var savedCode = '';
-    for (final device in await _favorites.load()) {
-      if (device.id == target) {
-        savedCode = device.code.trim();
-        break;
+    try {
+      for (final device in await _favorites.load()) {
+        if (device.id == target) {
+          savedCode = device.code.trim();
+          break;
+        }
       }
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not read favourites: ',
+                '无法读取收藏设备：', '無法讀取收藏裝置：', 'お気に入りを読み込めませんでした: ') +
+            describeDaemonError(error);
+      });
+      return;
     }
     if (!mounted) return;
     setState(() {
@@ -99,28 +137,51 @@ class _AssistPageState extends State<AssistPage> {
               '正在用验证码直接连接…', '正在以驗證碼直接連線…', '保存済みのコードで直接接続しています…');
     });
     try {
-      await widget.controller.connectTo(
+      final started = await widget.controller.connectTo(
         deviceId: target,
         mode: 'control',
         password: savedCode,
         pairingCode: savedCode,
       );
-      final recent = await _recentStore.add(target);
       if (!mounted) return;
+      if (!started) {
+        setState(() {
+          _connectFailed = false;
+          _connectStatus = _strings.pick('Connection cancelled', '已取消连接',
+              '已取消連線', '接続をキャンセルしました');
+        });
+        return;
+      }
+      final waiting = savedCode.isEmpty
+          ? _strings.pick(
+              'Request sent, waiting for approval',
+              '已发送连接请求，等待对方同意',
+              '已送出連線要求，等待對方同意',
+              '接続要求を送信しました。承認を待っています')
+          : _strings.pick(
+              'Started with the saved code, waiting for the peer',
+              '已验证码发起，等待对方建立通道',
+              '已用驗證碼發起，等待對方建立通道',
+              'コードで開始しました。相手の準備を待っています');
       setState(() {
-        _connectStatus = savedCode.isEmpty
-            ? _strings.pick(
-                'Request sent, waiting for approval',
-                '已发送连接请求，等待对方同意',
-                '已送出連線要求，等待對方同意',
-                '接続要求を送信しました。承認を待っています')
-            : _strings.pick(
-                'Started with the saved code, waiting for the peer',
-                '已验证码发起，等待对方建立通道',
-                '已用驗證碼發起，等待對方建立通道',
-                'コードで開始しました。相手の準備を待っています');
-        _recent = recent;
+        _connectFailed = false;
+        _connectStatus = waiting;
       });
+      // The request is already on its way; a failure to remember it in the
+      // local recent list must not be reported as a connection failure.
+      try {
+        final recent = await _recentStore.add(target);
+        if (!mounted) return;
+        setState(() => _recent = recent);
+      } on Object catch (error) {
+        if (!mounted) return;
+        setState(() {
+          _connectFailed = true;
+          final reason = describeDaemonError(error);
+          _connectStatus =
+              '$waiting · ${_strings.pick('recent history was not saved: ', '最近连接记录未保存：', '最近連線記錄未儲存：', '最近の接続履歴を保存できませんでした: ')}$reason';
+        });
+      }
     } on Object catch (error) {
       if (!mounted) return;
       setState(() {
@@ -134,43 +195,88 @@ class _AssistPageState extends State<AssistPage> {
     }
   }
 
+  /// Real cancellation: asks the controller to close the pending request (or
+  /// to close it as soon as the in-flight `session.connect` returns its id).
+  Future<void> _cancel() async {
+    if (_cancelling) return;
+    setState(() => _cancelling = true);
+    try {
+      await widget.controller.cancelConnect();
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not cancel the connection: ',
+                '无法取消连接：', '無法取消連線：', '接続をキャンセルできませんでした: ') +
+            describeDaemonError(error);
+      });
+    } finally {
+      if (mounted) setState(() => _cancelling = false);
+    }
+  }
+
   /// Stars toggle: a starred device lands in 收藏设备, and the icon turns amber
   /// right away instead of only writing a status line.
   Future<void> _star(String id) async {
-    final saved = await _favorites.load();
-    final wasSaved = saved.any((device) => device.id == id);
-    final next = wasSaved
-        ? [
-            for (final device in saved)
-              if (device.id != id) device,
-          ]
-        : [...saved, FavoriteDevice(id: id)];
-    await _favorites.save(next);
-    if (!mounted) return;
-    setState(() {
-      _starred = {for (final device in next) device.id};
-      _connectFailed = false;
-      _connectStatus = wasSaved
-          ? _strings.pick('Removed $id from favourites', '已取消收藏 $id',
-              '已取消收藏 $id', 'お気に入りから $id を削除しました')
-          : _strings.pick('Saved $id to favourites', '已收藏 $id', '已收藏 $id',
-              'お気に入りに $id を追加しました');
-    });
+    try {
+      final saved = await _favorites.load();
+      final wasSaved = saved.any((device) => device.id == id);
+      final next = wasSaved
+          ? [
+              for (final device in saved)
+                if (device.id != id) device,
+            ]
+          : [...saved, FavoriteDevice(id: id)];
+      await _favorites.save(next);
+      if (!mounted) return;
+      setState(() {
+        _starred = {for (final device in next) device.id};
+        _connectFailed = false;
+        _connectStatus = wasSaved
+            ? _strings.pick('Removed $id from favourites', '已取消收藏 $id',
+                '已取消收藏 $id', 'お気に入りから $id を削除しました')
+            : _strings.pick('Saved $id to favourites', '已收藏 $id', '已收藏 $id',
+                'お気に入りに $id を追加しました');
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not update favourites: ',
+                '无法更新收藏设备：', '無法更新收藏裝置：', 'お気に入りを更新できませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   Future<void> _clearRecent() async {
-    await _recentStore.clear();
-    if (!mounted) return;
-    setState(() => _recent = const []);
+    try {
+      await _recentStore.clear();
+      if (!mounted) return;
+      setState(() => _recent = const []);
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not clear recent connections: ',
+                '无法清除最近连接：', '無法清除最近連線：', '最近の接続履歴を消去できませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
   }
 
   /// Switches the pairing mode on the daemon. A mode that needs a custom code
   /// falls back to temporary codes while none exists, so send the user to the
   /// settings tab instead of writing a mode that silently does nothing.
   Future<void> _setPairingMode(String mode) async {
+    final info = widget.controller.deviceInfo;
+    // D36: device.info no longer echoes the custom code. Prefer the
+    // non-secret `pairing_custom_code_set` flag and keep the legacy string as
+    // a fallback for older daemons.
     final custom =
-        '${widget.controller.deviceInfo['pairing_custom_code'] ?? ''}'.trim();
-    if (mode != 'temporary' && custom.isEmpty) {
+        info['pairing_custom_code_set'] == true ||
+        '${info['pairing_custom_code'] ?? ''}'.trim().isNotEmpty;
+    if (mode != 'temporary' && !custom) {
       setState(() {
         _connectFailed = false;
         _connectStatus = _strings.pick('Set a custom code first',
@@ -216,6 +322,23 @@ class _AssistPageState extends State<AssistPage> {
     }
   }
 
+  /// Persists the incoming-request switch through settings.update. The
+  /// visible switch follows device.info only, so a rejected write leaves it
+  /// on the previous value and the error is shown.
+  Future<void> _setAllowConnections(bool value) async {
+    try {
+      await widget.controller.updateSettings({'allow_connections': value});
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _connectFailed = true;
+        _connectStatus = _strings.pick('Could not update sharing: ',
+                '无法更新共享设置：', '無法更新分享設定：', '共有設定を更新できませんでした: ') +
+            describeDaemonError(error);
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
@@ -231,6 +354,7 @@ class _AssistPageState extends State<AssistPage> {
             onOpenSettings: widget.onOpenSettings,
             onModeChanged: (mode) => unawaited(_setPairingMode(mode)),
             onRefresh: () => unawaited(_refreshCode()),
+            onAllowChanged: (value) => unawaited(_setAllowConnections(value)),
             refreshing: _refreshing,
             turns: _spinTurns.toDouble(),
           ),
@@ -239,11 +363,14 @@ class _AssistPageState extends State<AssistPage> {
             controller: controller,
             partner: _partner,
             busy: _busy,
+            awaiting: controller.awaitingOutboundApproval,
+            cancelling: _cancelling,
             status: _connectStatus,
             failed: _connectFailed,
             recent: _recent,
             starred: _starred,
             onConnect: _connect,
+            onCancel: _cancel,
             onStar: _star,
             onClearRecent: _clearRecent,
           ),
@@ -258,6 +385,7 @@ class _ThisDeviceCard extends StatelessWidget {
     required this.controller,
     required this.onModeChanged,
     required this.onRefresh,
+    required this.onAllowChanged,
     required this.refreshing,
     required this.turns,
     this.onOpenSettings,
@@ -266,6 +394,7 @@ class _ThisDeviceCard extends StatelessWidget {
   final AppController controller;
   final ValueChanged<String> onModeChanged;
   final VoidCallback onRefresh;
+  final ValueChanged<bool> onAllowChanged;
   final bool refreshing;
   final double turns;
   final VoidCallback? onOpenSettings;
@@ -318,8 +447,7 @@ class _ThisDeviceCard extends StatelessWidget {
             scale: 0.82,
             child: Switch(
               value: allow,
-              onChanged: (value) =>
-                  controller.setLocalFlag('allow_connections', value),
+              onChanged: onAllowChanged,
               materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
           ),
@@ -445,11 +573,14 @@ class _PartnerCard extends StatelessWidget {
     required this.controller,
     required this.partner,
     required this.busy,
+    required this.awaiting,
+    required this.cancelling,
     required this.status,
     required this.failed,
     required this.recent,
     required this.starred,
     required this.onConnect,
+    required this.onCancel,
     required this.onStar,
     required this.onClearRecent,
   });
@@ -457,17 +588,23 @@ class _PartnerCard extends StatelessWidget {
   final AppController controller;
   final TextEditingController partner;
   final bool busy;
+  final bool awaiting;
+  final bool cancelling;
   final String status;
   final bool failed;
   final List<String> recent;
   final Set<String> starred;
   final Future<void> Function() onConnect;
+  final Future<void> Function() onCancel;
   final Future<void> Function(String id) onStar;
   final Future<void> Function() onClearRecent;
 
   @override
   Widget build(BuildContext context) {
     final t = context.l10n;
+    // Cancel stays available for the whole pending phase: while the connect
+    // RPC is in flight and while the request waits for the host's answer.
+    final canCancel = busy || awaiting;
     return _Card(
       header: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -497,6 +634,7 @@ class _PartnerCard extends StatelessWidget {
                 width: 184,
                 height: 34,
                 child: TextField(
+                  key: const Key('assist-partner-id'),
                   controller: partner,
                   textCapitalization: TextCapitalization.characters,
                   style: context.nya.body.copyWith(fontSize: 13),
@@ -507,7 +645,9 @@ class _PartnerCard extends StatelessWidget {
                     contentPadding:
                         const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
                   ),
-                  onSubmitted: (_) => onConnect(),
+                  onSubmitted: (_) {
+                    if (!busy && !awaiting && !cancelling) onConnect();
+                  },
                 ),
               ),
               const SizedBox(width: 12),
@@ -515,20 +655,25 @@ class _PartnerCard extends StatelessWidget {
                 width: 130,
                 height: 34,
                 child: OutlinedButton(
-                  onPressed: busy || !controller.online ? null : onConnect,
+                  key: const Key('assist-connect-button'),
+                  onPressed: canCancel
+                      ? (cancelling ? null : onCancel)
+                      : (controller.online ? onConnect : null),
                   style: OutlinedButton.styleFrom(
-                    foregroundColor: controller.online
+                    foregroundColor: (controller.online || canCancel)
                         ? context.nya.accent
                         : context.nya.textMuted,
                     side: BorderSide(
-                        color: controller.online
+                        color: (controller.online || canCancel)
                             ? context.nya.accent.withValues(alpha: 0.55)
                             : context.nya.borderStrong),
                     minimumSize: const Size(130, 34),
                     padding: EdgeInsets.zero,
                   ),
                   child: Text(
-                      busy ? t.pick('Cancel', '取消', '取消', 'キャンセル') : t.pick('Connect', '连接', '連線', '接続')),
+                      canCancel
+                          ? t.pick('Cancel', '取消', '取消', 'キャンセル')
+                          : t.pick('Connect', '连接', '連線', '接続')),
                 ),
               ),
               const Spacer(),
