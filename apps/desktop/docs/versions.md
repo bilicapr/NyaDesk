@@ -1,18 +1,18 @@
 # 当前版本与工具链
 
-> 早先的「版本锁定（M0，2026-12-06）」记录描述的是 Qt6 + CMake 方案（已移除）。现行版本以清单为准，下表是本次核对（2026-12，仓库版本 0.3.4）。
+> 早先的「版本锁定（M0，2026-12-06）」记录描述的是 Qt6 + CMake 方案（已移除）。现行版本以清单为准，下表是本次核对（2026-12，仓库版本 0.3.5）。
 
 ## 应用版本（唯一来源与同步点）
 
 | 位置 | 当前值 | 说明 |
 |---|---|---|
-| `apps/desktop/VERSION` | `0.3.4` | 唯一来源；`dist.sh`、`make-installer.sh`、`dist-linux.sh`、`dist-macos.sh`、`release-all.ps1`、`publish-release.ps1` 均读取它 |
-| `apps/core/Cargo.toml`（`[workspace.package]`）与 `apps/core/Cargo.lock` | `0.3.4` | Rust 媒体核心、被控端 |
-| `apps/desktop/shell/Cargo.toml` 与 `apps/desktop/shell/Cargo.lock` | `0.3.4` | `nyadesk-shell`，产出 `nyadesk.exe` |
-| `apps/network/cmd/nyadesk-net/main.go` | `const version = "0.3.4"` | Go 守护进程 |
-| `apps/network/mobile/engine.go` | `Version = "0.3.4"` | 移动端 Go 引擎 |
-| `apps/nyadesk_ui/pubspec.yaml` | `version: 0.3.4+32` | Flutter 应用版本 + 构建号 |
-| `apps/nyadesk_ui/windows/CMakeLists.txt` | `FLUTTER_VERSION "0.3.4+32"` | Flutter Windows 资源版本 |
+| `apps/desktop/VERSION` | `0.3.5` | 唯一来源；`dist.sh`、`make-installer.sh`、`dist-linux.sh`、`dist-macos.sh`、`release-all.ps1`、`publish-release.ps1` 均读取它 |
+| `apps/core/Cargo.toml`（`[workspace.package]`）与 `apps/core/Cargo.lock` | `0.3.5` | Rust 媒体核心、被控端 |
+| `apps/desktop/shell/Cargo.toml` 与 `apps/desktop/shell/Cargo.lock` | `0.3.5` | `nyadesk-shell`，产出 `nyadesk.exe` |
+| `apps/network/cmd/nyadesk-net/main.go` | `const version = "0.3.5"` | Go 守护进程 |
+| `apps/network/mobile/engine.go` | `Version = "0.3.5"` | 移动端 Go 引擎 |
+| `apps/nyadesk_ui/pubspec.yaml` | `version: 0.3.5+33` | Flutter 应用版本 + 构建号 |
+| `apps/nyadesk_ui/windows/CMakeLists.txt` | `FLUTTER_VERSION "0.3.5+33"` | Flutter Windows 资源版本 |
 | `apps/android/app/build.gradle.kts` | `nyadeskVersionName`（+ versionCode） | Android APK |
 
 ## 工具链声明（来源）

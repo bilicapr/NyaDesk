@@ -12,7 +12,7 @@
 | `dist/nyadesk_<version>_amd64.deb` | Ubuntu 24.04 x64 安装包（`bash scripts/dist-linux.sh` 或 `make linux`，在 Linux 上构建） |
 | `dist/NyaDesk-<version>-macos-<arch>.dmg` / `.zip` | macOS 包（`bash scripts/dist-macos.sh` 或 Mac 构建机） |
 
-版本号唯一来源是 `apps/desktop/VERSION`（当前 `0.3.4`）；`dist.sh`、`make-installer.sh`、`dist-linux.sh`、`dist-macos.sh`、`release-all.ps1` 都从这里读取。
+版本号唯一来源是 `apps/desktop/VERSION`（当前 `0.3.5`）；`dist.sh`、`make-installer.sh`、`dist-linux.sh`、`dist-macos.sh`、`release-all.ps1` 都从这里读取。
 
 `make dist` 的步骤：`cargo build --locked --release -p nyadesk-core -p nyadesk-host`（`apps/core`）→ `cargo build --locked --release --manifest-path shell/Cargo.toml`（Rust 窗口壳 `nyadesk.exe`）→ `go build -trimpath -ldflags "-s -w"`（`apps/network/cmd/nyadesk-net` → `apps/core/target/release/nyadesk-net.exe`）→ `flutter build windows --release`（`apps/nyadesk_ui`，其 CMake install 步骤把 Rust 壳装进 runner 输出）→ `CONFIG=Release bash scripts/dist.sh` → `bash scripts/make-installer.sh`。
 

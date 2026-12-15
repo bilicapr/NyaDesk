@@ -333,7 +333,7 @@ pwsh apps/desktop/scripts/release-all.ps1 -Publish
 | macOS `<arch>` | `scripts/build-macos-remote.py` | 需要 `python`（含 `paramiko`）与 SSH **密钥** 认证：`--identity`/`MAC_IDENTITY`（默认 `~/.ssh/id_ed25519`、`id_ecdsa`、`id_rsa`，否则用 ssh-agent；口令只由 ssh-agent 或 `MAC_KEY_PASSPHRASE` 提供）。主机密钥必须已在 `~/.ssh/known_hosts`（或 `--known-hosts`/`MAC_KNOWN_HOSTS`）；首次连接用 `MAC_HOST_FINGERPRINT=SHA256:...` 显式钉住。不再读取 `MAC_PASS`。`MAC_HOST` 默认 `192.168.31.234`；不可达、主机密钥不可信或登录被拒按「跳过」处理，产物按 `uname -m` 命名，下载后本地比对远端 SHA-256 才落盘 |
 | Android | `scripts/build-go-net.ps1` + `package-debug.ps1` | 需要 Flutter（`-FlutterPath`）、JDK、Android SDK |
 
-脚本按 `apps/desktop/VERSION` 里的版本号（当前 `0.3.4`）归档产物，写到 `dist/BUILD-REPORT-<版本>.txt`（含每个包的字节数与 SHA-256）。退出码：`0` 全部成功，`1` 有失败，`2` 全部被跳过。`-Publish` 调用的 `scripts/publish-release.ps1` 先建草稿、逐个上传并复核，全部 `uploaded` 后才发布，只附加本轮真实产出的文件。
+脚本按 `apps/desktop/VERSION` 里的版本号（当前 `0.3.5`）归档产物，写到 `dist/BUILD-REPORT-<版本>.txt`（含每个包的字节数与 SHA-256）。退出码：`0` 全部成功，`1` 有失败，`2` 全部被跳过。`-Publish` 调用的 `scripts/publish-release.ps1` 先建草稿、逐个上传并复核，全部 `uploaded` 后才发布，只附加本轮真实产出的文件。
 
 ### 为非开发机打包 Release 版
 

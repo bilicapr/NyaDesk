@@ -44,7 +44,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
     WM_DWMCOLORIZATIONCOLORCHANGED, WM_FONTCHANGE, WM_GETMINMAXINFO, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SIZE, WNDCLASSW,
+    WM_LBUTTONUP, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_RBUTTONUP, WM_SIZE,
+    WNDCLASSW,
     WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     WS_VISIBLE,
 };
@@ -217,6 +218,18 @@ unsafe fn update_theme(hwnd: HWND) {
                 std::mem::size_of::<i32>() as u32,
             );
         }
+        suppress_accent_border(hwnd);
+    }
+}
+
+/// Turns off the Windows 11 accent border around the window.
+///
+/// The system re-evaluates the border when activation changes, so a
+/// DWMWA_BORDER_COLOR of NONE that was set once at creation does not stick:
+/// every focus change paints a pale ring around the window for a frame. Call
+/// this again from the activation handler, not only from [update_theme].
+unsafe fn suppress_accent_border(hwnd: HWND) {
+    unsafe {
         // Windows 11 paints a one-pixel accent border around the active window
         // and keeps a dimmer one while it is inactive. The column and the pages
         // already end at the window edge, so that border reads as a white line
@@ -485,7 +498,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                     fill_child(hwnd, shell.child);
                     return 0;
                 }
+                WM_NCACTIVATE => {
+                    // This window draws its whole frame in Flutter: there is no
+                    // system non-client area to repaint on activation. Letting
+                    // DefWindowProc handle the message paints the standard
+                    // frame for one frame before the custom content returns.
+                    suppress_accent_border(hwnd);
+                    return 1;
+                }
                 WM_ACTIVATE => {
+                    // DWM paints the accent border again on every activation
+                    // change; suppress it before the next frame is composed.
+                    suppress_accent_border(hwnd);
                     if !shell.child.is_null() {
                         SetFocus(shell.child);
                     }

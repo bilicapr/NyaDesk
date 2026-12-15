@@ -33,52 +33,63 @@ class TitleBar extends StatelessWidget {
     final native = _native;
     return SizedBox(
       height: height,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onPanStart: (_) => native?.beginDrag(),
-        onDoubleTap: () => native?.toggleMaximize(),
-        child: Container(
-          color: context.nya.background,
-          padding: const EdgeInsets.only(left: 12),
-          child: Row(
-            children: [
-              Image.asset(
-                'assets/logo.png',
-                height: 18,
-                fit: BoxFit.contain,
-                filterQuality: FilterQuality.high,
-              ),
-              const SizedBox(width: 8),
-              Text(
-                'NyaDesk',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: context.nya.text,
+      child: Container(
+        color: context.nya.background,
+        child: Row(
+          children: [
+            // The drag and double-click recognisers must not wrap the caption
+            // buttons: an ancestor DoubleTapGestureRecognizer holds the gesture
+            // arena for kDoubleTapTimeout, which delays every button click by
+            // ~300 ms. Keep the caption gestures on the caption area only.
+            Expanded(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onPanStart: (_) => native?.beginDrag(),
+                onDoubleTap: () => native?.toggleMaximize(),
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 12),
+                  child: Row(
+                    children: [
+                      Image.asset(
+                        'assets/logo.png',
+                        height: 18,
+                        fit: BoxFit.contain,
+                        filterQuality: FilterQuality.high,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        'NyaDesk',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                          color: context.nya.text,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-              const Spacer(),
-              _WindowButton(
-                icon: Icons.remove,
-                // A window that lives in the tray is expected to shrink there
-                // rather than into the taskbar, which is where the restore
-                // click already goes.
-                onTap: () => closeAction == 'tray'
-                    ? native?.hideToTray()
-                    : native?.minimize(),
-              ),
-              _WindowButton(
-                icon: Icons.crop_square_rounded,
-                iconSize: 15,
-                onTap: () => native?.toggleMaximize(),
-              ),
-              _WindowButton(
-                icon: Icons.close,
-                onTap: () => native?.close(),
-                danger: true,
-              ),
-            ],
-          ),
+            ),
+            _WindowButton(
+              icon: Icons.remove,
+              // A window that lives in the tray is expected to shrink there
+              // rather than into the taskbar, which is where the restore
+              // click already goes.
+              onTap: () => closeAction == 'tray'
+                  ? native?.hideToTray()
+                  : native?.minimize(),
+            ),
+            _WindowButton(
+              icon: Icons.crop_square_rounded,
+              iconSize: 15,
+              onTap: () => native?.toggleMaximize(),
+            ),
+            _WindowButton(
+              icon: Icons.close,
+              onTap: () => native?.close(),
+              danger: true,
+            ),
+          ],
         ),
       ),
     );
